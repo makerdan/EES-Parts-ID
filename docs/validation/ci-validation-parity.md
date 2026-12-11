@@ -3,7 +3,7 @@
 ## Scope and evidence
 
 **Collection date:** 2026-12-11
-**Repository revision:** `2b733a50f4682949926ec5f788cab3979c13e27a`
+**Repository revision:** `9ec051d72c30053e62c2231bd48088efe6c6f8d5`
 
 This report is a read-only parity analysis of the exact local revision above. The
 revision is the checkout analyzed **before this report's commit**, not the hash
@@ -26,7 +26,7 @@ The local command, workflow, and coverage mappings were rechecked on
 2026-12-11 against this revision. This is a fresh analysis, not a metadata-only
 relabel of the older report. The owner selected workspace `main` as the source
 of truth before reconciliation. The analyzed workspace revision is
-`9ede584857a98ad937a358762d53902463dce96d`; published protected GitHub `main`
+`0f6080597b534d1efd2f6f661c40372be1cdfd73`; published protected GitHub `main`
 is `79865dba26bcb283726fcd46e364830c07f2e151`. The workspace source was rebased
 onto Replit's `main` at `0563e8b7`; that local rebase did not change protected
 GitHub `main` or rewrite its history. The current tracked source is being
@@ -36,8 +36,8 @@ Fresh read-only branch-protection evidence confirms that GitHub `main` is
 protected, requires strict `CI / required`, disables force-pushes and deletions,
 enforces the rule for administrators, and requires conversation resolution.
 The required approving-review count is zero. The older draft snapshot PR #11 was
-not reused. Draft PR #12 is based on protected `main`; its first exact-head run
-is described below. There is no Actions run for the analyzed workspace revision.
+not reused. Draft PR #12 is based on protected `main`; its exact-head runs are
+described below. There is no Actions run for the analyzed workspace revision.
 The published-`main` CI and scheduled-audit outcomes are described under
 Failures and confidence; neither is promoted to evidence for this workspace
 revision.
@@ -248,7 +248,7 @@ heavy-only command. Adding remote coverage is outside this report.
 ## Failures and confidence
 
 The analyzed workspace revision has no Actions run: the exact-SHA query returned
-zero runs for `9ede584857a98ad937a358762d53902463dce96d`. Do not treat this as a
+zero runs for `0f6080597b534d1efd2f6f661c40372be1cdfd73`. Do not treat this as a
 pass, a failed run, or evidence that GitHub has not activated the workflow.
 The latest read-only protection response confirms that `CI / required` is the
 strict required status on protected `main`; no workflow was dispatched or rerun.
@@ -279,16 +279,25 @@ resolves `protobufjs` to 7.6.6, preserves Expo 58's required
 dependency-security contract rejects the vulnerable floors and checks selector
 matching and safe escaping; the workbook write/read round-trip also passes.
 
-Draft PR #12 currently points at
-`f01c2c774c53f7ccfa85d420d1b0ff6fa154330f`. Its normal pull-request run
+At report collection, draft PR #12 pointed at
+`50c1e2cd14f120e5f71b8b3c8d6239a82ef84a7b`. Its earlier head
+`f01c2c774c53f7ccfa85d420d1b0ff6fa154330f` had a normal pull-request run
 [48700146180](https://github.com/makerdan/EES-Parts-ID/actions/runs/48700146180)
-completed with failure: `Portable validation` stopped at
-`validation-runtime-contract` because the test could not create
-`.local/tasks/tier-plan-mode-5887.md` when the ignored `.local/tasks` directory
-was absent in GitHub's checkout. The `CI / required` aggregator consequently
-failed. This is an exact-head result for PR #12, not for the analyzed workspace
-revision. The fixture fix is being prepared for a normal PR update; its result
-is not yet available. No workflow was dispatched or rerun.
+failed at `validation-runtime-contract`: a clean GitHub checkout lacked the
+ignored `.local/tasks` directory that the fixture tried to write into. That
+fixture now creates its temporary directory.
+
+The exact run for PR head
+`50c1e2cd14f120e5f71b8b3c8d6239a82ef84a7b`,
+[48702015436](https://github.com/makerdan/EES-Parts-ID/actions/runs/48702015436),
+completed with failure at `failure-gate-package-sync`. The check found that the
+tracked Failure Gate archive did not include the current
+`scripts/lib/disposable-postgres.mjs`. After the run, the supported publisher
+refreshed the archive; the local Failure Gate contract and read-only package
+check passed. A normal PR update with that refreshed archive is prepared, but
+its exact-head result was not available at report collection. These are exact
+results for their respective PR commits, not for the analyzed workspace
+revision. No workflow was dispatched or rerun.
 
 The GitHub push response also reported 74 Dependabot alerts on protected
 `main` (4 critical, 27 high, 30 moderate, 13 low). That alert count belongs to
@@ -326,14 +335,14 @@ the default branch and is not an audit result for this workspace revision.
 ## Gaps, risks, and next actions
 
 - **Exact workspace run — owner: CI maintainer.** The analyzed workspace
-  revision `9ede584857a98ad937a358762d53902463dce96d` has no Actions run.
+  revision `0f6080597b534d1efd2f6f661c40372be1cdfd73` has no Actions run.
   Review the next normal PR update's exact-head run, attempt, jobs, and logs.
   Never dispatch or rerun a workflow to manufacture evidence.
 - **PR #12 validation failure — owner: CI maintainer.** The existing draft
-  head's run `48700146180` failed when the runtime contract tried to write into
-  the absent ignored `.local/tasks` directory. The workspace fix must pass
-  locally and on a subsequent normal PR update before the check can be called
-  green.
+  had two exact-head failures: run `48700146180` exposed the clean-checkout
+  fixture directory issue, and run `48702015436` found a stale packaged
+  Failure Gate archive. Both causes have local fixes; inspect the next normal
+  PR update's exact-head run before calling CI green.
 - **Protected-main maintenance — owner: repository maintainer.** GitHub
   reports 74 default-branch Dependabot alerts. Inspect and prioritize the exact
   alert records separately; the workspace audit does not clear them.
