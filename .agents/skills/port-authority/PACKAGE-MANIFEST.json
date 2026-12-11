@@ -1,0 +1,113 @@
+{
+  "schemaVersion": 1,
+  "skillIdentity": "port-authority",
+  "revisionLabel": "standing-quiescent-recovery",
+  "files": [
+    {
+      "path": "README.md",
+      "role": "explanatory",
+      "bytes": 2625,
+      "sha256": "9dc85bbc007458c807ba3c24708a7983aea96edacf501713408d0d078d5bf1f6"
+    },
+    {
+      "path": "REVISION-NOTES.md",
+      "role": "explanatory",
+      "bytes": 3945,
+      "sha256": "3f084558b29652ec62f2aa3466d35484d514070887b282ea2739ff4331483a07"
+    },
+    {
+      "path": "SKILL.md",
+      "role": "normative",
+      "bytes": 19254,
+      "sha256": "c2744df060ff1d814b8276cdd0cfaa4631dc31fecf049d1c3aa883ada82ddbc0"
+    },
+    {
+      "path": "reference/advanced-controls.md",
+      "role": "normative",
+      "bytes": 10258,
+      "sha256": "80f1375158de7731bf7400df04bcd8d7cfd8ab6d7dc3e0d675f0ad1f7e4b469f"
+    },
+    {
+      "path": "reference/runtime-contract.md",
+      "role": "normative",
+      "bytes": 16793,
+      "sha256": "95d0fc265dc72807b296a2e0ff013dfb57da49d1fea95114d32f5209f506b9b8"
+    },
+    {
+      "path": "reference/symptom-guidance.md",
+      "role": "normative",
+      "bytes": 2698,
+      "sha256": "04dcc93e8c09904a2a90b53d27e85248bc7d18e20cc906b165ed16591906a3c4"
+    },
+    {
+      "path": "scripts/free-ports.mjs",
+      "role": "runtime",
+      "bytes": 14936,
+      "sha256": "ab8a9d4fa64023e1b7a99c66d814af51ad3636de0733b049f6d21a6aed8fef6d"
+    },
+    {
+      "path": "scripts/host-capabilities.mjs",
+      "role": "runtime",
+      "bytes": 1713,
+      "sha256": "60882b93afce05f2a353121e234392c53c5a06fdce517fa7ab3d6db7acedf24f"
+    },
+    {
+      "path": "scripts/recover-lock.mjs",
+      "role": "runtime",
+      "bytes": 10186,
+      "sha256": "495ca42f80ed62fce822da6564a3d084486237cd113433e209f127eea1428769"
+    },
+    {
+      "path": "scripts/runtime-environment.mjs",
+      "role": "runtime",
+      "bytes": 3591,
+      "sha256": "8034560b408952106f394bc2d8bd23829f73e84d225182e9e95c261eb02851e4"
+    },
+    {
+      "path": "scripts/validation-lock.mjs",
+      "role": "runtime",
+      "bytes": 30538,
+      "sha256": "b84acef317e3ee1d4561a25f9dcf6a071dc844410900462cd7a01e9292a3d863"
+    },
+    {
+      "path": "tests/core.test.mjs",
+      "role": "test",
+      "bytes": 11168,
+      "sha256": "062d66a8761480c329686319c5c168df9160189c5c96fb216f8b8dcc72fee959"
+    },
+    {
+      "path": "tests/hardening.test.mjs",
+      "role": "test",
+      "bytes": 80836,
+      "sha256": "b44f2e0b21fac18638f287faba4811e7628e962d4e72d30f6e359b2b679b0b8c"
+    },
+    {
+      "path": "tests/recovery.test.mjs",
+      "role": "test",
+      "bytes": 9244,
+      "sha256": "3dcb1cdd18e57b28f9fe4717c3adadce24307befafe93e66a8616776294e3a5c"
+    },
+    {
+      "path": "usage-prompt.txt",
+      "role": "explanatory",
+      "bytes": 708,
+      "sha256": "2b5aaf40b53431176b4227c963d108832254f156f5f0a031727da538b5e18958"
+    }
+  ],
+  "identityFiles": [
+    "SKILL.md",
+    "reference/advanced-controls.md",
+    "reference/runtime-contract.md",
+    "reference/symptom-guidance.md",
+    "scripts/free-ports.mjs",
+    "scripts/host-capabilities.mjs",
+    "scripts/recover-lock.mjs",
+    "scripts/runtime-environment.mjs",
+    "scripts/validation-lock.mjs",
+    "tests/core.test.mjs",
+    "tests/hardening.test.mjs",
+    "tests/recovery.test.mjs"
+  ],
+  "safetyPackageSha256": "7d1a118513773befa92239e1d88cbcda14c967e2b86aeff110d403e4cc313722",
+  "previousSafetyPackageSha256": "51e4c0419b628771e0f70635338c9d6e02417edb282b6d1f9754f96d82959bdb"
+}

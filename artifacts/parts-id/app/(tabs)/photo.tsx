@@ -50,7 +50,7 @@ export default function PhotoScreen() {
   const { width, height } = useWindowDimensions();
   const isLandscape = width > height;
   const bottomClearance = isLandscape ? 84 : 120;
-  const { textFontScale, isAdmin, adminToken, setPinnedParts, setPendingMapFocus, setPendingMeasureSearch, showToast } = useApp();
+  const { textFontScale, isAdmin, adminToken, setPinnedParts, setPendingMapFocus, setPendingMapBinIntent, setPendingMeasureSearch, showToast } = useApp();
   const [images, setImages] = useState<Array<{ uri: string; base64: string }>>([]);
   const [keywords, setKeywords] = useState("");
   const [vendor, setVendor] = useState("");
@@ -80,6 +80,7 @@ export default function PhotoScreen() {
   const { handleShowOnMap, handleVariantsToggle, handleVariantSelect } = useMapPinHandlers({
     setPinnedParts,
     setPendingMapFocus,
+    setPendingMapBinIntent,
     showToast,
   });
 

@@ -28,11 +28,25 @@ jest.mock("expo-auth-session", () => ({
 // ── @clerk/expo ──────────────────────────────────────────────────────────────
 // Platform.OS is "ios" in the RN mock, so the native path (startSSOFlow) runs.
 const mockStartSSOFlow = jest.fn();
+const mockAuthenticateWithRedirect = jest.fn();
 
-jest.mock("@clerk/expo", () => ({
-  useSSO: () => ({ startSSOFlow: mockStartSSOFlow }),
-  useClerk: () => ({ client: null }),
-}));
+jest.mock("@clerk/expo", () => {
+  const {
+    assertClerkMockContract,
+    createClerkExpoMock,
+  } = jest.requireActual("../__mocks__/clerk-expo");
+  const clerkMock = createClerkExpoMock({
+    useSSO: () => ({ startSSOFlow: mockStartSSOFlow }),
+    useClerk: () => ({
+      client: { signIn: { authenticateWithRedirect: mockAuthenticateWithRedirect } },
+    }),
+  });
+  return assertClerkMockContract(
+    clerkMock,
+    ["useSSO", "useClerk"],
+    "oauthButtonsResilience",
+  );
+});
 
 // ── @/contexts/AppContext ────────────────────────────────────────────────────
 const mockShowToast = jest.fn();
@@ -58,6 +72,7 @@ jest.mock("@/hooks/useColors", () => ({
 }));
 
 import React from "react";
+import { Platform } from "react-native";
 import { act, fireEvent, render } from "@testing-library/react-native";
 
 import { OAuthButtons } from "@/components/OAuthButtons";
@@ -73,19 +88,95 @@ const flushMicrotasks = () =>
 
 type RenderResult = Awaited<ReturnType<typeof render>>;
 
-// True when the label text is NOT visible (meaning the ActivityIndicator
-// replaced it — i.e. that button is in its loading state).
-function isButtonLoading(result: RenderResult, label: string): boolean {
-  return result.queryByText(label) === null;
+type Provider = "google" | "apple";
+type Mode = "sign-in" | "sign-up";
+
+async function pressOAuthWithoutAwaitingHandler(
+  result: RenderResult,
+  provider: Provider,
+) {
+  await act(async () => {
+    result.getByTestId(`oauth-${provider}-button`).props.onPress();
+    await Promise.resolve();
+  });
+}
+
+function expectProviderFeedback(
+  result: RenderResult,
+  activeProvider: Provider | null,
+) {
+  for (const provider of ["google", "apple"] as const) {
+    const button = result.getByTestId(`oauth-${provider}-button`);
+    const selected = provider === activeProvider;
+    const label =
+      provider === "google" ? "Continue with Google" : "Continue with Apple";
+    const icon = provider === "google" ? "G" : "\uF8FF";
+
+    expect(button.props.accessibilityRole).toBe("button");
+    expect(button.props.accessibilityLabel).toBe(label);
+    expect(button.props.disabled).toBe(activeProvider !== null);
+    expect(button.props.accessibilityState).toEqual({
+      disabled: activeProvider !== null,
+      busy: selected,
+    });
+    expect(button.props["aria-busy"]).toBe(selected);
+    expect(result.queryByTestId(`oauth-${provider}-spinner`) !== null).toBe(
+      selected,
+    );
+    expect(result.queryByText(label) !== null).toBe(!selected);
+    expect(result.queryByText(icon) !== null).toBe(!selected);
+
+    const styleEntries = Array.isArray(button.props.style)
+      ? button.props.style.flat(Infinity)
+      : [button.props.style];
+    expect(
+      styleEntries.some(
+        (style) => style && typeof style === "object" && style.opacity === 0.6,
+      ),
+    ).toBe(selected);
+  }
 }
 
 // ── Setup ─────────────────────────────────────────────────────────────────────
 
 beforeEach(() => {
+  Platform.OS = "ios";
   jest.useFakeTimers({ doNotFake: ["setImmediate", "nextTick"] });
   mockReplace.mockClear();
   mockStartSSOFlow.mockReset();
   mockShowToast.mockClear();
+  mockAuthenticateWithRedirect.mockReset();
+});
+
+describe("OAuthButtons — web redirect destinations", () => {
+  const originalWindow = (global as Record<string, unknown>).window;
+  const originalOrigin = process.env.EXPO_PUBLIC_APP_URL;
+  afterEach(() => {
+    Platform.OS = "ios";
+    (global as Record<string, unknown>).window = originalWindow;
+    if (originalOrigin === undefined) delete process.env.EXPO_PUBLIC_APP_URL;
+    else process.env.EXPO_PUBLIC_APP_URL = originalOrigin;
+  });
+
+  it.each([
+    ["sign-in", "google"], ["sign-in", "apple"],
+    ["sign-up", "google"], ["sign-up", "apple"],
+  ] as const)("uses distinct callback/completion destinations for %s %s", async (mode, provider) => {
+    Platform.OS = "web";
+    delete process.env.EXPO_PUBLIC_APP_URL;
+    (global as Record<string, unknown>).window = {
+      location: { origin: "https://test.example" },
+    };
+    mockAuthenticateWithRedirect.mockResolvedValue(undefined);
+    const result = await render(<OAuthButtons mode={mode} />);
+    await fireEvent.press(result.getByTestId(`oauth-${provider}-button`));
+    expect(mockAuthenticateWithRedirect).toHaveBeenCalledWith({
+      strategy: `oauth_${provider}`,
+      redirectUrl: "https://test.example/sso-callback",
+      redirectUrlComplete: "https://test.example/",
+    });
+    expect(mockStartSSOFlow).not.toHaveBeenCalled();
+  });
 });
 
 afterEach(() => {
@@ -95,127 +186,152 @@ afterEach(() => {
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
 
-describe("OAuthButtons — shared loading flag (F-046)", () => {
-  it("disables both provider buttons while a Google OAuth flow is in flight", async () => {
-    // startSSOFlow hangs forever — simulates a slow OAuth flow
-    mockStartSSOFlow.mockReturnValue(new Promise(() => {}));
+describe("OAuthButtons — provider-specific feedback (F-046)", () => {
+  it.each([
+    ["sign-in", "google"],
+    ["sign-in", "apple"],
+    ["sign-up", "google"],
+    ["sign-up", "apple"],
+  ] as const)(
+    "shows only %s %s as active while preventing a second provider launch",
+    async (mode: Mode, provider: Provider) => {
+      mockStartSSOFlow.mockReturnValue(new Promise(() => {}));
+      const result = await render(<OAuthButtons mode={mode} />);
 
-    const result = await render(<OAuthButtons mode="sign-in" />);
-    await flushMicrotasks();
+      expectProviderFeedback(result, null);
+      await pressOAuthWithoutAwaitingHandler(result, provider);
+      expectProviderFeedback(result, provider);
 
-    // Both labels visible → both idle
-    expect(isButtonLoading(result, "Continue with Google")).toBe(false);
-    expect(isButtonLoading(result, "Continue with Apple")).toBe(false);
+      const otherProvider = provider === "google" ? "apple" : "google";
+      await fireEvent.press(result.getByTestId(`oauth-${otherProvider}-button`));
+      expect(mockStartSSOFlow).toHaveBeenCalledTimes(1);
+      expectProviderFeedback(result, provider);
+    },
+  );
 
-    // Press Google — RTLRN bubbles press up to the enclosing Pressable
-    await act(async () => {
-      fireEvent.press(result.getByText("Continue with Google"));
-    });
-    await flushMicrotasks();
+  it.each([
+    ["google", "success"],
+    ["google", "cancellation"],
+    ["google", "failure"],
+    ["apple", "success"],
+    ["apple", "cancellation"],
+    ["apple", "failure"],
+  ] as const)(
+    "resets %s feedback after %s and allows retry",
+    async (provider: Provider, outcome: "success" | "cancellation" | "failure") => {
+      if (outcome === "success") {
+        mockStartSSOFlow.mockResolvedValueOnce({
+          createdSessionId: null,
+          setActive: jest.fn(),
+        });
+      } else if (outcome === "cancellation") {
+        mockStartSSOFlow.mockRejectedValueOnce(new Error("OAuth flow cancelled"));
+      } else {
+        mockStartSSOFlow.mockRejectedValueOnce(new Error("Network request failed"));
+      }
 
-    // Both labels replaced by ActivityIndicator → both buttons in loading state
-    expect(isButtonLoading(result, "Continue with Google")).toBe(true);
-    expect(isButtonLoading(result, "Continue with Apple")).toBe(true);
-  });
+      const result = await render(<OAuthButtons mode="sign-in" />);
+      await pressOAuthWithoutAwaitingHandler(result, provider);
+      await flushMicrotasks();
+      expectProviderFeedback(result, null);
 
-  it("re-enables buttons and shows a timeout error after 60 seconds", async () => {
-    mockStartSSOFlow.mockReturnValue(new Promise(() => {}));
+      mockStartSSOFlow.mockResolvedValueOnce({
+        createdSessionId: null,
+        setActive: jest.fn(),
+      });
+      await pressOAuthWithoutAwaitingHandler(result, provider);
+      await flushMicrotasks();
+      expect(mockStartSSOFlow).toHaveBeenCalledTimes(2);
+      expectProviderFeedback(result, null);
+    },
+  );
 
-    const result = await render(<OAuthButtons mode="sign-in" />);
-    await flushMicrotasks();
+  it.each(["google", "apple"] as const)(
+    "clears only %s feedback on timeout and permits retry",
+    async (provider: Provider) => {
+      mockStartSSOFlow.mockReturnValueOnce(new Promise(() => {}));
+      const result = await render(<OAuthButtons mode="sign-in" />);
 
-    // Kick off Google flow
-    await act(async () => {
-      fireEvent.press(result.getByText("Continue with Google"));
-    });
-    await flushMicrotasks();
+      await pressOAuthWithoutAwaitingHandler(result, provider);
+      expectProviderFeedback(result, provider);
 
-    // In-flight — both labels hidden
-    expect(isButtonLoading(result, "Continue with Google")).toBe(true);
-    expect(isButtonLoading(result, "Continue with Apple")).toBe(true);
+      await act(async () => {
+        jest.advanceTimersByTime(60_000);
+      });
+      await flushMicrotasks();
 
-    // Advance past 60s timeout
-    await act(async () => { jest.advanceTimersByTime(60_000); });
-    await flushMicrotasks();
+      expectProviderFeedback(result, null);
+      expect(
+        result.queryByText("Sign-in timed out. Please try again."),
+      ).toBeTruthy();
+      expect(mockShowToast).toHaveBeenCalledWith(
+        "Sign-in timed out. Please try again.",
+        "error",
+      );
 
-    // Labels visible again — loading cleared
-    expect(isButtonLoading(result, "Continue with Google")).toBe(false);
-    expect(isButtonLoading(result, "Continue with Apple")).toBe(false);
+      mockStartSSOFlow.mockResolvedValueOnce({
+        createdSessionId: null,
+        setActive: jest.fn(),
+      });
+      await pressOAuthWithoutAwaitingHandler(result, provider);
+      await flushMicrotasks();
+      expect(mockStartSSOFlow).toHaveBeenCalledTimes(2);
+      expectProviderFeedback(result, null);
+    },
+  );
 
-    // Timeout error message shown inline
-    expect(result.queryByText("Sign-in timed out. Please try again.")).toBeTruthy();
-
-    // showToast called so the error survives navigation to sign-up/login
-    expect(mockShowToast).toHaveBeenCalledWith(
-      "Sign-in timed out. Please try again.",
-      "error",
+  it("does not let a timed-out Google attempt clear a newer Apple attempt", async () => {
+    let resolveGoogle!: (value: unknown) => void;
+    mockStartSSOFlow.mockReturnValueOnce(
+      new Promise<unknown>((resolve) => {
+        resolveGoogle = resolve;
+      }),
     );
-  });
-
-  it("shows a toast when the provider flow throws an error, so the message survives navigation", async () => {
-    // startSSOFlow rejects with a non-cancel error
-    mockStartSSOFlow.mockRejectedValue(new Error("Network request failed"));
 
     const result = await render(<OAuthButtons mode="sign-in" />);
-    await flushMicrotasks();
+    await pressOAuthWithoutAwaitingHandler(result, "google");
+    expectProviderFeedback(result, "google");
 
     await act(async () => {
-      fireEvent.press(result.getByText("Continue with Google"));
+      jest.advanceTimersByTime(60_000);
     });
     await flushMicrotasks();
+    expectProviderFeedback(result, null);
 
-    // Inline error shown
-    expect(result.queryByText("Google sign-in failed. Please try again.")).toBeTruthy();
+    mockStartSSOFlow.mockReturnValueOnce(new Promise(() => {}));
+    await pressOAuthWithoutAwaitingHandler(result, "apple");
+    expectProviderFeedback(result, "apple");
 
-    // Toast fired so the message persists if the user navigates to sign-up
+    await act(async () => {
+      resolveGoogle({ createdSessionId: null, setActive: jest.fn() });
+      await Promise.resolve();
+    });
+    await flushMicrotasks();
+    expectProviderFeedback(result, "apple");
+  });
+
+  it("keeps Apple hidden on Android", async () => {
+    Platform.OS = "android";
+    const result = await render(<OAuthButtons mode="sign-in" />);
+
+    expect(result.getByTestId("oauth-google-button")).toBeTruthy();
+    expect(result.queryByTestId("oauth-apple-button")).toBeNull();
+  });
+
+  it("shows a toast when the provider flow fails", async () => {
+    mockStartSSOFlow.mockRejectedValue(new Error("Network request failed"));
+    const result = await render(<OAuthButtons mode="sign-in" />);
+
+    await pressOAuthWithoutAwaitingHandler(result, "google");
+    await flushMicrotasks();
+
+    expect(
+      result.queryByText("Google sign-in failed. Please try again."),
+    ).toBeTruthy();
     expect(mockShowToast).toHaveBeenCalledWith(
       "Google sign-in failed. Please try again.",
       "error",
     );
-  });
-
-  it("stale attempt settling after timeout does not clear a new in-flight attempt", async () => {
-    // First attempt: controllable — we decide when it resolves
-    let resolveFirst!: (v: unknown) => void;
-    mockStartSSOFlow.mockReturnValueOnce(
-      new Promise<unknown>((res) => { resolveFirst = res; }),
-    );
-
-    const result = await render(<OAuthButtons mode="sign-in" />);
-    await flushMicrotasks();
-
-    // Start first (Google) attempt
-    await act(async () => {
-      fireEvent.press(result.getByText("Continue with Google"));
-    });
-    await flushMicrotasks();
-
-    // Advance 60s → timeout fires, buttons re-enabled
-    await act(async () => { jest.advanceTimersByTime(60_000); });
-    await flushMicrotasks();
-
-    // Buttons re-enabled after timeout
-    expect(isButtonLoading(result, "Continue with Google")).toBe(false);
-    expect(isButtonLoading(result, "Continue with Apple")).toBe(false);
-
-    // Start a second (Apple) attempt — hangs indefinitely
-    mockStartSSOFlow.mockReturnValue(new Promise(() => {}));
-    await act(async () => {
-      fireEvent.press(result.getByText("Continue with Apple"));
-    });
-    await flushMicrotasks();
-
-    // Second attempt in flight — both labels hidden
-    expect(isButtonLoading(result, "Continue with Apple")).toBe(true);
-
-    // First (stale) attempt resolves — per-attempt token must block it from
-    // interfering with the second attempt's lock on the loading state.
-    await act(async () => {
-      resolveFirst({ createdSessionId: null, setActive: jest.fn() });
-    });
-    await flushMicrotasks();
-
-    // Apple flow still running — label must still be hidden
-    expect(isButtonLoading(result, "Continue with Apple")).toBe(true);
+    expectProviderFeedback(result, null);
   });
 });

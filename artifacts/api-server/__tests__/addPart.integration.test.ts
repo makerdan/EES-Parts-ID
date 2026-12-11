@@ -30,29 +30,37 @@ jest.mock("@workspace/integrations-openai-ai-server/batch", () => ({
 // ── Imports ───────────────────────────────────────────────────────────────────
 import supertest from "supertest";
 import app from "../src/app";
-import { signAdminToken } from "./helpers/adminAuth";
+import { ADMIN_TEST_USER_ID, signAdminToken } from "./helpers/adminAuth";
 import { db, inventoryTable } from "@workspace/db";
 import { sql } from "drizzle-orm";
+import { workerQualifiedUserId } from "./helpers/testDb";
+import { setTestEnv } from "./helpers/testEnv";
 
 // ── Setup / teardown ──────────────────────────────────────────────────────────
 const ADMIN_SECRET = "jest-addpart-test-secret";
 let adminToken: string;
 
-const CATALOG_PREFIX = "JEST-ADDPART-";
+const CATALOG_PREFIX = `${workerQualifiedUserId("JEST-ADDPART")}-`;
+const DECOY_CATALOG = `${workerQualifiedUserId("JEST-ADDPART", `other-${process.pid}-${process.env.JEST_WORKER_ID ?? "single"}`)}-concurrent-decoy`;
 
 async function cleanupAddPartRows() {
   await db
     .delete(inventoryTable)
-    .where(sql`${inventoryTable.catalog} LIKE ${"JEST-ADDPART-%"}`);
+    .where(sql`${inventoryTable.catalog} LIKE ${CATALOG_PREFIX + "%"}`);
 }
 
 beforeAll(async () => {
   adminToken = signAdminToken(Date.now(), ADMIN_SECRET);
   await cleanupAddPartRows();
+  await db.insert(inventoryTable).values({
+    vendor: "JEST", catalog: DECOY_CATALOG, description: "concurrent decoy",
+    binLocations: [], aiKeywords: [],
+  }).onConflictDoNothing();
 }, 30_000);
 
 afterAll(async () => {
   await cleanupAddPartRows();
+  await db.delete(inventoryTable).where(sql`${inventoryTable.catalog} = ${DECOY_CATALOG}`);
   // NOTE: do NOT call cleanupFixtures() here — it deletes JEST-ITG-% rows
   // that belong to inventory.integration.test.ts and would cause flakiness
   // when jest runs test files in parallel.
@@ -67,6 +75,12 @@ afterEach(async () => {
 // ─────────────────────────────────────────────────────────────────────────────
 
 describe("POST /api/inventory/add-part", () => {
+  it("preserves a similarly-prefixed fixture owned by another invocation", async () => {
+    await cleanupAddPartRows();
+    const rows = await db.select({ catalog: inventoryTable.catalog }).from(inventoryTable)
+      .where(sql`${inventoryTable.catalog} = ${DECOY_CATALOG}`);
+    expect(rows).toEqual([{ catalog: DECOY_CATALOG }]);
+  });
   // ── Auth ──────────────────────────────────────────────────────────────────
 
   it("returns 401 when no Authorization header is provided", async () => {
@@ -195,6 +209,37 @@ describe("POST /api/inventory/add-part", () => {
       .where(sql`${inventoryTable.catalog} = ${catalog}`);
     expect(rows.length).toBe(1);
     expect(rows[0]!.vendor).toBe("JEST-VENDOR");
+  });
+
+  it("returns a newly persisted part in an immediate search", async () => {
+    const catalog = `${CATALOG_PREFIX}SEARCH-001`;
+    const restoreTestEnv = setTestEnv({ TEST_DEFAULT_AUTH_USER: ADMIN_TEST_USER_ID });
+    try {
+      const created = await supertest(app)
+        .post("/api/inventory/add-part")
+        .set("Authorization", `Bearer ${adminToken}`)
+        .send({ vendor: "JEST-VENDOR", catalog, binLocation: "08-04-503" })
+        .expect(201);
+
+      const persisted = await db
+        .select()
+        .from(inventoryTable)
+        .where(sql`${inventoryTable.catalog} = ${catalog}`);
+      expect(persisted).toHaveLength(1);
+      expect(persisted[0]!.id).toBe(created.body.item.id);
+
+      const search = await supertest(app)
+        .post("/api/inventory/search")
+        .send({ catalog })
+        .expect(200);
+      const result = search.body.results.find(
+        (candidate: { item: { id: number } }) => candidate.item.id === created.body.item.id,
+      );
+      expect(result).toBeDefined();
+      expect(result.item.binLocations).toEqual(["08-04-503"]);
+    } finally {
+      restoreTestEnv();
+    }
   });
 
   // ── Duplicate detection ───────────────────────────────────────────────────

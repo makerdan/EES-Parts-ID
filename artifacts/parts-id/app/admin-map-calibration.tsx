@@ -11,6 +11,7 @@
  */
 import { Feather } from "@expo/vector-icons";
 import AsyncStorage from "@react-native-async-storage/async-storage";
+import { resolveZonePlacement } from "@workspace/zone-validation";
 import { useRouter } from "expo-router";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -65,17 +66,32 @@ function emptySlot(): SlotForm {
   return { name: "", worldXStr: "", worldYStr: "" };
 }
 
+// Matches the server's saved-name limit; both save paths shorten to this length.
+const ANCHOR_NAME_MAX_LENGTH = 80;
+
+function limitAnchorName(name: string): string {
+  return name.slice(0, ANCHOR_NAME_MAX_LENGTH);
+}
+
 function anchorToForm(a: MapAnchor): SlotForm {
   return {
-    name: a.name,
+    name: limitAnchorName(a.name),
     worldXStr: String(a.worldX),
     worldYStr: String(a.worldY),
   };
 }
 
-function safeParseFloat(s: string): number | null {
-  const n = parseFloat(s.trim());
-  return isFinite(n) ? n : null;
+const FINITE_NUMBER_PATTERN = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
+
+function safeParseFiniteNumber(s: string): number | null {
+  const trimmed = s.trim();
+  if (!FINITE_NUMBER_PATTERN.test(trimmed)) return null;
+  const n = Number(trimmed);
+  return Number.isFinite(n) ? n : null;
+}
+
+function isMalformedCoordinate(s: string): boolean {
+  return s.trim() !== "" && safeParseFiniteNumber(s) === null;
 }
 
 // ── Main screen ──────────────────────────────────────────────────────────────
@@ -85,8 +101,13 @@ export default function AdminMapCalibrationScreen() {
   const { isLoading, adminToken, isAdmin } = useApp();
   const router = useRouter();
 
-  const { anchors, upsertAnchor, deleteAnchor } = useMapAnchors(adminToken);
-  const { zones, alignment: zoneAlignment, refetch: refetchZones } = useWarehouseZones();
+  const { anchors, upsertAnchor, replaceAnchorSet, deleteAnchor } = useMapAnchors(adminToken);
+  const {
+    zones,
+    alignment: zoneAlignment,
+    anchors: liveMapAnchors,
+    refetch: refetchZones,
+  } = useWarehouseZones();
 
   // Slot form state (indexed 0–2 for slots 1–3)
   const [forms, setForms] = useState<[SlotForm, SlotForm, SlotForm]>([emptySlot(), emptySlot(), emptySlot()]);
@@ -102,11 +123,13 @@ export default function AdminMapCalibrationScreen() {
   // same synchronous event batch before React has flushed the isConfirming state.
   const confirmingRef = useRef(false);
   const [confirmError, setConfirmError] = useState<string | null>(null);
-  // Snapshot of the reviewed draft anchors.  Taken on the FIRST Confirm press
-  // and reused on retries so that mid-confirm refetch calls (triggered by each
-  // successful upsertAnchor inside useMapAnchors) cannot overwrite forms/svgCoords
-  // and corrupt the pending slot writes before they complete.  Cleared on full
-  // success or when the admin explicitly goes back to the edit step to re-adjust.
+  // True when the server rejected the reviewed set as invalid. Resending the
+  // same snapshot cannot succeed, so Confirm stays disabled until the admin
+  // goes back to adjust the anchors.
+  const [confirmRejected, setConfirmRejected] = useState(false);
+  // Snapshot of the reviewed draft anchors. Taken on the first Confirm press
+  // and reused on retries so the exact reviewed set is committed each time.
+  // Cleared on success or when the admin goes back to edit.
   const confirmedSnapshotRef = useRef<Array<AnchorPoint> | null>(null);
 
   // Per-slot deleting state
@@ -115,6 +138,9 @@ export default function AdminMapCalibrationScreen() {
   const [savingSlot, setSavingSlot] = useState<[boolean, boolean, boolean]>([false, false, false]);
   const [saveErrorSlot, setSaveErrorSlot] = useState<[string | null, string | null, string | null]>([null, null, null]);
   const [savedSlot, setSavedSlot] = useState<[boolean, boolean, boolean]>([false, false, false]);
+  const hasMalformedCoordinate = forms.some((form) =>
+    isMalformedCoordinate(form.worldXStr) || isMalformedCoordinate(form.worldYStr),
+  );
 
   // Floor-plan SVG layout
   const [mapW, setMapW] = useState(0);
@@ -196,12 +222,12 @@ export default function AdminMapCalibrationScreen() {
       const coord = svgCoords[i];
       const form = forms[i];
       if (!form || !coord) return null;
-      const wx = safeParseFloat(form.worldXStr);
-      const wy = safeParseFloat(form.worldYStr);
+      const wx = safeParseFiniteNumber(form.worldXStr);
+      const wy = safeParseFiniteNumber(form.worldYStr);
       if (wx === null || wy === null) return null;
       pts.push({
         id: i + 1,
-        name: form.name || `Anchor ${i + 1}`,
+        name: limitAnchorName(form.name || `Anchor ${i + 1}`),
         svgX: coord.x,
         svgY: coord.y,
         worldX: wx,
@@ -232,8 +258,8 @@ export default function AdminMapCalibrationScreen() {
       const coord = svgCoords[i];
       const form = forms[i];
       if (!form) continue;
-      const wx = safeParseFloat(form.worldXStr);
-      const wy = safeParseFloat(form.worldYStr);
+      const wx = safeParseFiniteNumber(form.worldXStr);
+      const wy = safeParseFiniteNumber(form.worldYStr);
       if (serverAnchor) {
         // Local coord placed and differs from server
         if (coord && (
@@ -255,6 +281,27 @@ export default function AdminMapCalibrationScreen() {
   const contentVB = svgData?.contentViewBox;
   const vbW = contentVB?.w ?? SVG_VIEWBOX_W;
   const vbH = contentVB?.h ?? SVG_VIEWBOX_H;
+
+  // Edit mode must match the live Map's zone-placement decision. In
+  // particular, resolveZonePlacement knows the one corrected warehouse SVG
+  // whose saved zones may still use the original drawing frame. This is a
+  // render-only transform; saved zone geometry and anchor values stay intact.
+  const liveZonePlacement = useMemo(() => {
+    if (!svgXml) return null;
+    return resolveZonePlacement({
+      svg: svgXml,
+      zones,
+      anchors: liveMapAnchors,
+      alignment: zoneAlignment,
+    });
+  }, [svgXml, zones, liveMapAnchors, zoneAlignment]);
+  const liveOverlayTransformStr = liveZonePlacement && !liveZonePlacement.unsafe
+    ? matrixToSvgString(liveZonePlacement.matrix)
+    : null;
+  const zonePlacementWarning = liveZonePlacement?.warning ??
+    (!svgXml && zones.length > 0
+      ? "Zone placement cannot be verified because the floor plan is unavailable."
+      : null);
 
   // Convert a screen tap (in the map view) → SVG viewBox coordinates
   function screenToSvgCoords(screenX: number, screenY: number): { x: number; y: number } {
@@ -286,7 +333,12 @@ export default function AdminMapCalibrationScreen() {
       next[pickingSlot] = false;
       return next;
     });
-    const match = findNearestZoneCorner(svgPt, zones, zoneAlignment);
+    // Snap only when the live overlay has a verified placement. Project zone
+    // corners with that same matrix, but retain the raw zone-space coordinates
+    // returned for the anchor form.
+    const match = liveZonePlacement && !liveZonePlacement.unsafe
+      ? findNearestZoneCorner(svgPt, zones, zoneAlignment, undefined, liveZonePlacement.matrix)
+      : null;
     if (match) {
       setForms((prev) => {
         const next = [...prev] as typeof prev;
@@ -300,7 +352,7 @@ export default function AdminMapCalibrationScreen() {
     }
     setPickingSlot(null);
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [pickingSlot, mapW, mapH, vbW, vbH, contentVB, zones, zoneAlignment]);
+  }, [pickingSlot, mapW, mapH, vbW, vbH, contentVB, zones, zoneAlignment, liveZonePlacement]);
 
   const tapGesture = Gesture.Tap()
     .runOnJS(true)
@@ -310,28 +362,27 @@ export default function AdminMapCalibrationScreen() {
     });
 
   // ── Atomic confirm ───────────────────────────────────────────────────────
-  // Writes all three draft anchors to the server sequentially. On any failure
+  // Writes the reviewed three-anchor set to the server as one transaction.
   // Helper: return from review step back to edit, discarding the confirm cycle.
   // Clears confirmedSnapshotRef so the next Confirm session takes a fresh snapshot.
   const goBackToEdit = useCallback(() => {
     confirmedSnapshotRef.current = null;
+    setConfirmRejected(false);
+    setConfirmError(null);
     setStep("edit");
   }, []);
 
-  // the operation stops and shows a retry-able error — no partial set is applied
-  // to the live cache. Only on full success is AsyncStorage invalidated so the
-  // Map tab reloads with the new alignment.
+  // A failure leaves the active set untouched and shows a retryable error.
+  // Only a successful response invalidates the Map tab's cached alignment.
   const handleConfirm = useCallback(async () => {
     // confirmingRef guards synchronous double-taps (before the re-render that
     // would flip isConfirming); isConfirming guards subsequent renders.
-    if (!draftAnchors || !draftTransformMatrix || confirmingRef.current || isConfirming) return;
+    if (hasMalformedCoordinate || !draftAnchors || !draftTransformMatrix || confirmingRef.current || isConfirming || confirmRejected) return;
 
     // Take a snapshot of the reviewed draft on the first Confirm press and reuse
-    // it on every retry.  This prevents the anchor-sync useEffect (triggered by
-    // each upsertAnchor's internal refetch) from overwriting forms/svgCoords for
-    // not-yet-saved slots between the partial write and the retry Confirm press.
+    // it on every retry, even if a failed request is followed by a background refresh.
     if (!confirmedSnapshotRef.current) {
-      confirmedSnapshotRef.current = [...draftAnchors];
+      confirmedSnapshotRef.current = draftAnchors.map((point) => ({ ...point }));
     }
     const snapshot = confirmedSnapshotRef.current;
 
@@ -339,33 +390,40 @@ export default function AdminMapCalibrationScreen() {
     setIsConfirming(true);
     setConfirmError(null);
 
-    for (const pt of snapshot) {
-      const slot = pt.id as 1 | 2 | 3;
-      const payload: UpsertAnchorPayload = {
-        name: pt.name,
-        svgX: pt.svgX,
-        svgY: pt.svgY,
-        worldX: pt.worldX,
-        worldY: pt.worldY,
-      };
-      const result = await upsertAnchor(slot, payload);
-      if (!result.ok) {
-        confirmingRef.current = false;
-        setIsConfirming(false);
-        setConfirmError("Could not save all anchors. Check your connection and try again.");
-        // Do NOT clear confirmedSnapshotRef — the admin can retry with the same reviewed set.
+    const result = await replaceAnchorSet({
+      anchors: snapshot.map((point) => ({
+        id: point.id as 1 | 2 | 3,
+        name: point.name,
+        svgX: point.svgX,
+        svgY: point.svgY,
+        worldX: point.worldX,
+        worldY: point.worldY,
+      })),
+    });
+    if (!result.ok) {
+      confirmingRef.current = false;
+      setIsConfirming(false);
+      if (result.kind === "rejected") {
+        // A validation rejection is not a connection problem and Retry would
+        // resend the same rejected set; require the admin to adjust instead.
+        confirmedSnapshotRef.current = null;
+        setConfirmRejected(true);
+        setConfirmError(`The server did not accept these anchors: ${result.message} Adjust the anchors and review again.`);
         return;
       }
+      setConfirmError("Could not save all anchors. Check your connection and try again.");
+      // Keep the immutable reviewed snapshot so retry sends exactly the same set.
+      return;
     }
 
-    // All 3 saved — invalidate zones cache so Map tab reloads fresh alignment
+    // The complete set was saved — invalidate zones cache so Map tab reloads it.
     await AsyncStorage.removeItem(ZONES_CACHE_KEY).catch(() => {});
     refetchZones();
     confirmedSnapshotRef.current = null;
     confirmingRef.current = false;
     setIsConfirming(false);
     setStep("edit");
-  }, [draftAnchors, draftTransformMatrix, isConfirming, upsertAnchor, refetchZones]);
+  }, [hasMalformedCoordinate, draftAnchors, draftTransformMatrix, isConfirming, confirmRejected, replaceAnchorSet, refetchZones]);
 
   const handleDeleteSlot = useCallback(async (idx: number) => {
     const slot = (idx + 1) as 1 | 2 | 3;
@@ -382,7 +440,10 @@ export default function AdminMapCalibrationScreen() {
             const result = await deleteAnchor(slot);
             setDeleting((prev) => { const next = [...prev]; next[idx] = false; return next; });
             if (!result.ok) {
-              Alert.alert("Could not clear anchor", "Check your connection and try again.");
+              Alert.alert(
+                "Could not clear anchor",
+                result.kind === "rejected" ? result.message : "Check your connection and try again.",
+              );
             }
           },
         },
@@ -396,17 +457,17 @@ export default function AdminMapCalibrationScreen() {
 
   // ── Per-slot save ────────────────────────────────────────────────────────
   const handleSaveSlot = useCallback(async (idx: number) => {
-    if (savingSlot[idx]) return;
+    if (savingSlot[idx] || hasMalformedCoordinate) return;
     const coord = svgCoords[idx];
     const form = forms[idx];
     if (!coord || !form) return;
-    const wx = safeParseFloat(form.worldXStr);
-    const wy = safeParseFloat(form.worldYStr);
+    const wx = safeParseFiniteNumber(form.worldXStr);
+    const wy = safeParseFiniteNumber(form.worldYStr);
     if (wx === null || wy === null) return;
 
     const slot = (idx + 1) as 1 | 2 | 3;
     const payload: UpsertAnchorPayload = {
-      name: form.name || `Anchor ${slot}`,
+      name: limitAnchorName(form.name || `Anchor ${slot}`),
       svgX: coord.x,
       svgY: coord.y,
       worldX: wx,
@@ -424,9 +485,12 @@ export default function AdminMapCalibrationScreen() {
       setSavedSlot((prev) => { const next = [...prev] as typeof prev; next[idx] = true; return next; });
       setSaveErrorSlot((prev) => { const next = [...prev] as typeof prev; next[idx] = null; return next; });
     } else {
-      setSaveErrorSlot((prev) => { const next = [...prev] as typeof prev; next[idx] = "Could not save — check your connection."; return next; });
+      const message = result.kind === "rejected"
+        ? result.message
+        : "Could not save — check your connection.";
+      setSaveErrorSlot((prev) => { const next = [...prev] as typeof prev; next[idx] = message; return next; });
     }
-  }, [savingSlot, svgCoords, forms, upsertAnchor]);
+  }, [savingSlot, hasMalformedCoordinate, svgCoords, forms, upsertAnchor]);
 
   // ── Back navigation guard ────────────────────────────────────────────────
   const handleBack = useCallback(() => {
@@ -469,7 +533,7 @@ export default function AdminMapCalibrationScreen() {
     const coord = svgCoords[i];
     const form = forms[i];
     if (!coord || !form) return false;
-    return safeParseFloat(form.worldXStr) !== null && safeParseFloat(form.worldYStr) !== null;
+    return safeParseFiniteNumber(form.worldXStr) !== null && safeParseFiniteNumber(form.worldYStr) !== null;
   }), [svgCoords, forms]);
 
   const allThreeDraftReady = slotReady[0] && slotReady[1] && slotReady[2];
@@ -492,7 +556,11 @@ export default function AdminMapCalibrationScreen() {
   const allThreeConfirmed = anchors.length >= 3;
 
   // ── Shared map card (used in both edit and review steps) ─────────────────
-  const renderMapCard = (overlayTransformStr: string | null, heightStyle?: object) => (
+  const renderMapCard = (
+    overlayTransformStr: string | null,
+    heightStyle?: object,
+    draftOverlay = false,
+  ) => (
     <View
       style={[styles.mapCard, { borderColor: colors.border, backgroundColor: colors.card }, heightStyle]}
       onLayout={(e) => {
@@ -517,9 +585,9 @@ export default function AdminMapCalibrationScreen() {
                 width={vbW}
                 height={vbH}
               />
-              {/* Zone overlay — shown when a valid transform string is provided */}
-              {overlayTransformStr && (
-                <G transform={overlayTransformStr}>
+              {/* Draft review intentionally previews the unsaved anchor transform. */}
+              {draftOverlay && overlayTransformStr && (
+                <G testID="draft-zone-overlay-transform" transform={overlayTransformStr}>
                   <G transform={`translate(${zoneAlignment.translateX}, ${zoneAlignment.translateY}) scale(${zoneAlignment.scale})`}>
                     {zones.slice(0, 200).map((zone) => (
                       <Rect
@@ -536,9 +604,9 @@ export default function AdminMapCalibrationScreen() {
                   </G>
                 </G>
               )}
-              {/* Faint zone overlay in edit mode — helps the admin aim near a corner */}
-              {!overlayTransformStr && zones.length > 0 && (
-                <G transform={`translate(${zoneAlignment.translateX}, ${zoneAlignment.translateY}) scale(${zoneAlignment.scale})`}>
+              {/* Edit mode uses the live Map's fully resolved saved-zone matrix. */}
+              {!draftOverlay && overlayTransformStr && zones.length > 0 && (
+                <G testID="edit-zone-overlay-transform" transform={overlayTransformStr}>
                   {zones.slice(0, 200).map((zone) => (
                     <Rect
                       key={zone.id}
@@ -648,7 +716,7 @@ export default function AdminMapCalibrationScreen() {
 
         <View style={{ flex: 1, padding: 16, gap: 12 }}>
           {/* Floor plan + overlay preview */}
-          {renderMapCard(draftTransformStr, { flex: 1 })}
+          {renderMapCard(draftTransformStr, { flex: 1 }, true)}
 
           {/* Degenerate warning */}
           {hasDegenerate && (
@@ -664,7 +732,7 @@ export default function AdminMapCalibrationScreen() {
           {/* Confirm error */}
           {confirmError && (
             <View style={[styles.warnCard, { backgroundColor: colors.destructive + "14", borderColor: colors.destructive + "50" }]}>
-              <Feather name="wifi-off" size={15} color={colors.destructive} />
+              <Feather name={confirmRejected ? "alert-triangle" : "wifi-off"} size={15} color={colors.destructive} />
               <Text style={[styles.warnText, { color: colors.destructive }]}>{confirmError}</Text>
             </View>
           )}
@@ -682,12 +750,12 @@ export default function AdminMapCalibrationScreen() {
 
             <Pressable
               onPress={handleConfirm}
-              disabled={hasDegenerate || isConfirming}
+              disabled={hasMalformedCoordinate || hasDegenerate || isConfirming || confirmRejected}
               style={[
                 styles.confirmBtn,
                 {
-                  backgroundColor: hasDegenerate ? colors.muted : colors.primary,
-                  opacity: (hasDegenerate || isConfirming) ? 0.6 : 1,
+                  backgroundColor: (hasMalformedCoordinate || hasDegenerate || confirmRejected) ? colors.muted : colors.primary,
+                  opacity: (hasMalformedCoordinate || hasDegenerate || isConfirming || confirmRejected) ? 0.6 : 1,
                 },
               ]}
               accessibilityLabel="Confirm and apply anchors"
@@ -717,7 +785,7 @@ export default function AdminMapCalibrationScreen() {
             <Feather name="arrow-left" size={20} color={colors.foreground} />
           </Pressable>
           <Text style={[styles.headerTitle, { color: colors.foreground }]}>Map Calibration</Text>
-          {allThreeConfirmed && (
+          {liveZonePlacement?.anchorsActive && (
             <View style={[styles.activeBadge, { backgroundColor: colors.primary + "18", borderColor: colors.primary + "50" }]}>
               <Text style={[styles.activeBadgeText, { color: colors.primary }]}>Anchors active</Text>
             </View>
@@ -734,8 +802,20 @@ export default function AdminMapCalibrationScreen() {
             </Text>
           </View>
 
-          {/* Floor-plan preview (edit mode — no overlay) */}
-          {renderMapCard(null)}
+          {/* Floor-plan preview (edit mode — live saved-zone placement) */}
+          {renderMapCard(liveOverlayTransformStr)}
+
+          {zonePlacementWarning && (
+            <View
+              testID="zone-placement-warning"
+              style={[styles.warnCard, { backgroundColor: colors.destructive + "14", borderColor: colors.destructive + "50" }]}
+            >
+              <Feather name="alert-triangle" size={15} color={colors.destructive} />
+              <Text style={[styles.warnText, { color: colors.destructive }]}>
+                {zonePlacementWarning}
+              </Text>
+            </View>
+          )}
 
           {/* Anchor slots */}
           {([0, 1, 2] as const).map((idx) => {
@@ -747,6 +827,8 @@ export default function AdminMapCalibrationScreen() {
             const isDeleting = deleting[idx] ?? false;
             const isPicking = pickingSlot === idx;
             const ready = slotReady[idx];
+            const invalidWorldX = isMalformedCoordinate(form.worldXStr);
+            const invalidWorldY = isMalformedCoordinate(form.worldYStr);
 
             return (
               <View
@@ -816,10 +898,11 @@ export default function AdminMapCalibrationScreen() {
                   <TextInput
                     style={[styles.textInput, { color: colors.foreground, borderColor: colors.border, backgroundColor: colors.background }]}
                     value={form.name}
+                    maxLength={ANCHOR_NAME_MAX_LENGTH}
                     onChangeText={(v) => {
                       setForms((prev) => {
                         const next = [...prev] as typeof prev;
-                        next[idx] = { ...next[idx], name: v };
+                        next[idx] = { ...next[idx], name: limitAnchorName(v) };
                         return next;
                       });
                       setSavedSlot((prev) => { const next = [...prev] as typeof prev; next[idx] = false; return next; });
@@ -835,7 +918,9 @@ export default function AdminMapCalibrationScreen() {
                   <View style={{ flex: 1, marginRight: 8 }}>
                     <Text style={[styles.fieldLabel, { color: colors.mutedForeground }]}>Zone X</Text>
                     <TextInput
-                      style={[styles.textInput, { color: colors.foreground, borderColor: colors.border, backgroundColor: colors.background }]}
+                      testID={`anchor-${slot}-world-x`}
+                      accessibilityLabel={`Anchor ${slot} Zone X`}
+                      style={[styles.textInput, { color: colors.foreground, borderColor: invalidWorldX ? colors.destructive : colors.border, backgroundColor: colors.background }]}
                       value={form.worldXStr}
                       onChangeText={(v) => {
                         setForms((prev) => {
@@ -849,11 +934,18 @@ export default function AdminMapCalibrationScreen() {
                       placeholderTextColor={colors.mutedForeground}
                       keyboardType="numeric"
                     />
+                    {invalidWorldX && (
+                      <Text testID={`anchor-${slot}-world-x-error`} style={[styles.coordinateError, { color: colors.destructive }]}>
+                        Enter a complete finite number.
+                      </Text>
+                    )}
                   </View>
                   <View style={{ flex: 1 }}>
                     <Text style={[styles.fieldLabel, { color: colors.mutedForeground }]}>Zone Y</Text>
                     <TextInput
-                      style={[styles.textInput, { color: colors.foreground, borderColor: colors.border, backgroundColor: colors.background }]}
+                      testID={`anchor-${slot}-world-y`}
+                      accessibilityLabel={`Anchor ${slot} Zone Y`}
+                      style={[styles.textInput, { color: colors.foreground, borderColor: invalidWorldY ? colors.destructive : colors.border, backgroundColor: colors.background }]}
                       value={form.worldYStr}
                       onChangeText={(v) => {
                         setForms((prev) => {
@@ -867,6 +959,11 @@ export default function AdminMapCalibrationScreen() {
                       placeholderTextColor={colors.mutedForeground}
                       keyboardType="numeric"
                     />
+                    {invalidWorldY && (
+                      <Text testID={`anchor-${slot}-world-y-error`} style={[styles.coordinateError, { color: colors.destructive }]}>
+                        Enter a complete finite number.
+                      </Text>
+                    )}
                   </View>
                 </View>
                 <Text style={[styles.hint, { color: colors.mutedForeground }]}>
@@ -885,13 +982,13 @@ export default function AdminMapCalibrationScreen() {
                   <View style={styles.saveSlotRow}>
                     <Pressable
                       onPress={() => handleSaveSlot(idx)}
-                      disabled={savingSlot[idx] || savedSlot[idx]}
+                      disabled={savingSlot[idx] || savedSlot[idx] || hasMalformedCoordinate}
                       style={[
                         styles.saveSlotBtn,
                         savedSlot[idx]
                           ? { backgroundColor: color + "20", borderColor: color }
                           : { backgroundColor: colors.card, borderColor: colors.border },
-                        (savingSlot[idx] || savedSlot[idx]) && { opacity: 0.75 },
+                        (savingSlot[idx] || savedSlot[idx] || hasMalformedCoordinate) && { opacity: 0.75 },
                       ]}
                       accessibilityLabel={`Save anchor ${slot}`}
                     >
@@ -934,7 +1031,7 @@ export default function AdminMapCalibrationScreen() {
           )}
 
           {/* Review Alignment button — shown when all 3 drafts are ready */}
-          {allThreeDraftReady && !hasDegenerate && (
+          {allThreeDraftReady && !hasMalformedCoordinate && !hasDegenerate && (
             <Pressable
               onPress={() => {
                 setConfirmError(null);
@@ -955,11 +1052,18 @@ export default function AdminMapCalibrationScreen() {
           )}
 
           {/* Status summary */}
-          {allThreeConfirmed ? (
+          {liveZonePlacement?.anchorsActive ? (
             <View style={[styles.statusCard, { backgroundColor: colors.primary + "0e", borderColor: colors.primary + "40" }]}>
               <Feather name="check-circle" size={15} color={colors.primary} />
               <Text style={[styles.statusText, { color: colors.primary }]}>
                 Affine transform active — zone overlay uses all 3 anchor points.
+              </Text>
+            </View>
+          ) : allThreeConfirmed ? (
+            <View style={[styles.statusCard, { backgroundColor: colors.muted, borderColor: colors.border }]}>
+              <Feather name="sliders" size={15} color={colors.mutedForeground} />
+              <Text style={[styles.statusText, { color: colors.mutedForeground }]}>
+                Three anchors are saved, but they are not active for this floor-plan placement.
               </Text>
             </View>
           ) : (
@@ -1022,7 +1126,7 @@ const styles = StyleSheet.create({
   mapPlaceholder: { flex: 1, alignItems: "center", justifyContent: "center", padding: 24 },
   mapPlaceholderText: { fontSize: 13, textAlign: "center", fontFamily: "Inter_400Regular" },
   pickOverlay: {
-    ...StyleSheet.absoluteFillObject,
+    ...StyleSheet.absoluteFill,
     borderWidth: 2,
     borderRadius: 12,
   },
@@ -1076,6 +1180,7 @@ const styles = StyleSheet.create({
     fontFamily: "Inter_400Regular",
   },
   worldRow: { flexDirection: "row" },
+  coordinateError: { fontSize: 11, fontFamily: "Inter_400Regular", lineHeight: 15, marginTop: 4 },
   hint: { fontSize: 11, fontFamily: "Inter_400Regular", lineHeight: 15, marginTop: 6 },
   warnCard: {
     flexDirection: "row",

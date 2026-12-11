@@ -26,11 +26,19 @@ import { makeAppMock } from "./helpers/appMocks";
 
 const mockRouterNavigate = jest.fn();
 const mockRouterPush    = jest.fn();
-let capturedFocusEffect: (() => (() => void) | void) | null = null;
+const capturedFocusEffects = new Set<() => (() => void) | void>();
 
 jest.mock("expo-router", () => ({
   router: { navigate: mockRouterNavigate, push: mockRouterPush },
-  useFocusEffect: (cb: () => void) => { capturedFocusEffect = cb; },
+  useFocusEffect: (cb: () => (() => void) | void) => {
+    const React = require("react");
+    // A screen can register multiple focus effects. Track committed callbacks,
+    // replacing stale closures on rerender just as the router does.
+    React.useEffect(() => {
+      capturedFocusEffects.add(cb);
+      return () => { capturedFocusEffects.delete(cb); };
+    }, [cb]);
+  },
   useRouter: () => ({ navigate: mockRouterNavigate, push: mockRouterPush }),
 }));
 
@@ -185,7 +193,7 @@ afterEach(async () => {
   capturedZoneActionMenuProps = {};
   capturedSummaryZone         = null;
   capturedBrowseProps         = {};
-  capturedFocusEffect         = null;
+  capturedFocusEffects.clear();
   jest.clearAllMocks();
 });
 
@@ -239,6 +247,62 @@ function findByType(root: NonNullable<RenderResult["root"]>, type: string): Inst
 
 function findAllByType(root: NonNullable<RenderResult["root"]>, type: string): Inst[] {
   return root.queryAll(n => (n.type as string) === type, { includeSelf: true });
+}
+
+function findByAccessibilityLabel(
+  root: NonNullable<RenderResult["root"]>,
+  label: string,
+): Inst | null {
+  return root.queryAll(
+    (node) => node.props.accessibilityLabel === label,
+    { includeSelf: true },
+  )[0] ?? null;
+}
+
+async function renderMapWithExactBinIntent(intent: {
+  itemId: number;
+  itemLabel: string;
+  bins: Array<string>;
+  focusAisleNum: number;
+  focusSectionNum: number;
+}) {
+  const app = makeAppMock({
+    pendingMapFocus: {
+      aisleNum: intent.focusAisleNum,
+      sectionNum: intent.focusSectionNum,
+    },
+    pendingMapBinIntent: intent,
+    pinnedParts: intent.bins.map((binCode) => ({
+      binCode,
+      label: intent.itemLabel,
+      aisleNum: intent.focusAisleNum,
+      partId: intent.itemId,
+    })),
+  });
+  app.setPendingMapBinIntent = jest.fn((nextIntent) => {
+    app.pendingMapBinIntent = nextIntent;
+  });
+  app.setDeclinedMapBinIntent = jest.fn((nextIntent) => {
+    app.declinedMapBinIntent = nextIntent;
+  });
+  app.setPinnedParts = jest.fn((nextPins) => {
+    app.pinnedParts = typeof nextPins === "function" ? nextPins(app.pinnedParts) : nextPins;
+    app.declinedMapBinIntent = null;
+  });
+  useApp.mockReturnValue(app);
+  const tree = await render(<MapScreen />);
+  activeTree = tree;
+  await flushPromises();
+  await act(async () => {
+    capturedFocusEffects.forEach((effect) => { effect(); });
+  });
+  await flushPromises();
+  const focusedAisleNum = capturedMapViewProps.focusAisleNum as number | null;
+  const focusConsumedCallback = capturedMapViewProps.onFocusConsumed as () => void;
+  await act(async () => {
+    focusConsumedCallback();
+  });
+  return { tree, app, focusedAisleNum, focusConsumedCallback };
 }
 
 // =============================================================================
@@ -531,5 +595,158 @@ describe("MapScreen — map pan-start clears selectedZone", () => {
 
     expect(mockRouterNavigate).not.toHaveBeenCalled();
     expect(mockRouterPush).not.toHaveBeenCalled();
+  });
+});
+
+describe("MapScreen — exact-bin follow-up", () => {
+  const singleIntent = {
+    itemId: 41,
+    itemLabel: "WIDGET-A",
+    bins: ["05-02-001"],
+    focusAisleNum: 5,
+    focusSectionNum: 2,
+  };
+
+  it("keeps the map visible when the exact-bin offer is declined", async () => {
+    const { tree, app, focusedAisleNum } = await renderMapWithExactBinIntent(singleIntent);
+    const decline = findByAccessibilityLabel(tree.root!, "Keep map visible");
+
+    expect(decline).not.toBeNull();
+    expect(focusedAisleNum).toBe(5);
+    expect(app.setPendingMapFocus).toHaveBeenCalledWith(null);
+    expect(app.setPendingMapBinIntent).toHaveBeenCalledWith(null);
+
+    await act(async () => { decline!.props.onPress(); });
+
+    expect(findByAccessibilityLabel(tree.root!, "Keep map visible")).toBeNull();
+    expect(findByType(tree.root!, "browse-by-aisle")).toBeNull();
+    expect(app.setDeclinedMapBinIntent).toHaveBeenCalledWith(singleIntent);
+    await act(async () => { tree.rerender(<MapScreen />); });
+    expect(findByAccessibilityLabel(tree.root!, "Reopen exact bin navigation")).not.toBeNull();
+  });
+
+  it("opens Browse by Aisle directly at a single exact bin", async () => {
+    const { tree } = await renderMapWithExactBinIntent(singleIntent);
+    const accept = findByAccessibilityLabel(tree.root!, "View exact bin");
+    expect(accept).not.toBeNull();
+
+    await act(async () => { accept!.props.onPress(); });
+
+    expect(capturedBrowseProps.initialAisle).toBe(5);
+    expect(capturedBrowseProps.sectionNumbers).toEqual([2]);
+    expect(capturedBrowseProps.initialBinTarget).toEqual({
+      itemId: 41,
+      binCode: "05-02-001",
+    });
+  });
+
+  it("asks which bin to show and opens the selected aisle and section", async () => {
+    const { tree } = await renderMapWithExactBinIntent({
+      ...singleIntent,
+      bins: ["05-02-001", "09-04-501"],
+    });
+    const accept = findByAccessibilityLabel(tree.root!, "Choose a bin");
+    expect(accept).not.toBeNull();
+
+    await act(async () => { accept!.props.onPress(); });
+    const secondBin = findByAccessibilityLabel(tree.root!, "Show bin 09-04-501");
+    expect(secondBin).not.toBeNull();
+    await act(async () => { secondBin!.props.onPress(); });
+
+    expect(capturedBrowseProps.initialAisle).toBe(9);
+    expect(capturedBrowseProps.sectionNumbers).toEqual([4]);
+    expect(capturedBrowseProps.initialBinTarget).toEqual({
+      itemId: 41,
+      binCode: "09-04-501",
+    });
+  });
+
+  it("does not present the consumed offer again after it is dismissed", async () => {
+    const { tree, focusConsumedCallback } = await renderMapWithExactBinIntent(singleIntent);
+    await act(async () => {
+      findByAccessibilityLabel(tree.root!, "Keep map visible")!.props.onPress();
+      focusConsumedCallback();
+    });
+
+    expect(findByAccessibilityLabel(tree.root!, "Keep map visible")).toBeNull();
+    expect(findByType(tree.root!, "browse-by-aisle")).toBeNull();
+  });
+
+  it("reopens a declined single-bin intent directly from the pinned-item banner", async () => {
+    const { tree } = await renderMapWithExactBinIntent(singleIntent);
+    await act(async () => {
+      findByAccessibilityLabel(tree.root!, "Keep map visible")!.props.onPress();
+      tree.rerender(<MapScreen />);
+    });
+
+    await act(async () => {
+      findByAccessibilityLabel(tree.root!, "Reopen exact bin navigation")!.props.onPress();
+    });
+
+    expect(capturedBrowseProps.initialAisle).toBe(5);
+    expect(capturedBrowseProps.sectionNumbers).toEqual([2]);
+    expect(capturedBrowseProps.initialBinTarget).toEqual({
+      itemId: 41,
+      binCode: "05-02-001",
+    });
+  });
+
+  it("reopens a declined multi-bin intent with the existing bin chooser", async () => {
+    const multiIntent = { ...singleIntent, bins: ["05-02-001", "09-04-501"] };
+    const { tree } = await renderMapWithExactBinIntent(multiIntent);
+    await act(async () => {
+      findByAccessibilityLabel(tree.root!, "Keep map visible")!.props.onPress();
+      tree.rerender(<MapScreen />);
+    });
+
+    await act(async () => {
+      findByAccessibilityLabel(tree.root!, "Reopen exact bin navigation")!.props.onPress();
+    });
+    const secondBin = findByAccessibilityLabel(tree.root!, "Show bin 09-04-501");
+    expect(secondBin).not.toBeNull();
+    await act(async () => { secondBin!.props.onPress(); });
+
+    expect(capturedBrowseProps.initialAisle).toBe(9);
+    expect(capturedBrowseProps.sectionNumbers).toEqual([4]);
+    expect(capturedBrowseProps.initialBinTarget).toEqual({
+      itemId: 41,
+      binCode: "09-04-501",
+    });
+  });
+
+  it("removes a declined exact-bin action when pins are replaced", async () => {
+    const { tree, app } = await renderMapWithExactBinIntent(singleIntent);
+    await act(async () => {
+      findByAccessibilityLabel(tree.root!, "Keep map visible")!.props.onPress();
+      tree.rerender(<MapScreen />);
+    });
+    expect(findByAccessibilityLabel(tree.root!, "Reopen exact bin navigation")).not.toBeNull();
+
+    app.pinnedParts = [{
+      binCode: "12-08-010",
+      label: "OTHER",
+      aisleNum: 12,
+      partId: 99,
+    }];
+    await act(async () => { tree.rerender(<MapScreen />); });
+    expect(app.setDeclinedMapBinIntent).toHaveBeenCalledWith(null);
+    await act(async () => { tree.rerender(<MapScreen />); });
+
+    expect(findByAccessibilityLabel(tree.root!, "Reopen exact bin navigation")).toBeNull();
+  });
+
+  it("removes the declined exact-bin action when pinned parts are cleared", async () => {
+    const { tree } = await renderMapWithExactBinIntent(singleIntent);
+    await act(async () => {
+      findByAccessibilityLabel(tree.root!, "Keep map visible")!.props.onPress();
+      tree.rerender(<MapScreen />);
+    });
+
+    await act(async () => {
+      findByAccessibilityLabel(tree.root!, "Clear pinned parts")!.props.onPress();
+    });
+    await act(async () => { tree.rerender(<MapScreen />); });
+
+    expect(findByAccessibilityLabel(tree.root!, "Reopen exact bin navigation")).toBeNull();
   });
 });

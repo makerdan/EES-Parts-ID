@@ -1,5 +1,5 @@
 import { Feather } from "@expo/vector-icons";
-import React, { useCallback, useEffect, useRef } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   Animated,
   LayoutAnimation,
@@ -16,9 +16,17 @@ import {
 
 import { KeyboardAwareScrollViewCompat } from "@/components/KeyboardAwareScrollViewCompat";
 import { KeyboardDoneInput } from "@/components/KeyboardDoneInput";
+import { SavedFiltersSection } from "@/components/SavedFiltersSection";
 import { useColors } from "@/hooks/useColors";
+import { useCommittedCallback } from "@/hooks/useCommittedCallback";
 import { usePersistedCollapse } from "@/hooks/usePersistedCollapse";
 import { useWebHorizontalScroll } from "@/hooks/useWebHorizontalScroll";
+import {
+  getActiveFilterCount,
+  getActiveTextFilterCount,
+  hasActiveAdvancedFilters,
+} from "@/utils/filterCount";
+import type { SavedFilterPreset } from "@/utils/savedFilters";
 
 if (Platform.OS === "android" && UIManager.setLayoutAnimationEnabledExperimental) {
   UIManager.setLayoutAnimationEnabledExperimental(true);
@@ -74,6 +82,20 @@ interface FilterPanelProps {
   dimensionCounts?: DimensionCounts | undefined;
   /** Called when the user taps either Apply button inside the expanded panel */
   onApply?: (() => void) | undefined;
+  /** Render the filter controls open and without the inline disclosure header. */
+  forceExpanded?: boolean | undefined;
+  /** User's saved confidence default; falls back to 50 when omitted. */
+  defaultConfidenceThreshold?: number | undefined;
+  /** Optional related actions rendered alongside the filter controls. */
+  children?: React.ReactNode;
+  savedFilters?: Array<SavedFilterPreset>;
+  savedFiltersLoading?: boolean;
+  savedFiltersReady?: boolean;
+  savedFiltersAvailable?: boolean;
+  savedFiltersError?: string | null;
+  onSaveSavedFilter?: (name: string) => Promise<void>;
+  onApplySavedFilter?: (preset: SavedFilterPreset) => void;
+  onDeleteSavedFilter?: (id: string) => Promise<void>;
 }
 
 // ── 16 required chip dimensions (must mirror CHIP_DIMS_SERVER in inventory.ts) ─
@@ -164,6 +186,8 @@ const CHIP_DIMS: Array<{
   },
 ];
 
+const TEXT_FIELD_KEYS = ["catalog", "vendor", "color", "size", "material", "textNumbers"] as const;
+
 function ChipRow({
   label,
   options,
@@ -180,7 +204,7 @@ function ChipRow({
   /** Live per-option match counts from last search; undefined = not yet searched */
   counts?: Record<string, number>;
 }) {
-  const scrollRef = useRef<ScrollView>(null);
+  const scrollRef = useRef<React.ComponentRef<typeof ScrollView>>(null);
   useWebHorizontalScroll(scrollRef);
   return (
     <View style={{ marginBottom: 10 }}>
@@ -196,8 +220,10 @@ function ChipRow({
               <Pressable
                 key={opt}
                 onPress={() => !disabled && onChange(active ? "" : opt)}
-                accessibilityLabel={`${label}: ${opt}${active ? ", selected" : ""}${disabled ? ", unavailable" : ""}`}
+                disabled={disabled}
+                accessibilityLabel={`${label}: ${opt}`}
                 accessibilityRole="button"
+                accessibilityState={{ selected: active, disabled }}
                 style={[
                   chipStyles.chip,
                   {
@@ -274,6 +300,7 @@ function Field({
         returnKeyType={returnKeyType}
         onSubmitEditing={onSubmitEditing}
         blurOnSubmit={false}
+        accessibilityLabel={label.replace(/:$/, "")}
       />
     </View>
   );
@@ -301,24 +328,25 @@ export function ConfidenceSlider({
 
   const clamp = (n: number) => Math.max(0, Math.min(100, Math.round(n)));
   const trackPageXRef = useRef(0);
+  const grantPan = useCommittedCallback((e: { nativeEvent: { pageX: number; locationX: number } }) => {
+    if (trackWidth.current === 0) return;
+    trackPageXRef.current = e.nativeEvent.pageX - e.nativeEvent.locationX;
+    onChangeRef.current(clamp((e.nativeEvent.locationX / trackWidth.current) * 100));
+  });
+  const movePan = useCommittedCallback((e: { nativeEvent: { pageX: number } }) => {
+    if (trackWidth.current === 0) return;
+    const x = e.nativeEvent.pageX - trackPageXRef.current;
+    onChangeRef.current(clamp((x / trackWidth.current) * 100));
+  });
 
-  const panResponder = useRef(
+  const [panResponder] = useState(() =>
     PanResponder.create({
       onStartShouldSetPanResponder: () => true,
       onMoveShouldSetPanResponder: () => true,
-      onPanResponderGrant: (e) => {
-        if (trackWidth.current === 0) return;
-        trackPageXRef.current = e.nativeEvent.pageX - e.nativeEvent.locationX;
-        const x = e.nativeEvent.locationX;
-        onChangeRef.current(clamp((x / trackWidth.current) * 100));
-      },
-      onPanResponderMove: (e) => {
-        if (trackWidth.current === 0) return;
-        const x = e.nativeEvent.pageX - trackPageXRef.current;
-        onChangeRef.current(clamp((x / trackWidth.current) * 100));
-      },
+      onPanResponderGrant: grantPan,
+      onPanResponderMove: movePan,
     }),
-  ).current;
+  );
 
   const thumbPos = pct;
 
@@ -335,6 +363,18 @@ export function ConfidenceSlider({
       <View
         style={sliderStyles.trackContainer}
         onLayout={(e: LayoutChangeEvent) => { trackWidth.current = e.nativeEvent.layout.width; }}
+        accessible
+        accessibilityLabel="Minimum confidence"
+        accessibilityRole="adjustable"
+        accessibilityValue={{ min: 0, max: 100, now: pct, text: `${pct}%` }}
+        accessibilityActions={[
+          { name: "increment", label: "Increase confidence" },
+          { name: "decrement", label: "Decrease confidence" },
+        ]}
+        onAccessibilityAction={(event) => {
+          if (event.nativeEvent.actionName === "increment") onChange(clamp(pct + 1));
+          if (event.nativeEvent.actionName === "decrement") onChange(clamp(pct - 1));
+        }}
         {...panResponder.panHandlers}
       >
         <View style={[sliderStyles.trackBg, { backgroundColor: colors.muted, borderColor: colors.border }]}>
@@ -363,6 +403,9 @@ export function ConfidenceSlider({
           <Pressable
             key={s}
             onPress={() => onChange(s)}
+            accessibilityLabel={s === 0 ? "All confidence levels" : `Minimum confidence ${s}%`}
+            accessibilityRole="button"
+            accessibilityState={{ selected: pct === s }}
             style={[
               sliderStyles.presetChip,
               {
@@ -382,20 +425,29 @@ export function ConfidenceSlider({
 }
 
 
-const TEXT_FIELD_KEYS = ["catalog", "vendor", "color", "size", "material", "textNumbers"] as const;
-
-export function FilterPanel({ values, onChange, dimensionCounts, onApply }: FilterPanelProps) {
+export function FilterPanel({
+  values,
+  onChange,
+  dimensionCounts,
+  onApply,
+  forceExpanded = false,
+  defaultConfidenceThreshold = 50,
+  children,
+  savedFilters = [],
+  savedFiltersLoading = false,
+  savedFiltersReady = false,
+  savedFiltersAvailable = false,
+  savedFiltersError = null,
+  onSaveSavedFilter,
+  onApplySavedFilter,
+  onDeleteSavedFilter,
+}: FilterPanelProps) {
   "use no memo";
   const colors = useColors();
-
-  const activeTextFieldCount = TEXT_FIELD_KEYS.filter(k => values[k].trim() !== "").length +
-    (values.minLength.trim() !== "" || values.maxLength.trim() !== "" ? 1 : 0) +
-    (values.minWidth.trim() !== "" || values.maxWidth.trim() !== "" ? 1 : 0) +
-    (values.minHeight.trim() !== "" || values.maxHeight.trim() !== "" ? 1 : 0) +
-    (values.minDiameter.trim() !== "" || values.maxDiameter.trim() !== "" ? 1 : 0);
+  const activeTextFieldCount = getActiveTextFilterCount(values);
   const activeChipOnlyCount = CHIP_DIMS.filter(d => values[d.key]).length;
-
-  const activeChipCount = activeChipOnlyCount + activeTextFieldCount;
+  const activeChipCount = getActiveFilterCount(values);
+  const hasAdvancedChanges = hasActiveAdvancedFilters(values, defaultConfidenceThreshold);
 
   const resetChips = useCallback(() => {
     CHIP_DIMS.forEach(d => onChange(d.key, ""));
@@ -411,13 +463,21 @@ export function FilterPanel({ values, onChange, dimensionCounts, onApply }: Filt
     onChange("maxHeight", "");
     onChange("minDiameter", "");
     onChange("maxDiameter", "");
+    onChange("minWeight", "");
+    onChange("maxWeight", "");
     onChange("includeNullDimensions", true);
   }, [onChange]);
+
+  const resetAllAdvancedFilters = useCallback(() => {
+    resetTextFields();
+    resetChips();
+    onChange("confidenceThreshold", defaultConfidenceThreshold);
+  }, [defaultConfidenceThreshold, onChange, resetChips, resetTextFields]);
 
   // ── Advanced Filters collapse state ──────────────────────────────────────
   const [dimCollapsed, , setDimCollapsed, dimCollapsedLoaded] =
     usePersistedCollapse("@partsid/dim_collapsed", true);
-  const dimChevronAnim = useRef(new Animated.Value(0)).current;
+  const [dimChevronAnim] = useState(() => new Animated.Value(0));
 
   // Silently sync the chevron to the value loaded from AsyncStorage (no animation)
   useEffect(() => {
@@ -443,31 +503,60 @@ export function FilterPanel({ values, onChange, dimensionCounts, onApply }: Filt
     inputRange: [0, 1],
     outputRange: ["0deg", "180deg"],
   });
+  const isCollapsed = forceExpanded ? false : dimCollapsed;
 
   return (
-    <View>
+    <View style={[
+      forceExpanded ? { flex: 1 } : undefined,
+      Platform.OS === "web" ? { minHeight: 0, minWidth: 0, maxHeight: "100%", flexShrink: 1 } : undefined,
+    ]}>
       {/* ── Advanced Filters collapsible card ── */}
-      <View style={[chipAreaStyles.container, { backgroundColor: colors.card, paddingVertical: dimCollapsed ? 4 : 12 }]}>
-        <Pressable
-          style={[chipAreaStyles.header, { marginBottom: dimCollapsed ? 0 : 12, paddingHorizontal: 10, paddingVertical: 4 }]}
-          onPress={toggleDimensions}
-        >
-          <Text style={[chipAreaStyles.title, { color: colors.foreground, flex: 1, textAlign: "center" }]}>Advanced Filters</Text>
-          <View style={{ flexDirection: "row", gap: 6, alignItems: "center" }}>
-            {activeChipCount > 0 && (
-              <View style={[chipAreaStyles.badge, { backgroundColor: colors.primary }]}>
-                <Text style={[chipAreaStyles.badgeText, { color: colors.primaryForeground }]}>
-                  {activeChipCount} active
-                </Text>
-              </View>
-            )}
-            <Animated.View style={{ transform: [{ rotate: dimChevronRotate }] }}>
-              <Feather name="chevron-down" size={16} color={colors.mutedForeground} />
-            </Animated.View>
-          </View>
-        </Pressable>
+      <View style={[
+        chipAreaStyles.container,
+        forceExpanded && chipAreaStyles.modalContainer,
+        { backgroundColor: colors.card, paddingVertical: isCollapsed ? 4 : 12 },
+        Platform.OS === "web" ? { minHeight: 0, maxHeight: "100%", flexShrink: 1 } : undefined,
+      ]}>
+        {!forceExpanded ? (
+          <Pressable
+            style={[chipAreaStyles.header, { marginBottom: isCollapsed ? 0 : 12, paddingHorizontal: 10, paddingVertical: 4 }]}
+            onPress={toggleDimensions}
+            accessibilityLabel="Advanced Filters"
+            accessibilityRole="button"
+            accessibilityState={{ expanded: !isCollapsed }}
+          >
+            <Text style={[chipAreaStyles.title, { color: colors.foreground, flex: 1, textAlign: "center" }]}>Advanced Filters</Text>
+            <View style={{ flexDirection: "row", gap: 6, alignItems: "center" }}>
+              {activeChipCount > 0 && (
+                <View style={[chipAreaStyles.badge, { backgroundColor: colors.primary }]}>
+                  <Text style={[chipAreaStyles.badgeText, { color: colors.primaryForeground }]}>
+                    {activeChipCount} active
+                  </Text>
+                </View>
+              )}
+              <Animated.View style={{ transform: [{ rotate: dimChevronRotate }] }}>
+                <Feather name="chevron-down" size={16} color={colors.mutedForeground} />
+              </Animated.View>
+            </View>
+          </Pressable>
+        ) : null}
 
-        {!dimCollapsed && onApply && (
+        {hasAdvancedChanges && (
+          <View style={chipAreaStyles.clearAllRow}>
+            <Pressable
+              onPress={resetAllAdvancedFilters}
+              hitSlop={8}
+              accessibilityLabel="Clear all advanced filters"
+              accessibilityRole="button"
+            >
+              <Text style={[chipAreaStyles.resetBtn, { color: colors.primary }]}>
+                Clear all advanced filters
+              </Text>
+            </Pressable>
+          </View>
+        )}
+
+        {!isCollapsed && onApply && (
           <Pressable
             onPress={onApply}
             accessibilityLabel="Apply filters"
@@ -478,20 +567,48 @@ export function FilterPanel({ values, onChange, dimensionCounts, onApply }: Filt
           </Pressable>
         )}
 
-        {!dimCollapsed && (
+        {!isCollapsed && (
+          <View style={chipAreaStyles.dimHeader}>
+            <Text style={[chipAreaStyles.dimHeaderLabel, { color: colors.mutedForeground }]}>
+              ADVANCED FILTERS
+            </Text>
+          </View>
+        )}
+
+        {!isCollapsed && (
           <KeyboardAwareScrollViewCompat
             nestedScrollEnabled
             showsVerticalScrollIndicator
-            style={Platform.OS === "web" ? { maxHeight: 480 } : undefined}
+            testID="advanced-filter-scroll-body"
+            style={Platform.OS === "web"
+              ? { minHeight: 0, flexShrink: 1, ...(forceExpanded ? { flex: 1 } : { maxHeight: 480 }) }
+              : forceExpanded ? { flex: 1 } : undefined}
             keyboardShouldPersistTaps="handled"
           >
+            {onSaveSavedFilter && onApplySavedFilter && onDeleteSavedFilter ? (
+              <SavedFiltersSection
+                presets={savedFilters}
+                isReady={savedFiltersReady}
+                isLoading={savedFiltersLoading}
+                isAvailable={savedFiltersAvailable}
+                error={savedFiltersError}
+                onSave={onSaveSavedFilter}
+                onApply={onApplySavedFilter}
+                onDelete={onDeleteSavedFilter}
+              />
+            ) : null}
             {/* ── Text fields header + clear button ── */}
             <View style={chipAreaStyles.dimHeader}>
               <Text style={[chipAreaStyles.dimHeaderLabel, { color: colors.mutedForeground }]}>
                 TEXT FILTERS
               </Text>
               {activeTextFieldCount > 0 && (
-                <Pressable onPress={resetTextFields} hitSlop={8}>
+                <Pressable
+                  onPress={resetTextFields}
+                  hitSlop={8}
+                  accessibilityLabel="Clear text filters"
+                  accessibilityRole="button"
+                >
                   <Text style={[chipAreaStyles.resetBtn, { color: colors.primary }]}>
                     Clear text
                   </Text>
@@ -571,7 +688,12 @@ export function FilterPanel({ values, onChange, dimensionCounts, onApply }: Filt
                 SIZE RANGE (mm)
               </Text>
               {(values.minLength.trim() !== "" || values.maxLength.trim() !== "") && (
-                <Pressable onPress={() => { onChange("minLength", ""); onChange("maxLength", ""); }} hitSlop={8}>
+                <Pressable
+                  onPress={() => { onChange("minLength", ""); onChange("maxLength", ""); }}
+                  hitSlop={8}
+                  accessibilityLabel="Clear length filters"
+                  accessibilityRole="button"
+                >
                   <Text style={[chipAreaStyles.resetBtn, { color: colors.primary }]}>Clear</Text>
                 </Pressable>
               )}
@@ -585,6 +707,7 @@ export function FilterPanel({ values, onChange, dimensionCounts, onApply }: Filt
                   placeholder="e.g. 30"
                   placeholderTextColor={colors.mutedForeground}
                   keyboardType="numeric"
+                  accessibilityLabel="Minimum length in millimeters"
                   style={[fieldStyles.input, { backgroundColor: colors.muted, borderColor: colors.border, color: colors.foreground }]}
                 />
               </View>
@@ -596,6 +719,7 @@ export function FilterPanel({ values, onChange, dimensionCounts, onApply }: Filt
                   placeholder="e.g. 60"
                   placeholderTextColor={colors.mutedForeground}
                   keyboardType="numeric"
+                  accessibilityLabel="Maximum length in millimeters"
                   style={[fieldStyles.input, { backgroundColor: colors.muted, borderColor: colors.border, color: colors.foreground }]}
                 />
               </View>
@@ -607,7 +731,12 @@ export function FilterPanel({ values, onChange, dimensionCounts, onApply }: Filt
                 WIDTH RANGE (mm)
               </Text>
               {(values.minWidth.trim() !== "" || values.maxWidth.trim() !== "") && (
-                <Pressable onPress={() => { onChange("minWidth", ""); onChange("maxWidth", ""); }} hitSlop={8}>
+                <Pressable
+                  onPress={() => { onChange("minWidth", ""); onChange("maxWidth", ""); }}
+                  hitSlop={8}
+                  accessibilityLabel="Clear width filters"
+                  accessibilityRole="button"
+                >
                   <Text style={[chipAreaStyles.resetBtn, { color: colors.primary }]}>Clear</Text>
                 </Pressable>
               )}
@@ -621,6 +750,7 @@ export function FilterPanel({ values, onChange, dimensionCounts, onApply }: Filt
                   placeholder="e.g. 20"
                   placeholderTextColor={colors.mutedForeground}
                   keyboardType="numeric"
+                  accessibilityLabel="Minimum width in millimeters"
                   style={[fieldStyles.input, { backgroundColor: colors.muted, borderColor: colors.border, color: colors.foreground }]}
                 />
               </View>
@@ -632,6 +762,7 @@ export function FilterPanel({ values, onChange, dimensionCounts, onApply }: Filt
                   placeholder="e.g. 50"
                   placeholderTextColor={colors.mutedForeground}
                   keyboardType="numeric"
+                  accessibilityLabel="Maximum width in millimeters"
                   style={[fieldStyles.input, { backgroundColor: colors.muted, borderColor: colors.border, color: colors.foreground }]}
                 />
               </View>
@@ -643,7 +774,12 @@ export function FilterPanel({ values, onChange, dimensionCounts, onApply }: Filt
                 HEIGHT RANGE (mm)
               </Text>
               {(values.minHeight.trim() !== "" || values.maxHeight.trim() !== "") && (
-                <Pressable onPress={() => { onChange("minHeight", ""); onChange("maxHeight", ""); }} hitSlop={8}>
+                <Pressable
+                  onPress={() => { onChange("minHeight", ""); onChange("maxHeight", ""); }}
+                  hitSlop={8}
+                  accessibilityLabel="Clear height filters"
+                  accessibilityRole="button"
+                >
                   <Text style={[chipAreaStyles.resetBtn, { color: colors.primary }]}>Clear</Text>
                 </Pressable>
               )}
@@ -657,6 +793,7 @@ export function FilterPanel({ values, onChange, dimensionCounts, onApply }: Filt
                   placeholder="e.g. 15"
                   placeholderTextColor={colors.mutedForeground}
                   keyboardType="numeric"
+                  accessibilityLabel="Minimum height in millimeters"
                   style={[fieldStyles.input, { backgroundColor: colors.muted, borderColor: colors.border, color: colors.foreground }]}
                 />
               </View>
@@ -668,6 +805,7 @@ export function FilterPanel({ values, onChange, dimensionCounts, onApply }: Filt
                   placeholder="e.g. 40"
                   placeholderTextColor={colors.mutedForeground}
                   keyboardType="numeric"
+                  accessibilityLabel="Maximum height in millimeters"
                   style={[fieldStyles.input, { backgroundColor: colors.muted, borderColor: colors.border, color: colors.foreground }]}
                 />
               </View>
@@ -679,7 +817,12 @@ export function FilterPanel({ values, onChange, dimensionCounts, onApply }: Filt
                 DIAMETER RANGE (mm)
               </Text>
               {(values.minDiameter.trim() !== "" || values.maxDiameter.trim() !== "") && (
-                <Pressable onPress={() => { onChange("minDiameter", ""); onChange("maxDiameter", ""); }} hitSlop={8}>
+                <Pressable
+                  onPress={() => { onChange("minDiameter", ""); onChange("maxDiameter", ""); }}
+                  hitSlop={8}
+                  accessibilityLabel="Clear diameter filters"
+                  accessibilityRole="button"
+                >
                   <Text style={[chipAreaStyles.resetBtn, { color: colors.primary }]}>Clear</Text>
                 </Pressable>
               )}
@@ -693,6 +836,7 @@ export function FilterPanel({ values, onChange, dimensionCounts, onApply }: Filt
                   placeholder="e.g. 10"
                   placeholderTextColor={colors.mutedForeground}
                   keyboardType="numeric"
+                  accessibilityLabel="Minimum diameter in millimeters"
                   style={[fieldStyles.input, { backgroundColor: colors.muted, borderColor: colors.border, color: colors.foreground }]}
                 />
               </View>
@@ -704,6 +848,7 @@ export function FilterPanel({ values, onChange, dimensionCounts, onApply }: Filt
                   placeholder="e.g. 25"
                   placeholderTextColor={colors.mutedForeground}
                   keyboardType="numeric"
+                  accessibilityLabel="Maximum diameter in millimeters"
                   style={[fieldStyles.input, { backgroundColor: colors.muted, borderColor: colors.border, color: colors.foreground }]}
                 />
               </View>
@@ -714,6 +859,9 @@ export function FilterPanel({ values, onChange, dimensionCounts, onApply }: Filt
               onPress={() => onChange("includeNullDimensions", !values.includeNullDimensions)}
               style={[nullDimStyles.row, { borderColor: values.includeNullDimensions ? colors.primary + "55" : colors.border, backgroundColor: values.includeNullDimensions ? colors.primary + "0d" : "transparent" }]}
               hitSlop={4}
+              accessibilityLabel="Include items without measured dimensions"
+              accessibilityRole="checkbox"
+              accessibilityState={{ checked: values.includeNullDimensions }}
             >
               <View style={[nullDimStyles.checkbox, { borderColor: values.includeNullDimensions ? colors.primary : colors.border, backgroundColor: values.includeNullDimensions ? colors.primary : "transparent" }]}>
                 {values.includeNullDimensions && (
@@ -725,7 +873,7 @@ export function FilterPanel({ values, onChange, dimensionCounts, onApply }: Filt
                   Include items without measured dimensions
                 </Text>
                 <Text style={[nullDimStyles.hint, { color: colors.mutedForeground }]}>
-                  Show parts with no LiDAR scan data alongside size-filtered results
+                  Show parts with no recorded dimensions alongside size-filtered results
                 </Text>
               </View>
             </Pressable>
@@ -736,7 +884,12 @@ export function FilterPanel({ values, onChange, dimensionCounts, onApply }: Filt
                 DIMENSIONS
               </Text>
               {activeChipOnlyCount > 0 && (
-                <Pressable onPress={resetChips} hitSlop={8}>
+                <Pressable
+                  onPress={resetChips}
+                  hitSlop={8}
+                  accessibilityLabel="Reset dimension filters"
+                  accessibilityRole="button"
+                >
                   <Text style={[chipAreaStyles.resetBtn, { color: colors.primary }]}>
                     Reset chips
                   </Text>
@@ -764,10 +917,13 @@ export function FilterPanel({ values, onChange, dimensionCounts, onApply }: Filt
               onChange={v => onChange("confidenceThreshold", v)}
               colors={colors}
             />
+            {children}
             {onApply && (
               <Pressable
                 onPress={onApply}
                 style={[applyBtnStyles.btn, { backgroundColor: colors.primary, marginTop: 10 }]}
+                accessibilityLabel="Apply filters"
+                accessibilityRole="button"
               >
                 <Text style={[applyBtnStyles.label, { color: colors.primaryForeground }]}>Apply</Text>
               </Pressable>
@@ -821,11 +977,20 @@ const chipAreaStyles = StyleSheet.create({
     padding: 12,
     marginBottom: 12,
   },
+  modalContainer: {
+    flex: 1,
+    marginBottom: 0,
+    borderRadius: 0,
+  },
   header: {
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
     marginBottom: 12,
+  },
+  clearAllRow: {
+    alignItems: "flex-end",
+    marginBottom: 8,
   },
   title: { fontSize: 13, fontFamily: "Inter_700Bold" },
   dimHeader: {

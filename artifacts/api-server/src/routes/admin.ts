@@ -5,7 +5,8 @@ import { desc, eq, lt } from "drizzle-orm";
 import { Router } from "express";
 
 import { type AIProvider,getProvider, setProvider } from "../lib/aiProvider";
-import { logger } from "../lib/logger";
+import { requestGracefulShutdown } from "../lib/gracefulShutdown";
+import { boundedErrorDiagnostic, getLogger } from "../lib/logger";
 import { requireAdminAuth } from "../middlewares/requireAdminAuth";
 
 const router = Router();
@@ -13,13 +14,12 @@ const router = Router();
 const RESTART_DELAY_MS = 200;
 
 /**
- * The restart route deliberately uses a replaceable exit function. Tests can
- * stub this seam without ever terminating the Jest worker, while production
- * still delegates to the real process exit.
+ * The restart route keeps scheduling replaceable so tests can exercise the
+ * accepted handoff without waiting in real time.
  */
 export const restartRuntime = {
-  exit(code: number): void {
-    process.exit(code);
+  requestShutdown(): Promise<void> {
+    return requestGracefulShutdown("admin-restart");
   },
   schedule(callback: () => void, delayMs: number): void {
     setTimeout(callback, delayMs);
@@ -28,7 +28,7 @@ export const restartRuntime = {
 
 let restartInFlight = false;
 
-/** Reset the route-local guard after a test that stubs restartRuntime.exit. */
+/** Reset the route-local guard between app-only integration tests. */
 export function resetRestartStateForTests(): void {
   restartInFlight = false;
 }
@@ -79,7 +79,8 @@ router.get("/profile", requireAdminAuth, async (_req, res) => {
       defaultConfidenceThreshold: row.defaultConfidenceThreshold,
       scanSound: row.scanSound,
     });
-  } catch (_err) {
+  } catch (err) {
+    getLogger(res).error(boundedErrorDiagnostic(err), "Failed to fetch admin profile");
     return res.status(500).json({ error: "Failed to fetch admin profile" });
   }
 });
@@ -119,7 +120,8 @@ router.put("/profile", requireAdminAuth, async (req, res) => {
       });
 
     return res.json({ dimensionUnit, textSize, themeMode, defaultConfidenceThreshold, scanSound });
-  } catch (_err) {
+  } catch (err) {
+    getLogger(res).error(boundedErrorDiagnostic(err), "Failed to update admin profile");
     return res.status(500).json({ error: "Failed to update admin profile" });
   }
 });
@@ -140,7 +142,8 @@ router.get("/shelf-preferences", requireAdminAuth, async (_req, res) => {
 
     const row = rows[0]!;
     return res.json({ shelfPrefix: row.shelfPrefix ?? null, shelfStep: row.shelfStep ?? null });
-  } catch {
+  } catch (err) {
+    getLogger(res).error(boundedErrorDiagnostic(err), "Failed to fetch shelf preferences");
     return res.status(500).json({ error: "Failed to fetch shelf preferences" });
   }
 });
@@ -181,7 +184,8 @@ router.patch("/shelf-preferences", requireAdminAuth, async (req, res) => {
 
     const row = rows[0];
     return res.json({ shelfPrefix: row?.shelfPrefix ?? null, shelfStep: row?.shelfStep ?? null });
-  } catch {
+  } catch (err) {
+    getLogger(res).error(boundedErrorDiagnostic(err), "Failed to update shelf preferences");
     return res.status(500).json({ error: "Failed to update shelf preferences" });
   }
 });
@@ -208,8 +212,8 @@ router.post("/ai-provider", requireAdminAuth, async (req, res) => {
   try {
     setProvider(provider as AIProvider);
   } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    return res.status(503).json({ error: message });
+    getLogger(res).error(boundedErrorDiagnostic(err), "Failed to switch AI provider");
+    return res.status(503).json({ error: "AI provider is unavailable" });
   }
 
   let persisted = true;
@@ -221,8 +225,9 @@ router.post("/ai-provider", requireAdminAuth, async (req, res) => {
         target: adminPreferencesTable.id,
         set: { aiProvider: provider, updatedAt: new Date() },
       });
-  } catch (_dbErr) {
+  } catch (dbErr) {
     persisted = false;
+    getLogger(res).warn(boundedErrorDiagnostic(dbErr), "AI provider choice could not be persisted");
   }
 
   return res.json({ provider: getProvider(), persisted });
@@ -250,13 +255,12 @@ router.post("/restart", requireAdminAuth, (_req, res) => {
   }
 
   restartInFlight = true;
+  const log = getLogger(res);
   res.status(202).json({ restarting: true });
   restartRuntime.schedule(() => {
-    // Clear before calling the replaceable exit seam so a test stub, or an
-    // unexpected no-op implementation, cannot leave the route permanently
-    // blocked.
-    restartInFlight = false;
-    restartRuntime.exit(0);
+    void restartRuntime.requestShutdown().catch((err) => {
+      log.error(boundedErrorDiagnostic(err), "Accepted development restart failed to enter graceful shutdown");
+    });
   }, RESTART_DELAY_MS);
   return;
 });
@@ -279,13 +283,15 @@ router.get("/users", requireAdminAuth, async (_req, res) => {
       .orderBy(usersTable.createdAt);
 
     return res.json({ users });
-  } catch {
+  } catch (err) {
+    getLogger(res).error(boundedErrorDiagnostic(err), "Failed to fetch users");
     return res.status(500).json({ error: "Failed to fetch users" });
   }
 });
 
 // POST /admin/users/:clerkUserId/approve — set status to approved
 router.post("/users/:clerkUserId/approve", requireAdminAuth, async (req, res) => {
+  const log = getLogger(res);
   const rawParam = req.params.clerkUserId;
   const clerkUserId = Array.isArray(rawParam) ? rawParam[0] : rawParam;
   if (typeof clerkUserId !== "string" || !clerkUserId) {
@@ -312,16 +318,18 @@ router.post("/users/:clerkUserId/approve", requireAdminAuth, async (req, res) =>
     const adminClerkUserId = requestingUser?.clerkUserId ?? (getAuth(req)?.userId ?? "unknown");
     db.insert(adminAuditLogTable)
       .values({ adminClerkUserId, targetClerkUserId: clerkUserId, action: "approve" })
-      .catch((err: unknown) => logger.error({ err }, "Failed to write audit log for approve"));
+      .catch((err: unknown) => log.error(boundedErrorDiagnostic(err), "Failed to write audit log for approve"));
 
     return res.json({ user: updated[0] });
-  } catch {
+  } catch (err) {
+    log.error(boundedErrorDiagnostic(err), "Failed to approve user");
     return res.status(500).json({ error: "Failed to approve user" });
   }
 });
 
 // POST /admin/users/:clerkUserId/ban — set status to banned
 router.post("/users/:clerkUserId/ban", requireAdminAuth, async (req, res) => {
+  const log = getLogger(res);
   const rawParam = req.params.clerkUserId;
   const clerkUserId = Array.isArray(rawParam) ? rawParam[0] : rawParam;
   if (typeof clerkUserId !== "string" || !clerkUserId) {
@@ -354,16 +362,18 @@ router.post("/users/:clerkUserId/ban", requireAdminAuth, async (req, res) => {
     const adminClerkUserId = requestingUser?.clerkUserId ?? (getAuth(req)?.userId ?? "unknown");
     db.insert(adminAuditLogTable)
       .values({ adminClerkUserId, targetClerkUserId: clerkUserId, action: "ban" })
-      .catch((err: unknown) => logger.error({ err }, "Failed to write audit log for ban"));
+      .catch((err: unknown) => log.error(boundedErrorDiagnostic(err), "Failed to write audit log for ban"));
 
     return res.json({ user: updated[0] });
-  } catch {
+  } catch (err) {
+    log.error(boundedErrorDiagnostic(err), "Failed to ban user");
     return res.status(500).json({ error: "Failed to ban user" });
   }
 });
 
 // POST /admin/users/:clerkUserId/promote — grant admin role to an approved user
 router.post("/users/:clerkUserId/promote", requireAdminAuth, async (req, res) => {
+  const log = getLogger(res);
   const rawParam = req.params.clerkUserId;
   const clerkUserId = Array.isArray(rawParam) ? rawParam[0] : rawParam;
   if (typeof clerkUserId !== "string" || !clerkUserId) {
@@ -398,16 +408,18 @@ router.post("/users/:clerkUserId/promote", requireAdminAuth, async (req, res) =>
     const adminClerkUserId = requestingUser?.clerkUserId ?? (getAuth(req)?.userId ?? "unknown");
     db.insert(adminAuditLogTable)
       .values({ adminClerkUserId, targetClerkUserId: clerkUserId, action: "promote" })
-      .catch((err: unknown) => logger.error({ err }, "Failed to write audit log for promote"));
+      .catch((err: unknown) => log.error(boundedErrorDiagnostic(err), "Failed to write audit log for promote"));
 
     return res.json({ user: updated[0] });
-  } catch {
+  } catch (err) {
+    log.error(boundedErrorDiagnostic(err), "Failed to promote user");
     return res.status(500).json({ error: "Failed to promote user" });
   }
 });
 
 // POST /admin/users/:clerkUserId/demote — revoke admin role
 router.post("/users/:clerkUserId/demote", requireAdminAuth, async (req, res) => {
+  const log = getLogger(res);
   const rawParam = req.params.clerkUserId;
   const clerkUserId = Array.isArray(rawParam) ? rawParam[0] : rawParam;
   if (typeof clerkUserId !== "string" || !clerkUserId) {
@@ -441,16 +453,18 @@ router.post("/users/:clerkUserId/demote", requireAdminAuth, async (req, res) => 
     const adminClerkUserId = requestingUser?.clerkUserId ?? (getAuth(req)?.userId ?? "unknown");
     db.insert(adminAuditLogTable)
       .values({ adminClerkUserId, targetClerkUserId: clerkUserId, action: "demote" })
-      .catch((err: unknown) => logger.error({ err }, "Failed to write audit log for demote"));
+      .catch((err: unknown) => log.error(boundedErrorDiagnostic(err), "Failed to write audit log for demote"));
 
     return res.json({ user: updated[0] });
-  } catch {
+  } catch (err) {
+    log.error(boundedErrorDiagnostic(err), "Failed to demote user");
     return res.status(500).json({ error: "Failed to demote user" });
   }
 });
 
 // DELETE /admin/users/:clerkUserId — hard-delete a user row from the DB
 router.delete("/users/:clerkUserId", requireAdminAuth, async (req, res) => {
+  const log = getLogger(res);
   const rawParam = req.params.clerkUserId;
   const clerkUserId = Array.isArray(rawParam) ? rawParam[0] : rawParam;
   if (typeof clerkUserId !== "string" || !clerkUserId) {
@@ -487,7 +501,7 @@ router.delete("/users/:clerkUserId", requireAdminAuth, async (req, res) => {
       return res.json({
         deleted: true,
         clerkDeleted: false,
-        clerkError: "No CLERK_SECRET_KEY configured — Clerk account may still be active",
+        clerkError: "Clerk account could not be removed; it may still be active",
       });
     }
 
@@ -495,11 +509,15 @@ router.delete("/users/:clerkUserId", requireAdminAuth, async (req, res) => {
       await clerkClient.users.deleteUser(clerkUserId);
       return res.json({ deleted: true, clerkDeleted: true });
     } catch (clerkErr) {
-      const msg = clerkErr instanceof Error ? clerkErr.message : String(clerkErr);
-      logger.warn({ clerkUserId, msg }, "[admin] DB row deleted but Clerk deletion failed");
-      return res.json({ deleted: true, clerkDeleted: false, clerkError: msg });
+      log.warn(boundedErrorDiagnostic(clerkErr), "[admin] DB row deleted but Clerk deletion failed");
+      return res.json({
+        deleted: true,
+        clerkDeleted: false,
+        clerkError: "Clerk account could not be removed; it may still be active",
+      });
     }
-  } catch {
+  } catch (err) {
+    log.error(boundedErrorDiagnostic(err), "Failed to delete user");
     return res.status(500).json({ error: "Failed to delete user" });
   }
 });
@@ -539,7 +557,8 @@ router.get("/audit-log", requireAdminAuth, async (req, res) => {
     const nextCursor = hasMore ? pageRows[pageRows.length - 1]!.id : null;
 
     return res.json({ rows: pageRows, nextCursor }); // spec:ignore-unguarded
-  } catch {
+  } catch (err) {
+    getLogger(res).error(boundedErrorDiagnostic(err), "Failed to fetch audit log");
     return res.status(500).json({ error: "Failed to fetch audit log" });
   }
 });

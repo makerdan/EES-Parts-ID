@@ -20,6 +20,7 @@ jest.mock("expo-secure-store", () => ({
 }));
 
 jest.mock("@workspace/api-client-react", () => ({
+  ...jest.requireActual("@workspace/api-client-react"),
   setAuthTokenGetter: jest.fn(),
 }));
 
@@ -34,12 +35,19 @@ jest.mock("../utils/logoutRegistry", () => {
   };
 });
 
-jest.mock("../utils/sessionStorage", () => ({
-  SEARCH_CACHE_KEYS: [],
-  SESSION_KEY: "parts_id_session",
-  ADMIN_TOKEN_KEY: "parts_id_admin_token",
-  clearSessionStorage: jest.fn(() => Promise.resolve()),
-}));
+jest.mock("../utils/sessionStorage", () => {
+  const actual = jest.requireActual<typeof import("../utils/sessionStorage")>("../utils/sessionStorage");
+  if (typeof actual.discardLegacyUserHistoryStorage !== "function") {
+    throw new TypeError("sessionStorage mock requires discardLegacyUserHistoryStorage");
+  }
+  return {
+    ...actual,
+    SEARCH_CACHE_KEYS: [],
+    SESSION_KEY: "parts_id_session",
+    ADMIN_TOKEN_KEY: "parts_id_admin_token",
+    clearSessionStorage: jest.fn(() => Promise.resolve()),
+  };
+});
 
 jest.mock("@/constants/colors", () => ({
   __esModule: true,
@@ -57,15 +65,12 @@ jest.mock("expo-camera", () => ({
   useCameraPermissions: jest.fn(() => [{ granted: true }, jest.fn()]),
 }));
 
-jest.mock("expo-device", () => ({ modelName: null }));
-
 jest.mock("@expo/vector-icons", () => ({
   Feather: function Feather() { return null; },
 }));
 
 jest.mock("@/hooks/useColors", () => require("./helpers/mapMocks").createUseColorsMock());
 
-// lidar-measure is already mapped via jest.config.js moduleNameMapper → __mocks__/lidar-measure.js
 
 // ── AsyncStorage mock ─────────────────────────────────────────────────────────
 

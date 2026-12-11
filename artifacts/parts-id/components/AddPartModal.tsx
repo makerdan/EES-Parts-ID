@@ -21,12 +21,22 @@ import { PartPhotoPicker } from "@/components/PartPhotoPicker";
 import { useColors } from "@/hooks/useColors";
 import { API_BASE } from "@/utils/apiBase";
 
+type PhotoSlot = 1 | 2 | 3 | 4 | 5;
+
+const PHOTO_SLOT_LABELS: Record<PhotoSlot, string> = {
+  1: "Box / Label",
+  2: "Detail / Wire Frame",
+  3: "Detail 2",
+  4: "Box / Label 2",
+  5: "Box / Label 3",
+};
+
 export interface AddPartModalProps {
   visible: boolean;
   adminToken: string | null;
   defaultBin?: string;
   onClose: () => void;
-  onSuccess: () => void;
+  onSuccess: (item: InventoryItem) => void;
   /** Called when the admin taps "Add details" after a successful quick-add. */
   onAddDetails?: (item: InventoryItem) => void;
 }
@@ -49,8 +59,7 @@ export function AddPartModal({
   const [fieldErrors, setFieldErrors] = useState<{ catalog?: string; vendor?: string; bin?: string }>({});
   const [createdItem, setCreatedItem] = useState<InventoryItem | null>(null);
   const [copied, setCopied] = useState(false);
-  const [photoUri, setPhotoUri] = useState<string | null>(null);
-  const [photoUri2, setPhotoUri2] = useState<string | null>(null);
+  const [photoUris, setPhotoUris] = useState<Partial<Record<PhotoSlot, string>>>({});
   const copyTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const handleCopyBin = async () => {
@@ -68,7 +77,9 @@ export function AddPartModal({
     };
   }, []);
 
-  useEffect(() => {
+  const [previousInput, setPreviousInput] = useState({ visible: false, defaultBin });
+  if (previousInput.visible !== visible || previousInput.defaultBin !== defaultBin) {
+    setPreviousInput({ visible, defaultBin });
     if (visible) {
       setCatalog("");
       setVendor("");
@@ -76,10 +87,9 @@ export function AddPartModal({
       setError(null);
       setFieldErrors({});
       setCreatedItem(null);
-      setPhotoUri(null);
-      setPhotoUri2(null);
+      setPhotoUris({});
     }
-  }, [visible, defaultBin]);
+  }
 
   const validate = () => {
     const errs: typeof fieldErrors = {};
@@ -90,7 +100,7 @@ export function AddPartModal({
     return Object.keys(errs).length === 0;
   };
 
-  const uploadPhoto = async (itemId: number, uri: string, slot: 1 | 2 = 1) => {
+  const uploadPhoto = async (itemId: number, uri: string, slot: PhotoSlot) => {
     const base64 = await FileSystem.readAsStringAsync(uri, { encoding: "base64" });
     const res = await fetch(`${API_BASE}/inventory/${itemId}/photo`, {
       method: "PATCH",
@@ -148,10 +158,9 @@ export function AddPartModal({
       const data = await res.json() as { item: InventoryItem };
       const newItem = data.item;
 
-      if (photoUri || photoUri2) {
-        const uploads: Array<Promise<void>> = [];
-        if (photoUri) uploads.push(uploadPhoto(newItem.id, photoUri, 1));
-        if (photoUri2) uploads.push(uploadPhoto(newItem.id, photoUri2, 2));
+      if (Object.keys(photoUris).length > 0) {
+        const uploads = (Object.entries(photoUris) as Array<[string, string]>)
+          .map(([slot, uri]) => uploadPhoto(newItem.id, uri, Number(slot) as PhotoSlot));
         const results = await Promise.allSettled(uploads);
         if (results.some(r => r.status === "rejected")) {
           Alert.alert(
@@ -162,7 +171,7 @@ export function AddPartModal({
         }
       }
 
-      onSuccess();
+      onSuccess(newItem);
       if (onAddDetails) {
         setCreatedItem(newItem);
       } else {
@@ -198,8 +207,7 @@ export function AddPartModal({
     setError(null);
     setFieldErrors({});
     setCreatedItem(null);
-    setPhotoUri(null);
-    setPhotoUri2(null);
+    setPhotoUris({});
   };
 
   return (
@@ -374,8 +382,20 @@ export function AddPartModal({
                   {/* Photos (optional) */}
                   <View style={styles.fieldGroup}>
                     <Text style={[styles.label, { color: colors.foreground }]}>Photos — optional</Text>
-                    <PartPhotoPicker value={photoUri} onChange={setPhotoUri} slot={1} label="Box / Label" />
-                    <PartPhotoPicker value={photoUri2} onChange={setPhotoUri2} slot={2} label="Detail / Wire Frame" />
+                    {([1, 2, 3, 4, 5] as const).map((slot) => (
+                      <PartPhotoPicker
+                        key={slot}
+                        value={photoUris[slot] ?? null}
+                        onChange={(uri) => setPhotoUris((current) => {
+                          const next = { ...current };
+                          if (uri) next[slot] = uri;
+                          else delete next[slot];
+                          return next;
+                        })}
+                        slot={slot}
+                        label={PHOTO_SLOT_LABELS[slot]}
+                      />
+                    ))}
                   </View>
                 </View>
 

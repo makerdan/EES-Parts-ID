@@ -211,6 +211,27 @@ describe("serializeToCsv", () => {
     expect(csv.split("\n")[0]).toBe("\uFEFFVendor,Catalog,Description,BinLocation,Barcodes");
   });
 
+  it("keeps only source-provided columns for selective updates and preserves blank selected cells", () => {
+    const csv = serializeToCsv([
+      makeParsedRow({
+        description: "",
+        descriptionProvided: true,
+        binLocations: ["A1", "B2"],
+        binLocationsProvided: true,
+        primaryBinProvided: true,
+        secondaryBinProvided: true,
+        barcodes: ["111"],
+        barcodesProvided: true,
+        op: 0,
+        opProvided: true,
+        opValueProvided: false,
+      }),
+    ], new Set(), { preserveSourceColumns: true });
+
+    expect(csv).toContain("Vendor,Catalog,Description,BinLocation,Barcodes,OP");
+    expect(csv).toContain('"Acme","PART-001","","A1;B2","111",""');
+  });
+
   it("joins multiple barcodes with a semicolon, not a comma", () => {
     const row = makeParsedRow({ barcodes: ["111", "222", "333"], binLocations: [] });
     const csv = serializeToCsv([row], new Set<number>());

@@ -1,0 +1,10 @@
+{
+  "format": 1,
+  "packages": [
+    {
+      "archive": "attached_assets/failure-gate-unified_(observed-long-runs)_(12.05.2026)_1796538690409.zip",
+      "destination": "failure-gate-unified",
+      "sourcePrefix": "main"
+    }
+  ]
+}

@@ -2,7 +2,7 @@
  * sso-callback resilience tests (F-047).
  *
  * Covers:
- * - Renders an immediate error when the URL has no OAuth params (code/state)
+ * - Queryless returns reach loaded Clerk resources, not a raw URL gate
  * - Shows a timeout error after 30s when handleRedirectCallback never resolves
  */
 
@@ -28,15 +28,29 @@ jest.mock("react-native", () => {
 
 // ── expo-router ─────────────────────────────────────────────────────────────
 const mockReplace = jest.fn();
+const mockRouter = { replace: mockReplace };
 jest.mock("expo-router", () => ({
-  useRouter: () => ({ replace: mockReplace }),
+  useRouter: () => mockRouter,
 }));
 
 // ── @clerk/expo ──────────────────────────────────────────────────────────────
 const mockHandleRedirectCallback = jest.fn();
-jest.mock("@clerk/expo", () => ({
-  useClerk: () => ({ handleRedirectCallback: mockHandleRedirectCallback }),
-}));
+let mockLoaded = true;
+const mockClerk = {
+  handleRedirectCallback: mockHandleRedirectCallback,
+  session: null as null | { status: string; currentTask: null },
+};
+jest.mock("@clerk/expo", () => {
+  const {
+    assertClerkMockContract,
+    createClerkExpoMock,
+  } = jest.requireActual("../__mocks__/clerk-expo");
+  const clerkMock = createClerkExpoMock({
+    useClerk: () => mockClerk,
+    useAuth: () => ({ isLoaded: mockLoaded }),
+  });
+  return assertClerkMockContract(clerkMock, ["useClerk"], "ssoCallbackResilience");
+});
 
 // ── @/hooks/useColors ────────────────────────────────────────────────────────
 jest.mock("@/hooks/useColors", () => ({
@@ -72,6 +86,9 @@ beforeEach(() => {
   jest.useFakeTimers({ doNotFake: ["setImmediate", "nextTick"] });
   mockReplace.mockClear();
   mockHandleRedirectCallback.mockReset();
+  mockHandleRedirectCallback.mockResolvedValue(undefined);
+  mockLoaded = true;
+  mockClerk.session = null;
 });
 
 afterEach(() => {
@@ -82,22 +99,27 @@ afterEach(() => {
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
 
-describe("SsoCallback — missing OAuth params (F-047)", () => {
-  it("renders an immediate error when URL has no code or state param", async () => {
+describe("SsoCallback — Clerk owns callback validity", () => {
+  it.each(["Google", "Apple"])("completes a queryless %s signup through Clerk", async () => {
     (global as Record<string, unknown>).window = { location: { search: "" } };
+    mockHandleRedirectCallback.mockImplementation(async (options) => {
+      // Model the SDK's successful transfer -> setActive navigation contract.
+      await options.__internal_navigateOnSetActive({ session: { currentTask: null } });
+    });
 
     const result = await render(<SsoCallback />);
     await flushMicrotasks();
 
-    // handleRedirectCallback must NOT have been called
-    expect(mockHandleRedirectCallback).not.toHaveBeenCalled();
-
-    // Error card shown immediately — use RTLRN tree-wide queries
-    expect(result.queryByText("Sign-in link invalid")).toBeTruthy();
-    expect(result.queryByText(/go back and try again/i)).toBeTruthy();
+    expect(mockHandleRedirectCallback).toHaveBeenCalledTimes(1);
+    expect(mockReplace).toHaveBeenCalledWith("/");
+    expect(result.queryByText("Sign-in link invalid")).toBeNull();
+    expect(mockHandleRedirectCallback.mock.calls[0][0]).toMatchObject({
+      signInForceRedirectUrl: "/",
+      signUpForceRedirectUrl: "/",
+    });
   });
 
-  it("renders an error immediately when only unrelated params are present", async () => {
+  it("delegates unrelated parameters to Clerk too", async () => {
     (global as Record<string, unknown>).window = {
       location: { search: "?foo=bar&baz=qux" },
     };
@@ -105,22 +127,98 @@ describe("SsoCallback — missing OAuth params (F-047)", () => {
     const result = await render(<SsoCallback />);
     await flushMicrotasks();
 
-    expect(mockHandleRedirectCallback).not.toHaveBeenCalled();
-    expect(result.queryByText("Sign-in link invalid")).toBeTruthy();
+    expect(mockHandleRedirectCallback).toHaveBeenCalledTimes(1);
+    expect(result.queryByText("Sign-in link invalid")).toBeNull();
   });
 
   it("navigates to /login when the Go back button is pressed", async () => {
     (global as Record<string, unknown>).window = { location: { search: "" } };
+    mockHandleRedirectCallback.mockRejectedValue(new Error("expired"));
 
     const result = await render(<SsoCallback />);
     await flushMicrotasks();
 
     // Error card is shown — press the "Go back to sign-in" button
     const btn = result.getByText("Go back to sign-in");
-    await act(async () => { fireEvent.press(btn); });
+    await fireEvent.press(btn);
     await flushMicrotasks();
 
     expect(mockReplace).toHaveBeenCalledWith({ pathname: "/login" });
+  });
+});
+
+describe("SsoCallback — initialization and recovery", () => {
+  it("waits for initialization, then processes the callback exactly once", async () => {
+    mockLoaded = false;
+    const result = await render(<SsoCallback />);
+    expect(mockHandleRedirectCallback).not.toHaveBeenCalled();
+    mockLoaded = true;
+    await result.rerender(<SsoCallback />);
+    expect(mockHandleRedirectCallback).toHaveBeenCalledTimes(1);
+    await result.rerender(<SsoCallback />);
+    expect(mockHandleRedirectCallback).toHaveBeenCalledTimes(1);
+  });
+
+  it("bounds initialization and does not start after its deadline", async () => {
+    mockLoaded = false;
+    const result = await render(<SsoCallback />);
+    await act(async () => { jest.advanceTimersByTime(30_000); });
+    expect(result.queryByText("Sign-in taking too long")).toBeTruthy();
+    mockLoaded = true;
+    await result.rerender(<SsoCallback />);
+    expect(mockHandleRedirectCallback).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["expired", "Sign-in session expired"],
+    ["cancelled", "Sign-in cancelled"],
+    ["network", "Sign-in provider error"],
+    ["rejected", "Unable to complete sign-in"],
+  ])("shows recovery for %s", async (message, title) => {
+    mockHandleRedirectCallback.mockRejectedValue(new Error(message));
+    const result = await render(<SsoCallback />);
+    expect(result.queryByText(title)).toBeTruthy();
+    expect(result.queryByText("Go back to sign-in")).toBeTruthy();
+  });
+
+  it("returns an existing active session to the approval gate without reprocessing", async () => {
+    mockClerk.session = { status: "active", currentTask: null };
+    await render(<SsoCallback />);
+    expect(mockHandleRedirectCallback).not.toHaveBeenCalled();
+    expect(mockReplace).toHaveBeenCalledWith("/");
+  });
+
+  it("keeps no-op completion bounded instead of clearing the spinner deadline", async () => {
+    const result = await render(<SsoCallback />);
+    await act(async () => { jest.advanceTimersByTime(30_000); });
+    expect(result.queryByText("Sign-in taking too long")).toBeTruthy();
+  });
+
+  it.each(["timeout", "unmount"])("blocks late success and recovery navigation after %s", async (end) => {
+    mockHandleRedirectCallback.mockReturnValue(new Promise(() => {}));
+    const result = await render(<SsoCallback />);
+    const [options, navigate] = mockHandleRedirectCallback.mock.calls[0];
+    if (end === "timeout") {
+      await act(async () => { jest.advanceTimersByTime(30_000); });
+      await fireEvent.press(result.getByText("Go back to sign-in"));
+      mockReplace.mockClear();
+    } else {
+      await result.unmount();
+    }
+    await act(async () => {
+      await options.__internal_navigateOnSetActive({ session: { currentTask: null } });
+      await navigate("/sign-up");
+    });
+    expect(mockReplace).not.toHaveBeenCalled();
+  });
+
+  it("does not bypass additional session requirements", async () => {
+    mockHandleRedirectCallback.mockImplementation(async (options) => {
+      await options.__internal_navigateOnSetActive({ session: { currentTask: {} } });
+    });
+    const result = await render(<SsoCallback />);
+    expect(mockReplace).not.toHaveBeenCalled();
+    expect(result.queryByText("Go back to sign-in")).toBeTruthy();
   });
 });
 
@@ -150,6 +248,9 @@ describe("SsoCallback — 30-second callback timeout (F-047)", () => {
     // Timeout error card shown
     expect(result.queryByText("Sign-in taking too long")).toBeTruthy();
     expect(result.queryByText(/go back and try again/i)).toBeTruthy();
+    const scroll = result.root!.queryAll(node => node.props.testID === "callback-error-scroll", { includeSelf: true })[0];
+    expect(scroll).toBeDefined();
+    expect(scroll!.props.contentContainerStyle).toEqual(expect.arrayContaining([expect.objectContaining({ flexGrow: 1 })]));
   });
 
   it("does NOT show timeout error if handleRedirectCallback resolves before 30s", async () => {

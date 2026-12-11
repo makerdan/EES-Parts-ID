@@ -3,8 +3,8 @@ name: Mapped Jest context mocks
 description: How to configure a Jest mock when moduleNameMapper resolves a project context to a manual mock file.
 ---
 
-When Jest maps a project module to a manual mock file, configure the exported mock function from that mapped module in the test rather than assuming a separate local spy or factory is the instance the component consumes.
+When Jest maps a project module directly to a manual mock file, configure the export from that mapped module instance. `jest.requireMock()` can yield a separate function from the one the component imports; an ordinary `require()` or import through the mapped module path keeps the test and component on the same instance.
 
-**Why:** The screen and test can otherwise reference different mock instances, making role-sensitive branches appear unauthenticated even though the test configured an admin token.
+**Why:** The screen and test can otherwise reference different mock instances, making role-sensitive or data-dependent branches behave as if the configured fixture were absent.
 
-**How to apply:** Import the mapped mock export (or load it dynamically after the test mocks are installed), cast it to the appropriate Jest mock type, and set its return value in each test setup.
+**How to apply:** Import or `require()` the mapped module itself, cast its exported mock to the appropriate Jest mock type, and configure that instance in each test setup.

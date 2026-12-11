@@ -14,59 +14,15 @@ import path from "node:path";
 
 import { db } from "@workspace/db";
 import { floorPlanMetaTable } from "@workspace/db";
+import { sanitizeFloorPlanSvg } from "@workspace/zone-validation";
 import { desc } from "drizzle-orm";
 import { Router } from "express";
 import sharp from "sharp";
 
 import { WAREHOUSE_MAP_SVG } from "../assets/warehouse-map-raw";
-import { logger } from "../lib/logger";
-import { readFloorPlanSvg,uploadFloorPlanSvg } from "../lib/objectStorage";
+import { boundedErrorDiagnostic, getLogger, logger } from "../lib/logger";
+import { deleteFloorPlanSvg, readFloorPlanSvg, uploadFloorPlanSvg } from "../lib/objectStorage";
 import { requireAdminAuth } from "../middlewares/requireAdminAuth";
-
-/**
- * Strip known XSS vectors from an SVG string before storage.
- *
- * This is intentionally conservative: it removes the narrowest set of
- * constructs that can execute JavaScript in a browser while leaving all
- * legitimate SVG markup intact.  The client also runs DOMPurify over the
- * inner XML before rendering, providing defence-in-depth.
- *
- * Constructs removed:
- *   • <script> elements (and their content)
- *   • <foreignObject> elements (allow arbitrary HTML injection)
- *   • event-handler attributes (on*)
- *   • javascript: URIs in href / src / xlink:href / action attributes
- *   • data: URIs in the same attributes (can carry HTML/JS payloads)
- */
-function sanitizeSvg(svg: string): string {
-  let s = svg;
-
-  // Remove <script>…</script> blocks (case-insensitive, dotall)
-  s = s.replace(/<script\b[^>]*>[\s\S]*?<\/script\s*>/gi, "");
-  // Also catch self-closing <script … />
-  s = s.replace(/<script\b[^/]*\/>/gi, "");
-
-  // Remove <foreignObject>…</foreignObject> blocks
-  s = s.replace(/<foreignObject\b[^>]*>[\s\S]*?<\/foreignObject\s*>/gi, "");
-  s = s.replace(/<foreignObject\b[^/]*\/>/gi, "");
-
-  // Strip event-handler attributes: on<word>=("…"|'…'|unquoted)
-  s = s.replace(/\s+on[a-z][a-z0-9]*\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]*)/gi, "");
-
-  // Strip javascript: and data: URIs from link-like attributes
-  const linkAttrs = /\b(href|src|xlink:href|action)\s*=\s*/gi;
-  s = s.replace(linkAttrs, (_match, attr: string) => `${attr}=`);
-  // Re-apply: remove the value when it starts with javascript: or data:
-  s = s.replace(
-    /\b(href|src|xlink:href|action)=\s*(?:"(javascript:|data:)[^"]*"|'(javascript:|data:)[^']*'|(javascript:|data:)\S*)/gi,
-    '$1=""',
-  );
-
-  if (!s.includes("<svg")) {
-    throw new Error("SVG failed sanitization: no valid <svg> element remains");
-  }
-  return s;
-}
 
 const router = Router();
 
@@ -238,8 +194,8 @@ async function generateTile(
 
   try {
     return await fs.readFile(cachePath);
-  } catch (err) {
-    logger.warn({ err, cachePath }, "[floor-plan/tiles] tile cache miss — generating");
+  } catch {
+    // Cache misses are expected; do not log filesystem paths or raw errors.
   }
 
   // Normalise the SVG viewBox origin to (0, 0) so tile pixel coordinates align
@@ -290,7 +246,7 @@ async function invalidateTileCache(keepHash?: string): Promise<void> {
         .map((f) => fs.unlink(path.join(TILE_CACHE_DIR, f)).catch(() => {})),
     );
   } catch (err) {
-    logger.warn({ err }, "[floor-plan/tiles] invalidateTileCache error (cache dir may not exist yet)");
+    logger.warn(boundedErrorDiagnostic(err), "[floor-plan/tiles] invalidateTileCache error (cache dir may not exist yet)");
   }
 }
 
@@ -298,7 +254,10 @@ async function getLatestMeta() {
   const rows = await db
     .select()
     .from(floorPlanMetaTable)
-    .orderBy(desc(floorPlanMetaTable.uploadedAt))
+    .orderBy(
+      desc(floorPlanMetaTable.uploadedAt),
+      desc(floorPlanMetaTable.id),
+    )
     .limit(1);
   return rows[0] ?? null;
 }
@@ -328,50 +287,28 @@ router.get("/floor-plan/meta", async (_req, res) => {
 router.get("/floor-plan/svg", async (_req, res) => {
   try {
     const meta = await getLatestMeta();
-    // Serve the uploaded SVG when both a floor plan record and object storage
-    // are present. Otherwise fall through to the bundled-file fallback below.
     if (meta && process.env.DEFAULT_OBJECT_STORAGE_BUCKET_ID) {
       try {
         const svgBuffer = await readFloorPlanSvg(meta.objectPath);
+        const safeSvg = sanitizeFloorPlanSvg(svgBuffer.toString("utf8"));
         res.set("Content-Type", "image/svg+xml");
         res.set("Cache-Control", "public, max-age=3600");
-        res.send(svgBuffer);
+        res.send(safeSvg);
         return;
       } catch (storageErr) {
-        // Storage read failed — log a warning and fall through to the bundle.
-        const e = storageErr as { code?: number; message?: string };
-        logger.warn({ errCode: e.code, errMsg: e.message }, "floor-plan/svg storage read failed — falling back to bundled SVG");
+        getLogger(res).warn(boundedErrorDiagnostic(storageErr), "floor-plan/svg storage read or sanitization failed — falling back to bundled SVG");
       }
     }
-    // Bundled fallback: serve the warehouse-map.svg embedded in the server bundle.
-    // This is the dev/bootstrap path; it is superseded once an admin uploads
-    // a real floor plan and object storage is configured.
-    const svgBuffer = getBundledSvg();
     res.set("Content-Type", "image/svg+xml");
     res.set("Cache-Control", "public, max-age=60");
-    res.send(svgBuffer);
+    res.send(getBundledSvg());
   } catch (err) {
-    const e = err as { code?: number; message?: string };
-    logger.error({ errCode: e.code, errMsg: e.message }, "floor-plan/svg failed to serve bundled SVG");
+    getLogger(res).error(boundedErrorDiagnostic(err), "floor-plan/svg failed to serve bundled SVG");
     res.status(500).json({ error: "Failed to serve floor plan" });
   }
 });
 
-// ── GET /floor-plan/tiles/:z/:x/:y.png ───────────────────────────────────────
-// Serves a single PNG tile.  Tiles are cached to disk after first generation.
-// z3 and z4 tiles are generated on first request (not pre-warmed) to avoid the
-// large raster cost at startup.
-//
-// Rasterisation strategy:
-//   The full SVG is rendered at (TILE_PX * gridSize) × (TILE_PX * gridSize / SVG_ASPECT)
-//   pixels using sharp, then the (x, y) sub-rectangle is extracted.  Each tile
-//   is therefore exactly TILE_PX wide × round(TILE_PX / SVG_ASPECT) tall.
-//   gridSize = tileGridSize(z) = 2^z, matching the client's tileGridSize(z).
-//
-// ETag / conditional GET:
-//   The ETag is derived from the SVG content hash and tile coordinates so
-//   CDNs and mobile clients can skip re-downloading unchanged tiles with a
-//   304 Not Modified response.
+// Validate all path segments before generating or returning a cached tile.
 const TILE_PATH_WITH_EMPTY_SEGMENT = /^\/floor-plan\/tiles\/([^/]*)\/([^/]*)\/([^/]*)\/?$/;
 
 router.get(TILE_PATH_WITH_EMPTY_SEGMENT, (req, res, next) => {
@@ -408,9 +345,8 @@ router.get("/floor-plan/tiles/:z/:x/:y", async (req, res) => {
         svgBuffer = await readFloorPlanSvg(meta.objectPath);
         svgHash = meta.hash;
       } catch (storageErr) {
-        const e = storageErr as { code?: number; message?: string };
-        logger.warn(
-          { errCode: e.code, errMsg: e.message },
+        getLogger(res).warn(
+          boundedErrorDiagnostic(storageErr),
           "floor-plan/tiles storage read failed — falling back to bundled SVG",
         );
         svgBuffer = getBundledSvg();
@@ -421,9 +357,6 @@ router.get("/floor-plan/tiles/:z/:x/:y", async (req, res) => {
       svgHash = getBundledSvgHash();
     }
 
-    // ETag is stable for the lifetime of a given (svgHash, z, x, y) tuple.
-    // Changing the floor plan produces a new hash and therefore a new ETag,
-    // which forces CDN/proxy to fetch the updated tile.
     const etag = `"${svgHash}-${z}-${x}-${y}"`;
     res.set("ETag", etag);
     res.set("Cache-Control", "public, max-age=86400");
@@ -434,24 +367,17 @@ router.get("/floor-plan/tiles/:z/:x/:y", async (req, res) => {
     }
 
     const pngBuffer = await generateTile(svgBuffer, svgHash, z, x, y);
-
     res.set("Content-Type", "image/png");
     res.send(pngBuffer);
   } catch (err) {
-    console.error("[floor-plan/tiles] error:", err);
+    getLogger(res).error(boundedErrorDiagnostic(err), "[floor-plan/tiles] error");
     res.status(500).json({ error: "Failed to generate tile" });
   }
 });
 
-// ── POST /floor-plan/tiles/warmup ─────────────────────────────────────────────
-// Asynchronously generates all tiles for z0–z2 (21 tiles total) and returns
-// 202 Accepted immediately.  z3 and z4 are generated on first request.
-// The app calls this once on map mount so the first few zoom levels are
-// instantly available on the device.
 router.post("/floor-plan/tiles/warmup", async (_req, res) => {
+  const log = getLogger(res);
   res.status(202).json({ message: "Tile warmup started" });
-
-  // Run warmup asynchronously — do not await in the request handler.
   (async () => {
     try {
       const meta = await getLatestMeta();
@@ -466,13 +392,13 @@ router.post("/floor-plan/tiles/warmup", async (_req, res) => {
             try {
               await generateTile(svgBuffer, meta.hash, z, x, y);
             } catch (tileErr) {
-              logger.warn({ err: tileErr, z, x, y }, "[floor-plan/warmup] tile generation failed");
+              log.warn({ ...boundedErrorDiagnostic(tileErr), z, x, y }, "[floor-plan/warmup] tile generation failed");
             }
           }
         }
       }
     } catch (err) {
-      logger.warn({ err }, "[floor-plan/warmup] warmup error");
+      log.warn(boundedErrorDiagnostic(err), "[floor-plan/warmup] warmup error");
     }
   })();
 });
@@ -498,7 +424,7 @@ router.post("/admin/floor-plan", requireAdminAuth, async (req, res) => {
 
     let safeSvg: string;
     try {
-      safeSvg = sanitizeSvg(svg);
+      safeSvg = sanitizeFloorPlanSvg(svg);
     } catch {
       res.status(400).json({ error: "SVG contains disallowed content and could not be sanitized" });
       return;
@@ -507,7 +433,19 @@ router.post("/admin/floor-plan", requireAdminAuth, async (req, res) => {
     const hash = crypto.createHash("sha256").update(safeSvg).digest("hex");
     const objectPath = await uploadFloorPlanSvg(safeSvg);
 
-    await db.insert(floorPlanMetaTable).values({ objectPath, hash });
+    try {
+      await db.insert(floorPlanMetaTable).values({ objectPath, hash });
+    } catch (err) {
+      try {
+        await deleteFloorPlanSvg(objectPath);
+      } catch (cleanupErr) {
+        // Never replace the persistence failure or expose storage details to callers.
+        getLogger(res).warn(boundedErrorDiagnostic(cleanupErr), "[floor-plan] failed to remove unreferenced upload");
+      }
+      getLogger(res).error(boundedErrorDiagnostic(err), "[floor-plan] metadata write failed");
+      res.status(500).json({ error: "Failed to save floor plan. Please retry." });
+      return;
+    }
 
     // Invalidate all disk-cached tiles from the previous SVG.
     // Keep tiles for the new hash (none yet) — they'll be generated on demand
@@ -516,7 +454,7 @@ router.post("/admin/floor-plan", requireAdminAuth, async (req, res) => {
 
     res.json({ hash, objectPath });
   } catch (err) {
-    console.error("[floor-plan] upload error:", err);
+    getLogger(res).error(boundedErrorDiagnostic(err), "[floor-plan] upload error");
     res.status(500).json({ error: "Failed to upload floor plan" });
   }
 });

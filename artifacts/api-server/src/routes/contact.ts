@@ -22,6 +22,9 @@ router.post("/", async (req, res) => {
     });
   }
   try {
+    if (!req.body || typeof req.body !== "object" || Array.isArray(req.body)) {
+      return void res.status(400).json({ error: "subject is required" });
+    }
     const { subject, body, senderToken } = req.body as {
       subject?: string;
       body?: string;

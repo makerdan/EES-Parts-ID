@@ -3,6 +3,8 @@ import { collectKeywords,getAllTaxonomyKeywords, TAXONOMY } from "@workspace/db"
 import { sql } from "drizzle-orm";
 import { Router } from "express";
 
+import { boundedErrorDiagnostic, getLogger } from "../lib/logger";
+
 const router = Router();
 
 // Matches the chip-text expression used in chip-filter WHERE clauses
@@ -175,7 +177,7 @@ router.get("/categories", async (req, res) => {
 
     res.json({ categories: [...categories, uncategorizedNode] });
   } catch (err) {
-    console.error(err);
+    getLogger(res).error(boundedErrorDiagnostic(err), "[inventory/categories] failed");
     res.status(500).json({ error: "Failed to load categories" });
   }
 });

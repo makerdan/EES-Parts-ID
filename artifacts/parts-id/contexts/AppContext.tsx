@@ -25,6 +25,10 @@ import {
 import { clearImportDraft } from "@/utils/importDraftStorage";
 import { type LogoutHandler,LogoutRegistry } from "@/utils/logoutRegistry";
 import {
+  type MapAnchorWarningSession,
+  resetMapAnchorWarningForSessionChange,
+} from "@/utils/mapAnchorWarningSession";
+import {
   clearSessionStorage,
   SEARCH_CACHE_KEYS,
 } from "@/utils/sessionStorage";
@@ -33,6 +37,8 @@ import {
   setStorageErrorHandler,
 } from "@/utils/storageErrorReporter";
 import { verifyAdminRequest } from "@/utils/verifyAdminRequest";
+
+import { UserHistoryProvider } from "./UserHistoryContext";
 
 // ── App Settings ─────────────────────────────────────────────────────────────
 export const SETTINGS_KEY = "parts_id_settings_v1";
@@ -52,14 +58,6 @@ export type PinnedPart = {
   partId?: number;
   /** Size label for the active variant (e.g. "M6 × 1.0 × 20") — shown in the map pin badge. */
   sizeLabel?: string;
-};
-
-/** Dimensions captured by the Measure tab, passed back to an item edit form. */
-export type LidarDims = {
-  length?: number | null;
-  width?: number | null;
-  height?: number | null;
-  diameter?: number | null;
 };
 
 /** Inventory search pre-filter set by cross-tab navigation (e.g. "View in Inventory" after adding a part). */
@@ -169,7 +167,7 @@ export async function saveSettings(s: AppSettings): Promise<void> {
  */
 function applyThemeMode(mode: ThemeMode) {
   try {
-    Appearance.setColorScheme(mode === "system" ? null : mode);
+    Appearance.setColorScheme(mode === "system" ? "unspecified" : mode);
   } catch {
     // `setColorScheme` is a no-op on platforms that don't support it.
   }
@@ -271,6 +269,15 @@ export type MapFocus = {
   label?: string;
 };
 
+/** One-time exact-bin follow-up carried from Map It to the Map tab. */
+export type PendingMapBinIntent = {
+  itemId: number;
+  itemLabel: string;
+  bins: Array<string>;
+  focusAisleNum: number;
+  focusSectionNum: number;
+};
+
 export interface AppContextValue {
   isAuthenticated: boolean;
   approvalStatus: ApprovalStatus;
@@ -289,9 +296,20 @@ export interface AppContextValue {
   showToast: (message: string, type?: ToastVariant) => void;
   // Allow screens to register an in-memory reset that fires on logout
   registerLogoutHandler: (handler: LogoutHandler) => () => void;
+  // Session-only lifecycle for the saved-anchor mismatch warning on the Map tab.
+  mapAnchorWarningDismissed: boolean;
+  mapAnchorWarningStartedAt: number | null;
+  beginMapAnchorWarning: (startedAt: number) => void;
+  clearMapAnchorWarningStartedAt: () => void;
+  dismissMapAnchorWarning: () => void;
   // Cross-tab navigation: pending zone to open on the Map tab
   pendingMapFocus: MapFocus | null;
   setPendingMapFocus: (focus: MapFocus | null) => void;
+  pendingMapBinIntent: PendingMapBinIntent | null;
+  setPendingMapBinIntent: (intent: PendingMapBinIntent | null) => void;
+  /** Exact-bin follow-up the user chose to defer while staying on the map. */
+  declinedMapBinIntent: PendingMapBinIntent | null;
+  setDeclinedMapBinIntent: (intent: PendingMapBinIntent | null) => void;
   // Cross-tab: parts currently pinned on the map from a search session
   pinnedParts: Array<PinnedPart>;
   setPinnedParts: React.Dispatch<React.SetStateAction<Array<PinnedPart>>>;
@@ -301,9 +319,6 @@ export interface AppContextValue {
   // Cross-tab: vendor+catalog pre-filter set when navigating from "View in Inventory"
   pendingInventorySearch: InventorySearchParams | null;
   setPendingInventorySearch: (search: InventorySearchParams | null) => void;
-  // Cross-tab: LiDAR dims captured in the Measure tab to pre-fill an item form
-  pendingLidarDims: LidarDims | null;
-  setPendingLidarDims: (dims: LidarDims | null) => void;
   // Persisted resume-progress state so the card survives screen navigation
   resumeProgress: Record<number, ResumeProgress>;
   setResumeProgress: React.Dispatch<React.SetStateAction<Record<number, ResumeProgress>>>;
@@ -343,11 +358,40 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const isLoading = !clerkLoaded || !settingsLoaded;
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
   const [toastState, setToastState] = useState<{ message: string; type: ToastVariant } | null>(null);
+  const [mapAnchorWarningSession, setMapAnchorWarningSession] =
+    useState<MapAnchorWarningSession>(() => ({
+      isSignedIn,
+      userId,
+      dismissed: false,
+      startedAt: null,
+    }));
+  const currentWarningSession = resetMapAnchorWarningForSessionChange(
+    mapAnchorWarningSession,
+    { isSignedIn, userId },
+  );
+  if (currentWarningSession !== mapAnchorWarningSession) {
+    setMapAnchorWarningSession(currentWarningSession);
+  }
+  const mapAnchorWarningDismissed =
+    mapAnchorWarningSession.isSignedIn === isSignedIn &&
+    mapAnchorWarningSession.userId === userId
+      ? mapAnchorWarningSession.dismissed
+      : false;
+  const mapAnchorWarningStartedAt =
+    mapAnchorWarningSession.isSignedIn === isSignedIn &&
+    mapAnchorWarningSession.userId === userId
+      ? mapAnchorWarningSession.startedAt
+      : null;
   const [pendingMapFocus, setPendingMapFocus] = useState<MapFocus | null>(null);
-  const [pinnedParts, setPinnedParts] = useState<Array<PinnedPart>>([]);
+  const [pendingMapBinIntent, setPendingMapBinIntent] = useState<PendingMapBinIntent | null>(null);
+  const [declinedMapBinIntent, setDeclinedMapBinIntent] = useState<PendingMapBinIntent | null>(null);
+  const [pinnedParts, setPinnedPartsState] = useState<Array<PinnedPart>>([]);
+  const setPinnedParts = useCallback<React.Dispatch<React.SetStateAction<Array<PinnedPart>>>>((next) => {
+    setPinnedPartsState(next);
+    setDeclinedMapBinIntent(null);
+  }, []);
   const [pendingMeasureSearch, setPendingMeasureSearch] = useState<MeasureSearchParams | null>(null);
   const [pendingInventorySearch, setPendingInventorySearch] = useState<InventorySearchParams | null>(null);
-  const [pendingLidarDims, setPendingLidarDims] = useState<LidarDims | null>(null);
   const [resumeProgress, setResumeProgress] = useState<Record<number, ResumeProgress>>({});
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [apiInitError, setApiInitError] = useState(false);
@@ -357,12 +401,16 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const adminActionAbortRef = useRef<AbortController | null>(null);
   const settingsSyncAbortRef = useRef<AbortController | null>(null);
   const settingsSyncVersionRef = useRef(0);
+  const adminProfileSyncedRef = useRef(false);
+  const adminProfileAbortRef = useRef<AbortController | null>(null);
+  const approvalStatusRef = useRef(approvalStatus);
 
   const adminTokenRef = useRef<string | null>(null);
   useEffect(() => { adminTokenRef.current = adminToken; }, [adminToken]);
 
   const isAdminRef = useRef(false);
   useEffect(() => { isAdminRef.current = isAdmin; }, [isAdmin]);
+  useEffect(() => { approvalStatusRef.current = approvalStatus; }, [approvalStatus]);
 
   // Stable ref to showToast so verifyAdmin can call it without being recreated
   // on every render. Populated after showToast is defined below.
@@ -378,21 +426,50 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     refreshAbortRef.current?.abort();
     adminActionAbortRef.current?.abort();
     settingsSyncAbortRef.current?.abort();
+    adminProfileAbortRef.current?.abort();
+    adminProfileAbortRef.current = null;
+    adminProfileSyncedRef.current = false;
   }, [isSignedIn, userId, clerkLoaded]);
+
+  const beginMapAnchorWarning = useCallback((startedAt: number) => {
+    setMapAnchorWarningSession((current) =>
+      current.isSignedIn === isSignedIn && current.userId === userId
+        ? { ...current, startedAt: current.startedAt ?? startedAt }
+        : current,
+    );
+  }, [isSignedIn, userId]);
+
+  const clearMapAnchorWarningStartedAt = useCallback(() => {
+    setMapAnchorWarningSession((current) =>
+      current.isSignedIn === isSignedIn && current.userId === userId
+        ? { ...current, startedAt: null }
+        : current,
+    );
+  }, [isSignedIn, userId]);
+
+  const dismissMapAnchorWarning = useCallback(() => {
+    setMapAnchorWarningSession((current) =>
+      current.isSignedIn === isSignedIn && current.userId === userId
+        ? { ...current, dismissed: true, startedAt: null }
+        : current,
+    );
+  }, [isSignedIn, userId]);
 
   useEffect(() => () => {
     mountedRef.current = false;
     refreshAbortRef.current?.abort();
     adminActionAbortRef.current?.abort();
     settingsSyncAbortRef.current?.abort();
+    adminProfileAbortRef.current?.abort();
+    adminProfileAbortRef.current = null;
   }, []);
 
   // ── API client initialization ─────────────────────────────────────────────
   useEffect(() => {
-    try {
+    let disposed = false;
+    const initializeApiClient = async () => {
       if (typeof setBaseUrl !== "function" || typeof setAuthTokenGetter !== "function") {
-        setApiInitError(true);
-        return;
+        throw new Error("API client initialization is unavailable");
       }
       if (API_ORIGIN) setBaseUrl(API_ORIGIN);
 
@@ -403,10 +480,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       // Wire into both the generated API client and fetchWithAuth (manual fetches).
       setAuthTokenGetter(tokenGetter);
       setAppTokenGetter(tokenGetter);
-    } catch {
-      setApiInitError(true);
-    }
+    };
+    void initializeApiClient().catch(() => {
+      if (!disposed) setApiInitError(true);
+    });
     return () => {
+      disposed = true;
       try { setAuthTokenGetter(null); } catch {}
       setAppTokenGetter(null);
     };
@@ -428,8 +507,14 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       token,
       signal,
       wasAdmin: isAdminRef.current,
-      setIsAdmin,
-      setAdminToken,
+      setIsAdmin: (value) => {
+        isAdminRef.current = value;
+        setIsAdmin(value);
+      },
+      setAdminToken: (value) => {
+        adminTokenRef.current = value;
+        setAdminToken(value);
+      },
       onDemotion: () => {
         if (mountedRef.current && epoch === authEpochRef.current && !signal?.aborted) {
           showToastRef.current("Your admin access has been revoked.", "error");
@@ -482,16 +567,19 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }
   }, [verifyAdmin]);
 
+  const [approvalScope, setApprovalScope] = useState({ clerkLoaded, isSignedIn, userId });
+  if (approvalScope.clerkLoaded !== clerkLoaded || approvalScope.isSignedIn !== isSignedIn || approvalScope.userId !== userId) {
+    setApprovalScope({ clerkLoaded, isSignedIn, userId });
+    setApprovalStatus(clerkLoaded && isSignedIn ? "loading" : "idle");
+  }
   useEffect(() => {
     if (!clerkLoaded) return;
 
     if (!isSignedIn) {
-      setApprovalStatus("idle");
       return;
     }
 
     const controller = new AbortController();
-    setApprovalStatus("loading");
 
     doApprovalCheck(controller.signal).catch(() => {
       if (!controller.signal.aborted && mountedRef.current) setApprovalStatus("pending");
@@ -554,6 +642,14 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       if (!mountedRef.current) return;
       // Every request now carries the Clerk session token, so a 401 means the
       // session expired — sign out and reset admin state.
+      authEpochRef.current += 1;
+      refreshAbortRef.current?.abort();
+      adminActionAbortRef.current?.abort();
+      settingsSyncAbortRef.current?.abort();
+      adminProfileAbortRef.current?.abort();
+      recheckControllerRef.current?.abort();
+      isAdminRef.current = false;
+      adminTokenRef.current = null;
       signOut().catch(() => {});
       setApprovalStatus("idle");
       setIsAdmin(false);
@@ -605,57 +701,73 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   // ── Admin profile sync ────────────────────────────────────────────────────
   // When the user becomes an admin, pull their server-stored profile settings
-  // once and merge them in. Reset the guard when admin status is lost.
+  // until a successful response is received. A failed request remains eligible
+  // for retry when the app returns to the foreground.
   // An AbortController ensures only one fetch is active at a time: any
   // in-flight fetch is cancelled before a new one starts, and setSettings is
   // never called after the fetch has been aborted (e.g. on unmount or demotion).
-  const adminProfileSyncedRef = useRef(false);
-  const adminProfileAbortRef = useRef<AbortController | null>(null);
-  useEffect(() => {
-    if (!isAdmin) {
-      adminProfileSyncedRef.current = false;
-      adminProfileAbortRef.current?.abort();
-      adminProfileAbortRef.current = null;
+  const [adminProfileRecoveryVersion, setAdminProfileRecoveryVersion] = useState(0);
+  const syncAdminProfile = useCallback(async () => {
+    if (
+      !mountedRef.current ||
+      approvalStatusRef.current !== "approved" ||
+      !isAdminRef.current ||
+      adminProfileSyncedRef.current
+    ) {
       return;
     }
-    if (adminProfileSyncedRef.current) return;
-    adminProfileSyncedRef.current = true;
+    const currentRequest = adminProfileAbortRef.current;
+    if (currentRequest && !currentRequest.signal.aborted) return;
 
-    // Abort any previous in-flight sync before starting a new one.
-    adminProfileAbortRef.current?.abort();
     const controller = new AbortController();
     adminProfileAbortRef.current = controller;
     const epoch = authEpochRef.current;
+    const isCurrentAdminSession = () =>
+      !controller.signal.aborted &&
+      mountedRef.current &&
+      epoch === authEpochRef.current &&
+      approvalStatusRef.current === "approved" &&
+      isAdminRef.current;
 
-    (async () => {
+    try {
       const token = await getTokenRef.current();
-      if (controller.signal.aborted || !mountedRef.current || epoch !== authEpochRef.current || !token) return;
-      try {
-        const profile = await fetchAdminProfile(token, controller.signal);
-        if (controller.signal.aborted || !mountedRef.current || epoch !== authEpochRef.current || !profile) return;
-        setSettings(prev => {
-          const merged = mergeProfileIntoSettings(prev, profile);
-          if (merged === prev) return prev;
-          saveSettings(merged);
-          if (merged.themeMode !== prev.themeMode) applyThemeMode(merged.themeMode);
-          return merged;
-        });
-      } catch (err) {
-        if (!controller.signal.aborted) {
-          console.warn("[AppContext] Admin profile sync failed:", err);
-        }
-      } finally {
-        if (adminProfileAbortRef.current === controller) {
-          adminProfileAbortRef.current = null;
-        }
-      }
-    })();
+      if (!isCurrentAdminSession() || !token) return;
+      const profile = await fetchAdminProfile(token, controller.signal);
+      if (!profile || !isCurrentAdminSession()) return;
 
-    return () => {
-      adminProfileAbortRef.current?.abort();
-      adminProfileAbortRef.current = null;
-    };
-  }, [isAdmin]);
+      // Do not mark hydration complete until a valid profile response is ready
+      // to publish for the same approved admin session.
+      adminProfileSyncedRef.current = true;
+      setSettings((prev) => {
+        if (!isCurrentAdminSession()) return prev;
+        const merged = mergeProfileIntoSettings(prev, profile);
+        if (merged === prev) return prev;
+        saveSettings(merged);
+        if (merged.themeMode !== prev.themeMode) applyThemeMode(merged.themeMode);
+        return merged;
+      });
+    } catch (err) {
+      if (!controller.signal.aborted && mountedRef.current) {
+        console.warn("[AppContext] Admin profile sync failed:", err);
+      }
+    } finally {
+      if (adminProfileAbortRef.current === controller) {
+        adminProfileAbortRef.current = null;
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!isAdmin || !isAuthenticated) {
+      if (!isAdmin) {
+        adminProfileSyncedRef.current = false;
+        adminProfileAbortRef.current?.abort();
+        adminProfileAbortRef.current = null;
+      }
+      return;
+    }
+    void syncAdminProfile();
+  }, [isAdmin, isAuthenticated, adminProfileRecoveryVersion, syncAdminProfile]);
 
   // ── Periodic admin-status re-check ────────────────────────────────────────
   // Re-verify the user's admin role against the server on a short interval and
@@ -672,6 +784,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       const token = await getTokenRef.current();
       if (controller.signal.aborted || !mountedRef.current || epoch !== authEpochRef.current) return;
       if (!token) {
+        isAdminRef.current = false;
+        adminTokenRef.current = null;
         setIsAdmin(false);
         setAdminToken(null);
         return;
@@ -690,7 +804,18 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   useEffect(() => {
     const sub = AppState.addEventListener("change", (nextState) => {
-      if (nextState === "active" && isAuthenticated) void refreshAdminStatus();
+      if (nextState === "active" && isAuthenticated) {
+        void refreshAdminStatus().finally(() => {
+          if (
+            mountedRef.current &&
+            approvalStatusRef.current === "approved" &&
+            isAdminRef.current &&
+            !adminProfileSyncedRef.current
+          ) {
+            setAdminProfileRecoveryVersion((version) => version + 1);
+          }
+        });
+      }
     });
     return () => sub.remove();
   }, [isAuthenticated, refreshAdminStatus]);
@@ -756,6 +881,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   const logout = useCallback(async () => {
     if (!mountedRef.current) return;
+    setMapAnchorWarningSession((current) => ({ ...current, dismissed: false, startedAt: null }));
     authEpochRef.current += 1;
     refreshAbortRef.current?.abort();
     adminActionAbortRef.current?.abort();
@@ -763,13 +889,15 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     adminProfileAbortRef.current?.abort();
     recheckControllerRef.current?.abort();
     try {
-      await clearSessionStorage(secureDelete, AsyncStorage.multiRemove);
+      await clearSessionStorage(secureDelete);
       if (userId) await clearImportDraft(userId);
     } catch (err) {
       reportStorageError("Could not clear session storage on logout", err);
     }
     logoutRegistryRef.current.fire();
     if (mountedRef.current) {
+      isAdminRef.current = false;
+      adminTokenRef.current = null;
       setIsAdmin(false);
       setAdminToken(null);
       setApprovalStatus("idle");
@@ -789,6 +917,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     const token = await getTokenRef.current();
     if (controller.signal.aborted || !mountedRef.current || epoch !== authEpochRef.current) return;
     if (!token) {
+      isAdminRef.current = false;
+      adminTokenRef.current = null;
       setIsAdmin(false);
       setAdminToken(null);
       return;
@@ -823,16 +953,23 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     textFontScale,
     showToast,
     registerLogoutHandler,
+    mapAnchorWarningDismissed,
+    mapAnchorWarningStartedAt,
+    beginMapAnchorWarning,
+    clearMapAnchorWarningStartedAt,
+    dismissMapAnchorWarning,
     pendingMapFocus,
     setPendingMapFocus,
+    pendingMapBinIntent,
+    setPendingMapBinIntent,
+    declinedMapBinIntent,
+    setDeclinedMapBinIntent,
     pinnedParts,
     setPinnedParts,
     pendingMeasureSearch,
     setPendingMeasureSearch,
     pendingInventorySearch,
     setPendingInventorySearch,
-    pendingLidarDims,
-    setPendingLidarDims,
     resumeProgress,
     setResumeProgress,
   }), [
@@ -850,11 +987,18 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     textFontScale,
     showToast,
     registerLogoutHandler,
+    mapAnchorWarningDismissed,
+    mapAnchorWarningStartedAt,
+    beginMapAnchorWarning,
+    clearMapAnchorWarningStartedAt,
+    dismissMapAnchorWarning,
     pendingMapFocus,
+    pendingMapBinIntent,
+    declinedMapBinIntent,
     pinnedParts,
+    setPinnedParts,
     pendingMeasureSearch,
     pendingInventorySearch,
-    pendingLidarDims,
     resumeProgress,
   ]);
 
@@ -869,8 +1013,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   return (
     <AppContext.Provider value={contextValue}>
-      {children}
-      {toastState ? <BrandedToast message={toastState.message} type={toastState.type} /> : null}
+      <UserHistoryProvider
+        isAuthenticated={isAuthenticated}
+        registerLogoutHandler={registerLogoutHandler}
+      >
+        {children}
+        {toastState ? <BrandedToast message={toastState.message} type={toastState.type} /> : null}
+      </UserHistoryProvider>
     </AppContext.Provider>
   );
 }

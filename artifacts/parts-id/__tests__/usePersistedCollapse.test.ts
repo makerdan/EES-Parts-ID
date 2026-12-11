@@ -10,6 +10,25 @@
 import { renderHook, act } from "@testing-library/react";
 import { usePersistedCollapse } from "../hooks/usePersistedCollapse";
 
+it("ignores obsolete reads across A → B → A and waits for the new A read", async () => {
+  const reads: Array<(value: string | null) => void> = [];
+  mockGetItem.mockImplementation(() => new Promise(resolve => { reads.push(resolve); }));
+  const { result, rerender, unmount } = renderHook(({ storageKey }) =>
+    usePersistedCollapse(storageKey), { initialProps: { storageKey: "A" } });
+  expect(result.current[3]).toBe(false);
+  rerender({ storageKey: "B" });
+  await act(async () => { reads[0]!("0"); });
+  expect(result.current[0]).toBe(true);
+  expect(result.current[3]).toBe(false);
+  rerender({ storageKey: "A" });
+  await act(async () => { reads[1]!("0"); });
+  expect(result.current[3]).toBe(false);
+  await act(async () => { reads[2]!("0"); });
+  expect(result.current[0]).toBe(false);
+  expect(result.current[3]).toBe(true);
+  unmount();
+});
+
 // ---------------------------------------------------------------------------
 // AsyncStorage mock
 // ---------------------------------------------------------------------------

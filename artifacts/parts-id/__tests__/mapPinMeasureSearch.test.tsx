@@ -55,6 +55,7 @@ const mockSearchMutateAsync = jest.fn();
 const mockIdentifyMutateAsync = jest.fn();
 
 jest.mock("@workspace/api-client-react", () => ({
+  ...jest.requireActual("@workspace/api-client-react"),
   useSearchInventory: jest.fn(() => ({
     mutate:       mockSearchMutate,
     mutateAsync:  mockSearchMutateAsync,
@@ -128,11 +129,13 @@ jest.mock("@/hooks/useColors", () => require("./helpers/mapMocks").createUseColo
 // ─── @/components – ResultCard captures onShowOnMap; MeasurePartScreen captures onConfirm ──
 
 let capturedOnShowOnMap:   ((item: any) => void) | null = null;
+let capturedOnVariantSelect: ((baseItem: any, selectedVariant: any) => void) | null = null;
 let capturedMeasureConfirm: ((dims: any) => void) | null = null;
 
 jest.mock("@/components/ResultCard", () => ({
-  ResultCard: ({ onShowOnMap }: any) => {
+  ResultCard: ({ onShowOnMap, onVariantSelect }: any) => {
     capturedOnShowOnMap = onShowOnMap;
+    capturedOnVariantSelect = onVariantSelect;
     return null;
   },
 }));
@@ -216,6 +219,14 @@ jest.mock("@/utils/searchHelpers", () => ({
 }));
 
 jest.mock("@/utils/useTrackScreen", () => ({ useTrackScreen: jest.fn() }));
+jest.mock("@/contexts/UserHistoryContext", () => ({
+  useUserHistory: () => ({
+    history: { queryHistory: [], viewedHistory: [], scanHistory: [] },
+    status: "ready",
+    recordQuery: jest.fn().mockResolvedValue(undefined),
+    recordViewed: jest.fn().mockResolvedValue(undefined),
+  }),
+}));
 
 jest.mock("@/utils/apiBase", () => ({ API_BASE: "http://localhost:3001" }));
 
@@ -276,12 +287,14 @@ const mockSetPinnedParts         = jest.fn();
 const mockSetPendingMeasureSearch = jest.fn();
 const mockShowToast              = jest.fn();
 const mockSetPendingMapFocus     = jest.fn();
+const mockSetPendingMapBinIntent = jest.fn();
 const mockRegisterLogoutHandler  = jest.fn(() => () => {});
 
 function makeTestAppMock(overrides: Record<string, unknown> = {}) {
   return makeAppMock({
     registerLogoutHandler:   mockRegisterLogoutHandler,
     setPendingMapFocus:      mockSetPendingMapFocus,
+    setPendingMapBinIntent:  mockSetPendingMapBinIntent,
     showToast:               mockShowToast,
     setPinnedParts:          mockSetPinnedParts,
     setPendingMeasureSearch: mockSetPendingMeasureSearch,
@@ -355,6 +368,7 @@ afterEach(async () => {
     activeTree = null;
   }
   capturedOnShowOnMap    = null;
+  capturedOnVariantSelect = null;
   capturedMeasureConfirm = null;
   capturedFocusEffect    = null;
   jest.clearAllMocks();
@@ -416,6 +430,13 @@ describe("SearchScreen – handleShowOnMap calls setPinnedParts", () => {
     expect(mockSetPinnedParts).toHaveBeenCalledWith([
       { binCode: "05-02-001", label: "WIDGET-A", aisleNum: 5, partId: 1, sizeLabel: "—" },
     ]);
+    expect(mockSetPendingMapBinIntent).toHaveBeenLastCalledWith({
+      itemId: 1,
+      itemLabel: "WIDGET-A",
+      bins: ["05-02-001"],
+      focusAisleNum: 5,
+      focusSectionNum: 2,
+    });
     expect(mockRouterNavigate).toHaveBeenCalledWith("/(tabs)/map");
   });
 
@@ -433,6 +454,13 @@ describe("SearchScreen – handleShowOnMap calls setPinnedParts", () => {
       { binCode: "03-01-010", label: "MULTI-BIN", aisleNum: 3, partId: 2, sizeLabel: "—" },
       { binCode: "07-04-200", label: "MULTI-BIN", aisleNum: 7, partId: 2, sizeLabel: "—" },
     ]);
+    expect(mockSetPendingMapBinIntent).toHaveBeenLastCalledWith({
+      itemId: 2,
+      itemLabel: "MULTI-BIN",
+      bins: ["03-01-010", "07-04-200"],
+      focusAisleNum: 3,
+      focusSectionNum: 1,
+    });
   });
 
   it("calls showToast and does NOT call setPinnedParts when binLocations is empty", async () => {
@@ -477,6 +505,106 @@ describe("SearchScreen – handleShowOnMap calls setPinnedParts", () => {
     ]);
     expect(mockRouterNavigate).toHaveBeenCalledWith("/(tabs)/map");
   });
+
+  it("moves only the selected result's pins to the chosen variant location and size", async () => {
+    await renderSearch();
+
+    const baseItem = {
+      id: 21,
+      catalog: "WIDGET-BASE",
+      binLocations: ["05-02-001"],
+      description: "Base widget",
+    };
+    const selectedVariant = {
+      id: 22,
+      catalog: "WIDGET-M",
+      binLocations: ["08-03-010", "08-03-011"],
+      description: "Medium widget",
+      size: "M",
+    };
+    const unrelatedPin = {
+      binCode: "03-01-005",
+      label: "UNRELATED",
+      aisleNum: 3,
+      partId: 99,
+      sizeLabel: "XL",
+    };
+
+    await act(async () => { capturedOnShowOnMap!(baseItem); });
+    expect(mockSetPinnedParts).toHaveBeenLastCalledWith([
+      {
+        binCode: "05-02-001",
+        label: "WIDGET-BASE",
+        aisleNum: 5,
+        partId: 21,
+        sizeLabel: "Base widget",
+      },
+    ]);
+    expect(capturedOnVariantSelect).not.toBeNull();
+
+    await act(async () => {
+      capturedOnVariantSelect!(baseItem, selectedVariant);
+    });
+
+    const updatePins = mockSetPinnedParts.mock.calls.at(-1)?.[0] as
+      | ((previous: Array<any>) => Array<any>)
+      | undefined;
+    expect(typeof updatePins).toBe("function");
+    const updatedPins = updatePins!([
+      {
+        binCode: "05-02-001",
+        label: "WIDGET-BASE",
+        aisleNum: 5,
+        partId: 21,
+        sizeLabel: "Base widget",
+      },
+      unrelatedPin,
+    ]);
+
+    expect(updatedPins).toEqual([
+      unrelatedPin,
+      {
+        binCode: "08-03-010",
+        label: "WIDGET-M",
+        aisleNum: 8,
+        partId: 21,
+        sizeLabel: "M",
+      },
+      {
+        binCode: "08-03-011",
+        label: "WIDGET-M",
+        aisleNum: 8,
+        partId: 21,
+        sizeLabel: "M",
+      },
+    ]);
+  });
+
+  it("keeps the existing pin when the selected variant has no usable bin", async () => {
+    await renderSearch();
+    const baseItem = {
+      id: 31,
+      catalog: "WIDGET-BASE",
+      binLocations: ["05-02-001"],
+      description: "Base widget",
+    };
+    const unlocatedVariant = {
+      id: 32,
+      catalog: "WIDGET-UNLOCATED",
+      binLocations: ["INVALID-BIN"],
+      description: "Unlocated widget",
+      size: "L",
+    };
+
+    await act(async () => { capturedOnShowOnMap!(baseItem); });
+    mockSetPinnedParts.mockClear();
+
+    await act(async () => {
+      capturedOnVariantSelect!(baseItem, unlocatedVariant);
+    });
+
+    expect(mockSetPinnedParts).not.toHaveBeenCalled();
+  });
 });
 
 // =============================================================================
@@ -485,7 +613,14 @@ describe("SearchScreen – handleShowOnMap calls setPinnedParts", () => {
 
 describe("SearchScreen – useFocusEffect consumes pendingMeasureSearch", () => {
   beforeEach(() => { jest.useFakeTimers(); });
-  afterEach(() => { jest.runAllTimers(); jest.useRealTimers(); });
+  afterEach(async () => {
+    if (activeTree) {
+      await activeTree.unmount();
+      activeTree = null;
+    }
+    jest.runOnlyPendingTimers();
+    jest.useRealTimers();
+  });
 
   it("calls setPendingMeasureSearch(null) to consume the pending value", async () => {
     await renderSearch({

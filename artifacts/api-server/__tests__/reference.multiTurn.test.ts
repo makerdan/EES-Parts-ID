@@ -54,12 +54,18 @@ jest.mock("@workspace/integrations-openai-ai-server/batch", () => ({
   isRateLimitError: jest.fn(() => false),
 }));
 
-jest.mock("@workspace/integrations-poe-server", () => ({
-  poe: {},
-  isPoeAuthError: jest.fn(() => false),
-  isPoeTransientError: jest.fn(() => false),
-  poeErrorMessage: jest.fn((err: unknown) => String(err)),
-}));
+jest.mock("@workspace/integrations-poe-server", () => {
+  const actual = jest.requireActual<typeof import("@workspace/integrations-poe-server")>(
+    "@workspace/integrations-poe-server",
+  );
+  return {
+    ...actual,
+    poe: {},
+    isPoeAuthError: jest.fn(() => false),
+    isPoeTransientError: jest.fn(() => false),
+    poeErrorMessage: jest.fn((err: unknown) => String(err)),
+  };
+});
 
 jest.mock("../src/lib/answerCache", () => ({
   normalizeQuestion: (q: string): string => q.toLowerCase().trim().replace(/\s+/g, " "),
@@ -122,7 +128,7 @@ afterAll(() => {
 
 import supertest from "supertest";
 import app from "../src/app";
-import { workerQualifiedUserId } from "./helpers/testDb";
+import { ADMIN_TEST_USER_ID } from "./helpers/adminAuth";
 import { setTestEnv } from "./helpers/testEnv";
 
 // ── Constants ─────────────────────────────────────────────────────────────────
@@ -142,7 +148,7 @@ const CACHED_ANSWER = "Use 14 AWG wire for 15 amps.";
 
 // ── Setup ────────────────────────────────────────────────────────────────────
 
-const TEST_ADMIN_USER_ID = workerQualifiedUserId("jest-admin-user");
+const TEST_ADMIN_USER_ID = ADMIN_TEST_USER_ID;
 let restoreTestEnv: (() => void) | undefined;
 
 beforeAll(() => {
@@ -165,6 +171,33 @@ beforeEach(() => {
 // ── Test suites ───────────────────────────────────────────────────────────────
 
 describe("POST /api/reference/ask — multi-turn conversation (JSON mode)", () => {
+  it.each([
+    ["null", null],
+    ["a number", 42],
+    ["an array", []],
+  ])("returns 400 for a history entry that is %s without calling downstream services", async (_description, invalidItem) => {
+    const response = await supertest(app)
+      .post("/api/reference/ask?stream=false")
+      .send({ question: FOLLOW_UP_QUESTION, history: [invalidItem] })
+      .expect(400);
+
+    expect(response.body).toHaveProperty("error");
+    expect(mockGenerateContent).not.toHaveBeenCalled();
+    expect(mockGetCachedAnswer).not.toHaveBeenCalled();
+    expect(mockSetCachedAnswer).not.toHaveBeenCalled();
+  });
+
+  it("returns 400 for a missing request body without calling downstream services", async () => {
+    const response = await supertest(app)
+      .post("/api/reference/ask?stream=false")
+      .expect(400);
+
+    expect(response.body).toHaveProperty("error");
+    expect(mockGenerateContent).not.toHaveBeenCalled();
+    expect(mockGetCachedAnswer).not.toHaveBeenCalled();
+    expect(mockSetCachedAnswer).not.toHaveBeenCalled();
+  });
+
   describe("when history is a non-empty array", () => {
     it("forwards history turns to the Gemini call (callGeminiWithHistory)", async () => {
       mockGenerateContent.mockResolvedValueOnce({ text: AI_ANSWER });

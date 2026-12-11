@@ -24,3 +24,18 @@ and runtime in this version — the signals future resource simply doesn't expos
 **How to apply:** Any web (Platform.OS === "web") custom social OAuth button in
 this repo. Native keeps `useSSO().startSSOFlow`. If Clerk is upgraded, re-verify
 which shared version resolves and whether the signals API gained an SSO redirect.
+
+## Callback navigation distinction
+
+Clerk 6.23's second `customNavigate` callback does not handle successful
+`setActive` navigation. Its typed `__internal_navigateOnSetActive` option does.
+Callbacks can also legitimately have no raw code/state query parameters.
+
+**Why:** Reading only the public callback signature suggests one navigation
+callback owns every branch, but the installed implementation sends successful
+sessions through a different path. A guard on only customNavigate cannot stop
+late success navigation after a local timeout.
+
+**How to apply:** Recheck both SDK navigation paths on upgrades. Keep
+intermediate callback and final app-entry destinations distinct; do not infer
+callback validity from raw query parameters.

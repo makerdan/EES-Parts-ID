@@ -1,8 +1,8 @@
 /**
  * Guards the unsaved-changes navigation guard added to EditItemScreen (F-040).
  *
- * The screen registers a `beforeRemove` listener via useNavigation().addListener
- * and uses the rendered ConfirmDialog for every dirty exit path.
+ * The screen uses SDK 58's usePreventRemove and the rendered ConfirmDialog
+ * for every dirty exit path. The mock simulates a native removal request.
  *
  * When no changes have been made the listener must allow navigation through
  * without calling preventDefault.
@@ -65,6 +65,21 @@ const ITEM_FIXTURE = {
 // ─── Module mocks ─────────────────────────────────────────────────────────────
 
 jest.mock("expo-router", () => ({
+  usePreventRemove: jest.fn((blocked: boolean, callback: (options: { data: BeforeRemoveEvent["data"]; repeat: () => void }) => void) => {
+    let enabled = blocked;
+    capturedBeforeRemove = (event: BeforeRemoveEvent) => {
+      if (!enabled) return;
+      event.preventDefault();
+      callback({
+        data: event.data,
+        repeat: () => {
+          enabled = false;
+          mockNavigationDispatch(event.data.action);
+        },
+      });
+    };
+    return () => { enabled = false; };
+  }),
   useRouter:            jest.fn(() => ({ back: mockRouterBack, replace: mockRouterReplace })),
   useLocalSearchParams: jest.fn(() => ({
     item:    JSON.stringify(ITEM_FIXTURE),
@@ -83,10 +98,6 @@ jest.mock("expo-router", () => ({
 jest.mock("expo-camera", () => ({
   CameraView:           () => null,
   useCameraPermissions: jest.fn(() => [{ granted: false }, jest.fn()]),
-}));
-
-jest.mock("lidar-measure", () => ({
-  isLiDARSupported: jest.fn(() => false),
 }));
 
 jest.mock("expo-file-system/legacy", () => ({
@@ -116,6 +127,7 @@ jest.mock("@tanstack/react-query", () => ({
 }));
 
 jest.mock("@workspace/api-client-react", () => ({
+  ...jest.requireActual("@workspace/api-client-react"),
   useUpdateItemBins:        jest.fn(() => ({ mutateAsync: (...a: unknown[]) => mockBinsMutateAsync(...a) })),
   useUpdateItemKeywords:    jest.fn(() => ({ mutateAsync: (...a: unknown[]) => mockKeywordsMutateAsync(...a) })),
   useUpdateItemBarcodes:    jest.fn(() => ({ mutateAsync: (...a: unknown[]) => mockBarcodesMutateAsync(...a) })),
@@ -127,8 +139,6 @@ jest.mock("@/contexts/AppContext", () => ({
     adminToken:          "test-token",
     isAdmin:             true,
     isLoading:           false,
-    pendingLidarDims:    null,
-    setPendingLidarDims: jest.fn(),
   })),
 }));
 
@@ -232,8 +242,6 @@ afterEach(async () => {
     adminToken:          "test-token",
     isAdmin:             true,
     isLoading:           false,
-    pendingLidarDims:    null,
-    setPendingLidarDims: jest.fn(),
   });
 });
 
@@ -268,7 +276,7 @@ describe("EditItemScreen — beforeRemove listener (F-040)", () => {
     await act(async () => { fireEvent.press(button!); });
   };
 
-  it("registers a beforeRemove listener via useNavigation().addListener", async () => {
+  it("registers the SDK 58 native removal guard", async () => {
     const result = await renderScreen();
     activeTree = result;
 

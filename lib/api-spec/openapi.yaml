@@ -58,6 +58,7 @@ paths:
       operationId: listInventory
       tags: [inventory]
       summary: List inventory items (paginated)
+      description: Offset browsing is limited to 10000 rows. For bulk export, start with after_id=0, then pass each page's last item id and the returned throughId on subsequent requests. Cursor pages are ordered by id and bounded to the highest id present at the start.
       parameters:
         - name: page
           in: query
@@ -69,6 +70,24 @@ paths:
           schema:
             type: integer
             default: 50
+        - name: total
+          in: query
+          description: Reuse the exact total returned on the first page during a paginated sync; omit to request a fresh count.
+          schema:
+            type: integer
+            minimum: 0
+        - name: after_id
+          in: query
+          description: Start a bounded export after this id (0 for the first page); cannot be combined with a non-first page.
+          schema:
+            type: integer
+            minimum: 0
+        - name: through_id
+          in: query
+          description: Highest inventory id returned as throughId on the first export page; required on subsequent export pages.
+          schema:
+            type: integer
+            minimum: 0
         - name: binPrefix
           in: query
           schema:
@@ -81,6 +100,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/InventoryListResponse"
+        "400":
+          description: Page offset exceeds 10000 or pagination parameters are invalid
 
   /inventory/categories:
     get:
@@ -166,7 +187,7 @@ paths:
           required: true
           schema:
             type: integer
-            enum: [1, 2]
+            enum: [1, 2, 3, 4, 5]
         - name: variant
           in: query
           required: true
@@ -296,6 +317,45 @@ paths:
         "200": { description: Update and classification counts }
         "400": { description: Invalid CSV or missing OP/OQ header }
         "401": { description: Admin token required }
+
+  /admin/upload/preview:
+    post:
+      operationId: previewAdminUpload
+      tags: [admin]
+      summary: Preview a full or selective catalog upload without writing
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/AdminUploadInput" }
+      responses:
+        "200":
+          description: Bin and barcode changes plus known-item classification
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AdminUploadPreview" }
+        "400": { description: "Invalid CSV, update field, or required column" }
+        "401": { description: Admin token required }
+
+  /admin/upload:
+    post:
+      operationId: applyAdminUpload
+      tags: [admin]
+      summary: Apply a full or selective catalog upload
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/AdminUploadInput" }
+      responses:
+        "200":
+          description: Upload counts
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AdminUploadResult" }
+        "400": { description: "Invalid CSV, update field, or required column" }
+        "401": { description: Admin token required }
+        "409": { description: A selected barcode is already assigned to another item }
 
   /inventory/estimate-dimensions:
     post:
@@ -600,6 +660,24 @@ paths:
         "401":
           description: Admin token required
 
+  /warehouse-zones/editor:
+    get:
+      operationId: listEditableWarehouseZones
+      tags: [inventory]
+      summary: List warehouse zones for the admin editor
+      description: Returns zone identifiers and stored geometry to authenticated administrators only.
+      responses:
+        "200":
+          description: Editable warehouse zones
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WarehouseZoneListResponse"
+        "401":
+          description: Authentication required
+        "403":
+          description: Admin access required
+
   /warehouse-zones/anchors:
     get:
       operationId: listPublicMapAnchors
@@ -613,6 +691,32 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/PublicMapAnchorListResponse"
+
+  /admin/map-anchors:
+    put:
+      operationId: replaceAdminMapAnchors
+      tags: [admin]
+      summary: Replace all three warehouse map calibration anchors
+      description: Atomically commits the reviewed anchor set so public map readers see either the previous set or the complete replacement.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AdminMapAnchorSetBody"
+      responses:
+        "200":
+          description: The committed anchor set
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminMapAnchorSetResponse"
+        "400":
+          description: The request must contain exactly one valid anchor for each slot
+        "401":
+          description: Admin authorization required
+        "500":
+          description: The set could not be committed
 
   /warehouse-zones/{id}:
     patch:
@@ -875,6 +979,43 @@ paths:
         "308":
           description: Redirect to /reference/ask
 
+  /user/history:
+    get:
+      operationId: getUserHistory
+      tags: [user]
+      summary: Get the authenticated user's private history
+      responses:
+        "200":
+          description: Search, viewed-item, and barcode-scan history
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UserHistory"
+        "401": { description: Authentication required }
+        "403": { description: User is not approved }
+        "500": { description: History could not be loaded }
+    patch:
+      operationId: updateUserHistory
+      tags: [user]
+      summary: Update one or more of the authenticated user's history collections
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UserHistoryPatch"
+      responses:
+        "200":
+          description: Updated history
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UserHistory"
+        "400": { description: Invalid history update }
+        "401": { description: Authentication required }
+        "403": { description: User is not approved }
+        "500": { description: History could not be saved }
+
   /user/me:
     delete:
       operationId: deleteUserMe
@@ -933,13 +1074,60 @@ paths:
     post:
       operationId: createAdminInventorySnapshot
       tags: [admin]
-      summary: Create a verified inventory snapshot
+      summary: Start a manual verified inventory backup
       responses:
-        "201":
-          description: Snapshot created
+        "202":
+          description: Backup accepted and running (or the already-running operation)
           content:
             application/json:
-              schema: { $ref: "#/components/schemas/InventorySnapshotSummary" }
+              schema: { $ref: "#/components/schemas/ManualInventoryBackupStatus" }
+        "401": { description: Authentication required }
+        "403": { description: Approved admin required }
+  /admin/snapshots/status:
+    get:
+      operationId: getAdminManualInventoryBackupStatus
+      tags: [admin]
+      summary: Read the current or latest manual inventory backup status
+      responses:
+        "200":
+          description: Safe manual backup status, or null when no manual backup has been started
+          content:
+            application/json:
+              schema:
+                type: [object, "null"]
+                $ref: "#/components/schemas/ManualInventoryBackupStatus"
+        "401": { description: Authentication required }
+        "403": { description: Approved admin required }
+  /admin/snapshots/history:
+    get:
+      operationId: listAdminManualInventoryBackupHistory
+      tags: [admin]
+      summary: List manual inventory backup history
+      parameters:
+        - name: limit
+          in: query
+          description: Maximum number of entries to return (default 50, max 200)
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 200
+            default: 50
+        - name: before_id
+          in: query
+          description: Cursor — return only rows with id strictly less than this value (use nextCursor from the previous page)
+          schema:
+            type: integer
+            minimum: 1
+      responses:
+        "200":
+          description: A page of safe manual backup audit entries
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ManualInventoryBackupHistoryPage" }
+        "400": { description: Invalid pagination cursor }
+        "401": { description: Authentication required }
+        "403": { description: Approved admin required }
+        "500": { description: History unavailable }
   /admin/snapshots/health:
     get:
       operationId: getAdminInventorySnapshotHealth
@@ -990,6 +1178,62 @@ paths:
 
 components:
   schemas:
+    UserHistory:
+      type: object
+      additionalProperties: false
+      properties:
+        queryHistory:
+          type: array
+          maxItems: 10
+          items: { type: string, minLength: 1 }
+        viewedHistory:
+          type: array
+          maxItems: 10
+          items: { $ref: "#/components/schemas/UserHistoryViewedEntry" }
+        scanHistory:
+          type: array
+          maxItems: 50
+          items: { $ref: "#/components/schemas/UserHistoryScanEntry" }
+      required: [queryHistory, viewedHistory, scanHistory]
+    UserHistoryPatch:
+      type: object
+      additionalProperties: false
+      minProperties: 1
+      properties:
+        queryHistory:
+          type: array
+          maxItems: 10
+          items: { type: string, minLength: 1 }
+        viewedHistory:
+          type: array
+          maxItems: 10
+          items: { $ref: "#/components/schemas/UserHistoryViewedEntry" }
+        scanHistory:
+          type: array
+          maxItems: 50
+          items: { $ref: "#/components/schemas/UserHistoryScanEntry" }
+    UserHistoryViewedEntry:
+      type: object
+      additionalProperties: false
+      properties:
+        id: { type: integer, minimum: 1 }
+        catalog: { type: string }
+        name: { type: string }
+        vendor: { type: string }
+        timestamp: { type: string, format: date-time }
+      required: [id, catalog, name, vendor, timestamp]
+    UserHistoryScanEntry:
+      type: object
+      additionalProperties: false
+      properties:
+        barcode: { type: string, minLength: 1 }
+        found: { type: boolean }
+        itemId: { type: integer, minimum: 1 }
+        catalog: { type: string }
+        vendor: { type: string }
+        timestamp: { type: string, format: date-time }
+        adminAction: { type: string, enum: [linked, created] }
+      required: [barcode, found, timestamp]
     InventorySnapshotSummary:
       type: object
       properties:
@@ -1003,6 +1247,38 @@ components:
         lastKnownGood: { type: boolean }
         anomaly: { type: [string, "null"] }
       required: [formatVersion, snapshotId, createdAt, reason, rowCount, contentSha256, lastKnownGood, anomaly]
+    ManualInventoryBackupStatus:
+      type: object
+      properties:
+        status: { type: string, enum: [running, completed, failed] }
+        persistence: { type: string, enum: [saved, unavailable] }
+        startedAt: { type: string, format: date-time }
+        finishedAt: { type: [string, "null"], format: date-time }
+        rowCount: { type: [integer, "null"], minimum: 0 }
+        snapshotId: { type: [string, "null"] }
+        error: { type: [string, "null"] }
+        warning: { type: [string, "null"] }
+      required: [status, persistence, startedAt, finishedAt, rowCount, snapshotId, error, warning]
+    ManualInventoryBackupHistoryPage:
+      type: object
+      properties:
+        rows:
+          type: array
+          items: { $ref: "#/components/schemas/ManualInventoryBackupHistoryEntry" }
+        nextCursor:
+          type: [integer, "null"]
+          description: Pass as before_id to fetch the next page.
+      required: [rows, nextCursor]
+    ManualInventoryBackupHistoryEntry:
+      type: object
+      properties:
+        id: { type: integer }
+        adminClerkUserId: { type: string }
+        snapshotId: { type: string }
+        rowCount: { type: [integer, "null"], minimum: 0 }
+        outcome: { type: string, enum: [completed, failed] }
+        createdAt: { type: string, format: date-time }
+      required: [id, adminClerkUserId, snapshotId, rowCount, outcome, createdAt]
     InventorySnapshotHealth:
       type: object
       properties:
@@ -1099,7 +1375,7 @@ components:
           type: object
           additionalProperties:
             type: string
-            enum: [ok, timeout, "404", error]
+            enum: [ok, timeout, "404", error, budget_limited]
           description: Per-bot Poe reachability results from the startup probe
       required:
         - status
@@ -1208,6 +1484,30 @@ components:
           type: string
           nullable: true
           description: URL of the second thumbnail photo (Detail / Wire Frame slot), served via the API proxy
+        imageUrl3:
+          type: string
+          nullable: true
+          description: URL of the third full-size photo (second Detail slot), served via the API proxy
+        thumbnailUrl3:
+          type: string
+          nullable: true
+          description: URL of the third thumbnail photo (second Detail slot), served via the API proxy
+        imageUrl4:
+          type: string
+          nullable: true
+          description: URL of the fourth full-size photo (first Box / Label slot), served via the API proxy
+        thumbnailUrl4:
+          type: string
+          nullable: true
+          description: URL of the fourth thumbnail photo (first Box / Label slot), served via the API proxy
+        imageUrl5:
+          type: string
+          nullable: true
+          description: URL of the fifth full-size photo (second Box / Label slot), served via the API proxy
+        thumbnailUrl5:
+          type: string
+          nullable: true
+          description: URL of the fifth thumbnail photo (second Box / Label slot), served via the API proxy
         expandedDescription:
           type: string
           nullable: true
@@ -1266,6 +1566,10 @@ components:
           type: integer
         limit:
           type: integer
+        throughId:
+          type: integer
+          minimum: 0
+          description: Highest id eligible for this export, present only on after_id requests.
       required:
         - items
         - total
@@ -1474,8 +1778,8 @@ components:
           description: Set to true to remove the current photo and clear both imageUrl and thumbnailUrl for the given slot
         slot:
           type: integer
-          enum: [1, 2]
-          description: Which photo slot to target (1 = Box / Label, 2 = Detail / Wire Frame). Defaults to 1.
+          enum: [1, 2, 3, 4, 5]
+          description: Which of the five photo slots to target. Defaults to 1 for existing clients.
 
     UploadPhotoResponse:
       type: object
@@ -1496,11 +1800,41 @@ components:
           type: string
           nullable: true
           description: URL of the slot-2 thumbnail image after upload, or null after removal
+        imageUrl3:
+          type: string
+          nullable: true
+          description: URL of the slot-3 full-size image after upload, or null after removal
+        thumbnailUrl3:
+          type: string
+          nullable: true
+          description: URL of the slot-3 thumbnail image after upload, or null after removal
+        imageUrl4:
+          type: string
+          nullable: true
+          description: URL of the slot-4 full-size image after upload, or null after removal
+        thumbnailUrl4:
+          type: string
+          nullable: true
+          description: URL of the slot-4 thumbnail image after upload, or null after removal
+        imageUrl5:
+          type: string
+          nullable: true
+          description: URL of the slot-5 full-size image after upload, or null after removal
+        thumbnailUrl5:
+          type: string
+          nullable: true
+          description: URL of the slot-5 thumbnail image after upload, or null after removal
       required:
         - imageUrl
         - thumbnailUrl
         - imageUrl2
         - thumbnailUrl2
+        - imageUrl3
+        - thumbnailUrl3
+        - imageUrl4
+        - thumbnailUrl4
+        - imageUrl5
+        - thumbnailUrl5
 
     EstimateDimensionsBody:
       type: object
@@ -1655,6 +1989,102 @@ components:
       properties:
         csv: { type: string }
       required: [csv]
+
+    AdminUploadInput:
+      type: object
+      properties:
+        csv:
+          type: string
+          minLength: 1
+        updateFields:
+          type: array
+          minItems: 1
+          uniqueItems: true
+          description: Omit for the existing full catalog import behavior.
+          items:
+            type: string
+            enum: [opoq, binLocations, description, barcodes]
+        addUnknown:
+          type: array
+          description: Explicitly reviewed unknown rows to add in selective mode.
+          items:
+            $ref: "#/components/schemas/AdminUploadKey"
+      required: [csv]
+
+    AdminUploadKey:
+      type: object
+      properties:
+        vendor: { type: string, minLength: 1 }
+        catalog: { type: string, minLength: 1 }
+      required: [vendor, catalog]
+
+    AdminUploadPreview:
+      type: object
+      properties:
+        willReplaceBins: { type: integer }
+        willAddBins: { type: integer }
+        willPreserveBins: { type: integer }
+        noChange: { type: integer }
+        willReplaceBarcodes: { type: integer }
+        willAddBarcodes: { type: integer }
+        willPreserveBarcodes: { type: integer }
+        willBarcodeConflicts: { type: integer }
+        rows:
+          type: array
+          items:
+            $ref: "#/components/schemas/AdminUploadPreviewRow"
+      required:
+        - willReplaceBins
+        - willAddBins
+        - willPreserveBins
+        - noChange
+        - willReplaceBarcodes
+        - willAddBarcodes
+        - willPreserveBarcodes
+        - willBarcodeConflicts
+        - rows
+
+    AdminUploadPreviewRow:
+      type: object
+      properties:
+        vendor: { type: string }
+        catalog: { type: string }
+        known: { type: boolean }
+        status:
+          type: string
+          enum: [replace, add, preserve, none]
+        existingBins:
+          type: array
+          items: { type: string }
+        incomingBins:
+          type: array
+          items: { type: string }
+        barcodeStatus:
+          type: string
+          enum: [replace, add, preserve, none, conflict]
+        existingBarcodes:
+          type: array
+          items: { type: string }
+        conflictingItem:
+          $ref: "#/components/schemas/AdminUploadKey"
+      required:
+        - vendor
+        - catalog
+        - known
+        - status
+        - existingBins
+        - incomingBins
+        - barcodeStatus
+        - existingBarcodes
+
+    AdminUploadResult:
+      type: object
+      properties:
+        inserted: { type: integer }
+        updated: { type: integer }
+        unknownSkipped: { type: integer }
+        total: { type: integer }
+      required: [inserted, updated, total]
 
     DictionaryLookupResponse:
       type: object
@@ -1820,6 +2250,55 @@ components:
       required:
         - anchors
 
+    AdminMapAnchorSetItem:
+      type: object
+      properties:
+        id:
+          type: integer
+          enum: [1, 2, 3]
+        name:
+          type: string
+          maxLength: 80
+        svgX:
+          type: number
+        svgY:
+          type: number
+        worldX:
+          type: number
+        worldY:
+          type: number
+      required:
+        - id
+        - name
+        - svgX
+        - svgY
+        - worldX
+        - worldY
+
+    AdminMapAnchorSetBody:
+      type: object
+      properties:
+        anchors:
+          type: array
+          minItems: 3
+          maxItems: 3
+          items:
+            $ref: "#/components/schemas/AdminMapAnchorSetItem"
+      required:
+        - anchors
+
+    AdminMapAnchorSetResponse:
+      type: object
+      properties:
+        anchors:
+          type: array
+          minItems: 3
+          maxItems: 3
+          items:
+            $ref: "#/components/schemas/AdminMapAnchorSetItem"
+      required:
+        - anchors
+
     WarehouseZoneItem:
       type: object
       properties:
@@ -1976,7 +2455,34 @@ components:
           items: { type: string }
         capabilities:
           $ref: "#/components/schemas/PoeModelCapabilities"
-      required: [id, name, modalities, capabilities]
+        approvedRoutes:
+          type: array
+          maxItems: 4
+          items:
+            type: string
+            enum: [identify, dimensions, enrich, catalog]
+        capabilityConfidence:
+          type: string
+          enum: [verified, inferred, unknown]
+        verification:
+          type: object
+          properties:
+            source: { type: string, enum: [configured_registry] }
+            verifiedAt: { type: string, nullable: true }
+            reviewTrigger: { type: string, maxLength: 128 }
+          required: [source, verifiedAt, reviewTrigger]
+        privacyClass: { type: string, enum: [prompt_not_persisted] }
+        budgetClass: { type: string, enum: [low, medium, high] }
+        limits:
+          type: object
+          properties:
+            maxOutputTokens: { type: integer, minimum: 0 }
+            maxImages: { type: integer, minimum: 0 }
+            maxImageBytes: { type: integer, minimum: 0 }
+            maxRequestBytes: { type: integer, minimum: 0 }
+            maxResponseBytes: { type: integer, minimum: 0 }
+          required: [maxOutputTokens, maxImages, maxImageBytes, maxRequestBytes, maxResponseBytes]
+      required: [id, name, modalities, capabilities, approvedRoutes, capabilityConfidence, verification, privacyClass, budgetClass, limits]
 
     PoeRegistry:
       type: object

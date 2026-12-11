@@ -21,6 +21,8 @@ import type { UserRow } from "../utils/adminUserActions";
 
 jest.mock("expo-router", () => ({
   useRouter: () => ({ push: jest.fn(), replace: jest.fn(), navigate: jest.fn() }),
+  useNavigation: () => ({ addListener: jest.fn(() => jest.fn()) }),
+  useLocalSearchParams: () => ({}),
   useFocusEffect: jest.fn(),
 }));
 
@@ -36,6 +38,7 @@ jest.mock("@react-native-async-storage/async-storage", () => ({
 // ── API client ────────────────────────────────────────────────────────────────
 
 jest.mock("@workspace/api-client-react", () => ({
+  ...jest.requireActual("@workspace/api-client-react"),
   useListInventory: jest.fn(() => ({
     data: null,
     isLoading: false,
@@ -168,8 +171,6 @@ function makeAppMock(showToast: jest.Mock) {
     setPendingInventorySearch: jest.fn(),
     textFontScale: 1,
     pinnedParts: [],
-    pendingLidarDims: null,
-    setPendingLidarDims: jest.fn(),
     approvalStatus: "approved" as const,
   };
 }
@@ -548,13 +549,14 @@ describe("UploadScreen People section — refresh recovery", () => {
 
   it("filters users locally and explains when the filter has no matches", async () => {
     const { tree } = await renderPeopleSection();
-    const filterInput = tree.root!
+    const getFilterInput = () => tree.root!
       .queryAll(
         (node: TestInstance) =>
           ((node.type as string) === "rn-text-input" || (node.type as string) === "rn-textinput") &&
           node.props.placeholder === "Filter by email or user ID",
         { includeSelf: true },
       )[0];
+    const filterInput = getFilterInput();
     expect(filterInput).toBeDefined();
 
     await act(async () => {
@@ -563,8 +565,11 @@ describe("UploadScreen People section — refresh recovery", () => {
     expect(instText(tree.root!)).toContain("pending@example.com");
     expect(instText(tree.root!)).not.toContain("member@example.com");
 
+    // Filtering updates FlatList's header, so resolve the current TextInput
+    // host rather than dispatching to the previous rendered instance.
+    const updatedFilterInput = getFilterInput();
     await act(async () => {
-      fireEvent.changeText(filterInput!, "does-not-exist");
+      fireEvent.changeText(updatedFilterInput!, "does-not-exist");
     });
     expect(instText(tree.root!)).toContain("No users match “does-not-exist”.");
   });

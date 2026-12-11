@@ -103,13 +103,17 @@ describe("Warehouse Map routed workflow", () => {
     const floorPlanResponsePending = new Promise<Response>((resolve) => {
       resolveFloorPlan = resolve;
     });
+    let resolveZones!: (value: Response) => void;
+    const zonesPending = new Promise<Response>((resolve) => {
+      resolveZones = resolve;
+    });
     const fetchMock = vi.fn((...args: [RequestInfo | URL, RequestInit?]) => {
       const [input] = args;
       const url = String(input);
       if (url.endsWith("/admin/me")) return adminResponse;
       if (url.endsWith("/floor-plan/svg")) return floorPlanResponsePending;
       if (url.endsWith("/warehouse-zones")) {
-        return Promise.resolve(jsonResponse({ zones: [ZONE] }));
+        return zonesPending;
       }
       throw new Error(`Unexpected request: ${url}`);
     });
@@ -122,17 +126,32 @@ describe("Warehouse Map routed workflow", () => {
     await act(async () => {
       resolveAdmin(jsonResponse({ isAdmin: true }));
     });
-
-    await waitFor(() => {
-      expect(screen.getByText("Admin — Warehouse Map Viewer")).toBeTruthy();
-      expect(screen.getByText("Aisle 7")).toBeTruthy();
+    // React.lazy may still be transforming/loading the viewer after permission
+    // resolves. Await that work, rather than spending RTL's one-second polling
+    // budget on module loading (the historical failure rendered an empty body).
+    await act(async () => {
+      await vi.dynamicImportSettled();
     });
+
+    expect(screen.getByText("Admin — Warehouse Map Viewer")).toBeTruthy();
+    expect(screen.queryByText("Aisle 7")).toBeNull();
     expect(document.querySelector("#loaded-floor-plan")).toBeNull();
 
+    await act(async () => {
+      resolveZones(jsonResponse({ zones: [ZONE] }));
+    });
+    expect(screen.getByText("Aisle 7")).toBeTruthy();
+    // A zone alone must not satisfy the loaded-floor-plan scene assertion.
+    expect(document.querySelector("#loaded-floor-plan")).toBeNull();
     await act(async () => {
       resolveFloorPlan(floorPlanResponse());
     });
     await waitForWarehouseMapReady();
+    const overlay = document.querySelector("svg rect");
+    expect(overlay?.getAttribute("x")).toBe(String(ZONE.svgX));
+    expect(overlay?.getAttribute("y")).toBe(String(ZONE.svgY));
+    expect(overlay?.getAttribute("width")).toBe(String(ZONE.svgWidth));
+    expect(overlay?.getAttribute("height")).toBe(String(ZONE.svgHeight));
 
     expect(fetchMock.mock.calls.map(([input]) => String(input))).toEqual(
       expect.arrayContaining([
@@ -167,6 +186,9 @@ describe("Warehouse Map routed workflow", () => {
     const view = render(<App />);
     await act(async () => {
       resolveAdmin(jsonResponse({ isAdmin: true }));
+    });
+    await act(async () => {
+      await vi.dynamicImportSettled();
     });
 
     await waitFor(() => {

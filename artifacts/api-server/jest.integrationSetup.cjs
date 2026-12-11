@@ -17,6 +17,12 @@
 
 const path = require("path");
 
+if (process.env.JEST_WORKER_ID) {
+  const invocationName = process.env.PGAPPNAME ?? "api-jest";
+  process.env.PGAPPNAME =
+    `${invocationName}-worker-${process.env.JEST_WORKER_ID}`.slice(0, 63);
+}
+
 const currentTestPath = expect.getState().testPath || "";
 const isIntegration = /\.integration\.test\.[jt]sx?$/.test(
   path.basename(currentTestPath)
@@ -24,6 +30,17 @@ const isIntegration = /\.integration\.test\.[jt]sx?$/.test(
 
 if (isIntegration) {
   jest.setTimeout(20_000);
+}
+
+// Background PDF tests intentionally hold several workers open at once and
+// submit more than the production per-admin upload allowance. The workspace
+// .env may already define production limits, so override them for this suite
+// before the route modules capture their configuration.
+if (
+  path.basename(currentTestPath) ===
+  "catalogPdfBackgroundProcessing.integration.test.ts"
+) {
+  process.env.RATE_LIMIT_CATALOG_PDF_UPLOAD_PER_MIN = "100000";
 }
 
 // Rate limits: the sliding-window limiter persists state in the shared dev
@@ -41,8 +58,3 @@ process.env.RATE_LIMIT_PART_CARD_PER_MIN ??= "100000";
 process.env.RATE_LIMIT_REFERENCE_ASK_PER_MIN ??= "100000";
 process.env.RATE_LIMIT_INVENTORY_SEARCH_PER_MIN ??= "100000";
 process.env.RATE_LIMIT_ADMIN_QUERY_PER_MIN ??= "100000";
-// The catalog-pdf background-processing suite deliberately hangs several
-// background jobs (never-resolving extract mocks). Each hung job holds an
-// in-process concurrency slot forever, so the default cap of 3 concurrent
-// PDF jobs starts returning 429 mid-suite. Raise it for tests.
-process.env.MAX_CONCURRENT_PDF_JOBS ??= "100000";

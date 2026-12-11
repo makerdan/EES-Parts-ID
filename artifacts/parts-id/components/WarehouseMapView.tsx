@@ -28,6 +28,7 @@
  */
 import { Feather } from "@expo/vector-icons";
 import AsyncStorage from "@react-native-async-storage/async-storage";
+import { matrixToSvgString, resolveZonePlacement } from "@workspace/zone-validation";
 import { Asset } from "expo-asset";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -63,7 +64,7 @@ import { z } from "zod";
 
 import { useColors, useIsDark } from "@/hooks/useColors";
 import { useMapZoomSteps } from "@/hooks/useMapInteraction";
-import type { ApiWarehouseZone, ZoneId } from "@/hooks/useWarehouseZones";
+import type { ApiWarehouseZone, MapAnchorRow, ZoneId } from "@/hooks/useWarehouseZones";
 import { API_BASE } from "@/utils/apiBase";
 import { fetchWithAuth } from "@/utils/appAuth";
 import { warmupTiles } from "@/utils/floorPlan";
@@ -84,13 +85,16 @@ import {
   computeFitTarget,
   type ContentViewBox,
   MAX_SCALE,
+  MAX_TILE_LEVEL,
   MIN_SCALE,
   panBounds,
   parseContentViewBox,
+  pinchSnapStop,
   SVG_ASPECT,
   SVG_VIEWBOX_H,
   SVG_VIEWBOX_W,
   tileGridSize,
+  tileLevelForScale,
   ZOOM_STOPS,
   zoomStopForScale,
 } from "@/utils/mapViewport";
@@ -345,9 +349,11 @@ export function ZoneOverlayItem({
   // Track whether this zone was already pinned when it first rendered so we
   // can distinguish "newly placed" (animate) from "restored on load" (no animation).
   const isPinnedNow = !!(isPinned || isVariantPinned);
-  const prevPinnedRef = useRef<boolean>(isPinnedNow);
-  const isNewPin = isPinnedNow && !prevPinnedRef.current;
-  prevPinnedRef.current = isPinnedNow;
+  const [pinTransition, setPinTransition] = useState({ pinned: isPinnedNow, isNew: false });
+  if (pinTransition.pinned !== isPinnedNow) {
+    setPinTransition({ pinned: isPinnedNow, isNew: isPinnedNow });
+  }
+  const isNewPin = pinTransition.isNew;
 
   // Animate the rect fill opacity 0→1 when a zone first gets pinned.
   // fillOpacitySV stays at 1 for all other cases (normal zone fill, cycle mode)
@@ -707,7 +713,7 @@ function FadeOutTileLayer({
   "use no memo";
   const opacity = useSharedValue(1);
   const onDoneRef = useRef(onDone);
-  onDoneRef.current = onDone;
+  React.useLayoutEffect(() => { onDoneRef.current = onDone; }, [onDone]);
 
   useEffect(() => {
     opacity.value = withTiming(0, { duration: 150 }, (finished) => {
@@ -779,6 +785,8 @@ function isSvgDataUsable(data: ReturnType<typeof getCachedData>): boolean {
 
 export interface WarehouseMapViewProps {
   zones: Array<ApiWarehouseZone>;
+  anchors?: Array<MapAnchorRow>;
+  onCalibrationStatus?: (status: { anchorsActive: boolean; warning: string | null }) => void;
   /**
    * Global zone-layer calibration offset applied uniformly to every zone
    * overlay (translate in SVG units + uniform scale about the SVG origin),
@@ -1000,6 +1008,8 @@ export function MapPinEmoji({
 
 export function WarehouseMapView({
   zones,
+  anchors,
+  onCalibrationStatus,
   zoneAlignment,
   anchorTransform,
   zonesLoading,
@@ -1373,6 +1383,10 @@ export function WarehouseMapView({
    * Apply the fit viewport immediately (no animation) if pendingFit is set and
    * both the container dimensions and the parsed content viewBox are available.
    * Called from onLayout (first call) and from the svgXml-parse effect.
+   *
+   * Uses exactly the same computeFitTarget call as applyFit (Fit to screen /
+   * double-tap reset), so a fresh open lands on the same scale and position
+   * the Fit button produces — pressing Fit right after opening is a no-op.
    */
   const applyFitIfReady = useCallback(() => {
     if (!pendingFit.current) return;
@@ -1381,14 +1395,14 @@ export function WarehouseMapView({
     const h = containerHRef.current;
     if (!vb || w === 0) return;
     pendingFit.current = false;
-    const { scale: s, tx, ty } = computeFitTarget(vb, w, h, { snapToOverview: false });
+    const { scale: s, tx, ty } = computeFitTarget(vb, w, h);
     scale.value = s;
     savedScale.value = s;
     translateX.value = tx;
     translateY.value = ty;
     savedTX.value = tx;
     savedTY.value = ty;
-    setRenderZoom(zoomStopForScale(s));
+    setRenderZoom(tileLevelForScale(s));
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -1429,7 +1443,7 @@ export function WarehouseMapView({
       'worklet';
       if (springGeneration.value !== myGen) return;
       springActive.value = false;
-      runOnJS(setRenderZoom)(zoomStopForScale(targetS));
+      runOnJS(setRenderZoom)(tileLevelForScale(targetS));
     });
     translateX.value = withSpring(targetTX, { damping: 26, stiffness: 220 });
     translateY.value = withSpring(targetTY, { damping: 26, stiffness: 220 });
@@ -1553,13 +1567,15 @@ export function WarehouseMapView({
   // Falls back to single-texture SvgUri (with capped oversample) while svgXml
   // is not yet available (first cold start before the bundle fetch completes).
 
-  // renderZoom is the committed zoom-stop index (0–4).  It only changes when
-  // a spring animation settles on a discrete ZOOM_STOPS entry, preventing
-  // tile-grid churn during continuous pinch gestures.
-  // Initial value 0 = z0 (overview stop, scale≈1.5×).
+  // renderZoom is the committed server tile level (0–MAX_TILE_LEVEL, i.e.
+  // 0–4), derived via tileLevelForScale — NOT a ZOOM_STOPS index (there are
+  // ten stops but only five tile levels).  It only changes when a spring
+  // animation settles on a discrete ZOOM_STOPS entry, preventing tile-grid
+  // churn during continuous pinch gestures.
+  // Initial value 0 = tile level z0 (overview, scale≈1.5×).
   const [renderZoom, setRenderZoom] = useState(0);
 
-  // numTiles is the tile-grid dimension for the current zoom stop: 2^renderZoom.
+  // numTiles is the tile-grid dimension for the current tile level: 2^renderZoom.
   // z0 → 1×1, z1 → 2×2, z2 → 4×4, z3 → 8×8, z4 → 16×16.
   const numTiles = tileGridSize(renderZoom);
 
@@ -1677,6 +1693,19 @@ export function WarehouseMapView({
     if (!svgXml || !contentVB) return svgXml;
     return normalizeSvgViewBoxOrigin(svgXml);
   }, [svgXml, contentVB]);
+
+  const placement = useMemo(() => svgXml && anchors
+    ? resolveZonePlacement({
+        svg: svgXml, zones, anchors,
+        alignment: safeZoneAlignment(zoneAlignment),
+      })
+    : null, [svgXml, zones, anchors, zoneAlignment]);
+  useEffect(() => {
+    if (placement) onCalibrationStatus?.({
+      anchorsActive: placement.anchorsActive,
+      warning: placement.warning,
+    });
+  }, [placement, onCalibrationStatus]);
 
   // Canonical browser scene.  The complete SVG is sanitized, normalized, and
   // sized once here; its body is inserted into the same outer Svg that owns
@@ -1851,7 +1880,7 @@ export function WarehouseMapView({
   //
   // The snapshot of the previous tier's tiles is captured during render via
   // two refs that are updated at the end of every render cycle:
-  //   prevRenderZoomRef  — renderZoom from the last render (zoom stop index)
+  //   prevRenderZoomRef  — renderZoom from the last render (tile level)
   //   prevTilesRef       — tiles[] from the last render
   // On the render where renderZoom changes, these still hold the OLD values
   // (they were written at the end of the previous render), giving us the
@@ -2057,20 +2086,23 @@ export function WarehouseMapView({
       prefetchAbortRef.current = null;
     }
   }, []);
+  useEffect(() => () => _cancelPrefetch(), [_cancelPrefetch]);
 
-  const _triggerPrefetch = useCallback((stopIdx: number) => {
+  // `tileLevel` is a server tile level (0–MAX_TILE_LEVEL), never a zoom-stop
+  // index, so the prefetch never requests a level the server rejects.
+  const _triggerPrefetch = useCallback((tileLevel: number) => {
     _cancelPrefetch();
-    const nextStop = Math.min(ZOOM_STOPS.length - 1, stopIdx + 1);
-    if (nextStop === stopIdx || Platform.OS === "web") return;
+    const nextLevel = Math.min(MAX_TILE_LEVEL, tileLevel + 1);
+    if (nextLevel === tileLevel || Platform.OS === "web") return;
     prefetchTimerRef.current = setTimeout(() => {
       const hash = svgHashRef.current;
       if (!hash) return;
 
       // Compute the visible range in NEXT-level grid coordinates.
-      // visibleRangeRef holds indices for the current (stopIdx) grid;
+      // visibleRangeRef holds indices for the current (tileLevel) grid;
       // the next level doubles the grid in each dimension.  Re-derive from
-      // the raw viewport transform so the result is always in nextStop-space.
-      const nextN = tileGridSize(nextStop);
+      // the raw viewport transform so the result is always in nextLevel-space.
+      const nextN = tileGridSize(nextLevel);
       const W = svgRenderWV.value;
       if (W <= 0) return;
       const H = W / svgAspectV.value;
@@ -2095,44 +2127,23 @@ export function WarehouseMapView({
 
       const ctrl = new AbortController();
       prefetchAbortRef.current = ctrl;
-      prefetchZoomLevel(nextStop, nextRange, hash, ctrl.signal).catch(() => {});
+      prefetchZoomLevel(nextLevel, nextRange, hash, ctrl.signal).catch(() => {});
     }, 300);
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [_cancelPrefetch]);
 
   // ── Snap to nearest ZOOM_STOP after pinch ends ────────────────────────────
   // Called via runOnJS from the pinch gesture onEnd worklet.  Springs the
-  // scale to the nearest discrete stop, then commits the stop index to
-  // renderZoom and kicks off a debounced prefetch of the next stop's tiles.
+  // scale to the nearest discrete stop, then commits that stop's tile level
+  // to renderZoom and kicks off a debounced prefetch of the next tile level.
   //
-  // Direction clamping: the nearest stop by log-distance can sometimes be on
-  // the opposite side of the gesture (e.g. a slight zoom-in from 4× to 2.8×
-  // finds 4× as nearest but the user was zooming out).  To prevent the map
-  // from appearing to jump against the gesture direction, we clamp the chosen
-  // stop so it never crosses the current scale in the opposite direction.
+  // Direction clamping (see pinchSnapStop): the chosen stop never crosses the
+  // current scale in the direction opposite to the gesture.
   const snapToNearestZoomStop = useCallback(() => {
-    const currentScale = scale.value;
-    const gestureStartScale = savedScale.value;
-    const zoomingIn = currentScale >= gestureStartScale;
-
-    let stopIdx = zoomStopForScale(currentScale);
-
-    // If the nearest stop is in the wrong direction, walk to the closest
-    // stop that respects the gesture direction.
-    if (zoomingIn && ZOOM_STOPS[stopIdx]!.scale < currentScale) {
-      // Zooming in: find the lowest stop at or above current scale.
-      const idx = ZOOM_STOPS.findIndex(s => s.scale >= currentScale);
-      stopIdx = idx === -1 ? ZOOM_STOPS.length - 1 : idx;
-    } else if (!zoomingIn && ZOOM_STOPS[stopIdx]!.scale > currentScale) {
-      // Zooming out: find the highest stop at or below current scale.
-      let idx = -1;
-      for (let i = ZOOM_STOPS.length - 1; i >= 0; i--) {
-        if (ZOOM_STOPS[i]!.scale <= currentScale) { idx = i; break; }
-      }
-      stopIdx = idx === -1 ? 0 : idx;
-    }
+    const stopIdx = pinchSnapStop(scale.value, savedScale.value);
 
     const targetScale = ZOOM_STOPS[stopIdx]!.scale;
+    const tileLevel = tileLevelForScale(targetScale);
     pinFocusModeV.value = 0;
     const { maxX, maxY } = panBounds(containerWRef.current, containerHRef.current, targetScale, containerWRef.current / svgAspectRef.current);
     const newTX = Math.max(-maxX, Math.min(maxX, translateX.value));
@@ -2144,8 +2155,8 @@ export function WarehouseMapView({
       'worklet';
       if (springGeneration.value !== myGen) return;
       springActive.value = false;
-      runOnJS(setRenderZoom)(stopIdx);
-      runOnJS(_triggerPrefetch)(stopIdx);
+      runOnJS(setRenderZoom)(tileLevel);
+      runOnJS(_triggerPrefetch)(tileLevel);
     });
     translateX.value = withSpring(newTX, { damping: 26, stiffness: 220 });
     translateY.value = withSpring(newTY, { damping: 26, stiffness: 220 });
@@ -2209,7 +2220,7 @@ export function WarehouseMapView({
     .onEnd(() => {
       'worklet';
       // Snap the scale to the nearest discrete zoom stop and commit the stop
-      // index to renderZoom via a short spring.  savedScale/TX/TY are written
+      // tile level to renderZoom via a short spring.  savedScale/TX/TY are written
       // inside snapToNearestZoomStop with the snapped values, not the raw
       // finger-release position.
       runOnJS(snapToNearestZoomStop)();
@@ -2286,9 +2297,9 @@ export function WarehouseMapView({
       // and this callback belongs to a superseded spring — skip it entirely.
       if (springGeneration.value !== myGen) return;
       springActive.value = false;
-      const stopIdx = zoomStopForScale(newScale);
-      runOnJS(setRenderZoom)(stopIdx);
-      runOnJS(_triggerPrefetch)(stopIdx);
+      const tileLevel = tileLevelForScale(newScale);
+      runOnJS(setRenderZoom)(tileLevel);
+      runOnJS(_triggerPrefetch)(tileLevel);
     });
     translateX.value = withSpring(newTX, { damping: 26, stiffness: 220 });
     translateY.value = withSpring(newTY, { damping: 26, stiffness: 220 });
@@ -2368,7 +2379,9 @@ export function WarehouseMapView({
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [zones, colors, onZoneTap, onZoneLongPress, cycleMode, selectMode, countedZoneIds, pinnedZoneIds, variantZoneIds, pinnedBinLabels, pinnedSectionsMap, variantSectionsMap, selectedZoneId]);
 
-  const zoneOverlayLayer = anchorTransform ? (
+  const zoneOverlayLayer = placement?.unsafe ? null : placement ? (
+    <G transform={matrixToSvgString(placement.matrix)}>{zoneOverlays}</G>
+  ) : anchorTransform ? (
     <G transform={anchorTransform}>
       <G transform={(() => {
         const a = safeZoneAlignment(zoneAlignment);
@@ -2656,6 +2669,13 @@ export function WarehouseMapView({
           </Text>
         </View>
       )}
+      {placement?.unsafe && !zonesLoading && zones.length > 0 && (
+        <View style={[styles.floatingBadge, { backgroundColor: colors.card }]}>
+          <Text style={[styles.badgeText, { color: colors.destructive }]}>
+            Zone overlay unavailable — floor plan needs calibration
+          </Text>
+        </View>
+      )}
 
       {/* Zone error badge */}
       {zonesError && !zonesLoading && (
@@ -2870,7 +2890,7 @@ const styles = StyleSheet.create({
   },
   badgeText: { fontSize: 12, fontFamily: "Inter_500Medium" },
   emptyOverlay: {
-    ...StyleSheet.absoluteFillObject,
+    ...StyleSheet.absoluteFill,
     justifyContent: "flex-end",
     alignItems: "center",
     paddingBottom: 44,
@@ -2972,10 +2992,10 @@ const styles = StyleSheet.create({
     overflow: "hidden",
   },
   skeletonSheen: {
-    ...StyleSheet.absoluteFillObject,
+    ...StyleSheet.absoluteFill,
   },
   skeletonGrid: {
-    ...StyleSheet.absoluteFillObject,
+    ...StyleSheet.absoluteFill,
   },
   skeletonGridLine: {
     position: "absolute",

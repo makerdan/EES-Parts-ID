@@ -14,28 +14,59 @@ catalog:
   '@tailwindcss/vite': ^4.1.14
   '@tanstack/react-query': ^5.90.21
   '@types/node': ^25.3.3
-  '@types/react': ~19.1.17
-  '@types/react-dom': ~19.1.11
+  '@types/react': ~19.3.0
+  '@types/react-dom': ~19.3.0
   '@vitejs/plugin-react': ^5.0.4
   class-variance-authority: ^0.7.1
   clsx: ^2.1.1
   drizzle-orm: ^0.45.2
   framer-motion: ^12.23.24
   lucide-react: ^0.545.0
-  react: 19.1.0
-  react-dom: 19.1.0
+  react: 19.3.0
+  react-dom: 19.3.0
   tailwind-merge: ^3.3.1
   tailwindcss: ^4.1.14
   tsx: 4.21.0
   vite: ^7.3.2
   wouter: ^3.10.0
-  zod: ^3.25.76
+  zod: ^4.6.7
 
 minimumReleaseAge: 1440
 
 minimumReleaseAgeExclude:
   - '@replit/*'
   - stripe-replit-sync
+  # Official SDK 58.0.23 alignment patches published within the age window.
+  - expo@58.0.23
+  - '@expo/cli@58.1.19'
+  - expo-asset@58.0.20
+  - expo-auth-session@58.0.17
+  - expo-constants@58.0.15
+  - expo-linking@58.0.16
+  - expo-router@58.0.30
+  - expo-screen-orientation@58.0.4
+  - expo-sharing@58.0.22
+  - expo-splash-screen@58.0.13
+  - '@expo/config@58.0.11'
+  - '@expo/config-plugins@58.0.12'
+  - '@expo/local-build-cache-provider@58.0.11'
+  - '@expo/log-box@58.0.15'
+  - '@expo/metro-config@58.0.21'
+  - '@expo/metro-runtime@58.0.17'
+  - '@expo/prebuild-config@58.0.19'
+  - '@expo/router-server@58.0.21'
+  - babel-preset-expo@58.0.24
+  - expo-modules-autolinking@58.0.17
+  - expo-modules-core@58.0.30
+  - expo-modules-jsi@58.0.22
+  - '@expo/env@2.5.4'
+  - '@expo/fingerprint@0.21.9'
+  - '@expo/inline-modules@0.2.9'
+  # Approved Clerk client alignment for Expo 58.
+  - '@clerk/expo@4.15.0'
+  - '@clerk/react@6.18.5'
+  - '@clerk/clerk-js@6.42.2'
+  - '@clerk/shared@4.44.0'
 
 onlyBuiltDependencies:
   - '@swc/core'
@@ -132,4 +163,4 @@ overrides:
   decode-uri-component: '>=0.5.0 <1.0.0'
   '@xmldom/xmldom@>=0.9.0 <0.9.12': '>=0.9.12 <1.0.0'
   '@xmldom/xmldom@>=0.7.0 <0.8.15': '>=0.8.15 <0.9.0'
-  image-size: 2.0.2
+  image-size: 2.0.4

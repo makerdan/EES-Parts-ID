@@ -7,7 +7,7 @@
  */
 
 /**
- * Which photo slot to target (1 = Box / Label, 2 = Detail / Wire Frame). Defaults to 1.
+ * Which of the five photo slots to target. Defaults to 1 for existing clients.
  */
 export type UploadPhotoBodySlot = typeof UploadPhotoBodySlot[keyof typeof UploadPhotoBodySlot];
 
@@ -15,4 +15,7 @@ export type UploadPhotoBodySlot = typeof UploadPhotoBodySlot[keyof typeof Upload
 export const UploadPhotoBodySlot = {
   NUMBER_1: 1,
   NUMBER_2: 2,
+  NUMBER_3: 3,
+  NUMBER_4: 4,
+  NUMBER_5: 5,
 } as const;

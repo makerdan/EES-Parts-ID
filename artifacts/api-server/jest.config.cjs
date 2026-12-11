@@ -4,12 +4,11 @@
  * Shared configuration inherited by both Jest projects below.
  *
  * Split rationale:
- *   db-serial  — tests that call seedVendors(), mutate canonical table rows
- *                (vendorPriority, vendorNameResolutionMap), or exercise the
- *                floor-plan latest-row contract.  They must run sequentially
- *                because they either flip live canonical state or select the
- *                globally newest floor_plan_meta row; concurrent execution
- *                produces race-driven false failures.
+ *   db-serial  — tests that mutate singleton/canonical table rows, perform a
+ *                global Jest-admin cleanup, or exercise the floor-plan
+ *                latest-row contract. They must run sequentially because
+ *                concurrent execution can remove active admin rows, flip
+ *                canonical state, or select another suite's newest floor plan.
  *
  *   parallel   — every other test file.  Pure-unit tests have no DB at all;
  *                integration tests that do touch the DB use JEST-ITG- prefixed
@@ -17,10 +16,9 @@
  *                execution is safe.
  *
  * The shared pool is intentionally not closed by individual test files or
- * setup hooks. It is configured to allow the worker to exit once idle, while
- * suite cleanup remains free to use the pool through its own afterAll hooks.
- * A per-file pool shutdown would make neighboring suites race against a
- * closed shared resource.
+ * setup hooks. Jest test environments run each suite's own afterAll cleanup
+ * before the worker advances, and the test-only short idle timeout releases
+ * clients from completed suite runtimes without racing that cleanup.
  */
 const testConnectionBudget = require("./test-connection-budget.cjs");
 const liveProviderOptIn = process.env.POE_LIVE_PROVIDER === "1";
@@ -76,6 +74,8 @@ const sharedConfig = {
     "^pdfjs-dist/legacy/build/pdf\\.mjs$": "<rootDir>/__mocks__/pdfjs-dist-legacy.cjs",
     "^@workspace/db$":
       "<rootDir>/../../lib/db/src/index.ts",
+    "^@workspace/zone-validation$":
+      "<rootDir>/../../lib/zone-validation/src/index.ts",
     "^@workspace/db/runtime-data-boundary$":
       "<rootDir>/../../lib/db/src/runtimeDataBoundary.ts",
     "^@workspace/api-zod$":
@@ -125,23 +125,27 @@ const sharedConfig = {
 
 // ── Shared development-database connection budget ────────────────────────────
 //
-// The two Jest projects can have workers alive at the same time. Keep their
-// aggregate worker count deterministic: 2 parallel workers + 1 db-serial
-// worker, each with the Jest-only pool cap of 2 clients = 6 test clients.
+// `maxWorkers` is a root-level Jest setting; placing it in an individual
+// project config is ignored. The canonical runner executes db-serial first
+// (one worker), then parallel (two workers), so the phases do not overlap.
+// With a two-client pool per worker, that caps active test use at four clients.
 // Global setup uses at most one transient client before workers start. The
 // development API keeps its normal 10-client application pool reserved, for a
-// documented ceiling of 17 clients for this validation shape.
+// documented steady-state ceiling of 15 clients for this validation shape.
 //
 // Do not raise these values without updating dbPoolBudget.test.ts. The test
 // deliberately checks the arithmetic and the production/test pool split.
 
 module.exports = {
+  // Safe default for direct Jest invocations as well. run-tests.mjs applies
+  // the stricter per-phase limits for canonical full-suite runs.
+  maxWorkers: testConnectionBudget.parallelMaxWorkers,
   // globalSetup runs once before all projects — keeps DB preflight + schema
   // sync to a single execution regardless of how many projects are defined.
   globalSetup: "./jest.globalSetup.cjs",
-  // forceExit was removed: jest.integrationSetup.cjs now registers a global
-  // afterAll that closes the pg pool after every test file, so handles are
-  // cleaned up organically and Jest exits without the "Force exiting" warning.
+  // forceExit is unnecessary because the Jest-only pg pool allows process exit
+  // when idle. Per-suite teardown remains responsible for owned fixture cleanup;
+  // a global pool close would run before those suite hooks.
 
   // ── Coverage configuration ─────────────────────────────────────────────────
   // Scope coverage to production source only.  Excludes:
@@ -183,18 +187,20 @@ module.exports = {
       // suite's newer metadata row would pair the wrong hash with the wrong
       // SVG and turn a valid tile request into a 500.
       //
-      // maxWorkers:1 keeps all canonical-state and floor-plan suites
-      // sequential, while the rest of the API suite remains parallel.
+      // run-tests.mjs runs this project in its own single-worker phase so
+      // canonical-state and floor-plan suites remain sequential.
       testMatch: [
-        "<rootDir>/__tests__/vendorPriority.integration.test.ts",
-        "<rootDir>/__tests__/vendorNameResolutionMap.integration.test.ts",
         "<rootDir>/__tests__/floorPlanMapWorkflow.integration.test.ts",
         "<rootDir>/__tests__/floorPlanTiles.integration.test.ts",
         "<rootDir>/__tests__/floorPlanViewBoxParsing.integration.test.ts",
         "<rootDir>/__tests__/publicWarehouseLayout.integration.test.ts",
         "<rootDir>/__tests__/testIsolation.integration.test.ts",
+        "<rootDir>/__tests__/adminPreferences.integration.test.ts",
+        "<rootDir>/__tests__/adminAiProvider.integration.test.ts",
+        "<rootDir>/__tests__/adminAiStatus.integration.test.ts",
+        "<rootDir>/__tests__/adminTestUserCleanup.integration.test.ts",
+        "<rootDir>/__tests__/adminTestUserStartupRecovery.probe.test.ts",
       ],
-      maxWorkers: 1,
     },
     {
       ...sharedConfig,
@@ -206,15 +212,17 @@ module.exports = {
       testPathIgnorePatterns: [
         "/node_modules/",
         ...(!liveProviderOptIn ? ["/poeModelName\\.live\\.test\\.ts$"] : []),
-        "/vendorPriority\\.integration\\.test\\.ts$",
-        "/vendorNameResolutionMap\\.integration\\.test\\.ts$",
         "/floorPlanMapWorkflow\\.integration\\.test\\.ts$",
         "/floorPlanTiles\\.integration\\.test\\.ts$",
         "/floorPlanViewBoxParsing\\.integration\\.test\\.ts$",
         "/publicWarehouseLayout\\.integration\\.test\\.ts$",
         "/testIsolation\\.integration\\.test\\.ts$",
+        "/adminPreferences\\.integration\\.test\\.ts$",
+        "/adminAiProvider\\.integration\\.test\\.ts$",
+        "/adminAiStatus\\.integration\\.test\\.ts$",
+        "/adminTestUserCleanup\\.integration\\.test\\.ts$",
+        "/adminTestUserStartupRecovery\\.probe\\.test\\.ts$",
       ],
-      maxWorkers: testConnectionBudget.parallelMaxWorkers,
     },
   ],
 };

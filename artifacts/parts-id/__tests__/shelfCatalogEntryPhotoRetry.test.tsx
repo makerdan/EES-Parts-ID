@@ -59,7 +59,7 @@ jest.mock("@expo/vector-icons", () => ({
   Feather: () => null,
 }));
 
-const mockPhotoCb: { slot1?: (uri: string | null) => void; slot2?: (uri: string | null) => void } = {};
+const mockPhotoCb: Partial<Record<"slot1" | "slot2" | "slot3" | "slot4" | "slot5", (uri: string | null) => void>> = {};
 
 jest.mock("@/components/PartPhotoPicker", () => ({
   PartPhotoPicker: ({
@@ -69,7 +69,9 @@ jest.mock("@/components/PartPhotoPicker", () => ({
     onChange: (uri: string | null) => void;
     slot: number;
   }) => {
-    if (slot === 2) { mockPhotoCb.slot2 = onChange; } else { mockPhotoCb.slot1 = onChange; }
+    if (slot >= 1 && slot <= 5) {
+      mockPhotoCb[`slot${slot}` as keyof typeof mockPhotoCb] = onChange;
+    }
     return null;
   },
 }));
@@ -148,6 +150,9 @@ afterEach(async () => {
   jest.clearAllMocks();
   delete mockPhotoCb.slot1;
   delete mockPhotoCb.slot2;
+  delete mockPhotoCb.slot3;
+  delete mockPhotoCb.slot4;
+  delete mockPhotoCb.slot5;
 });
 
 // ─── Helper: render and wait for initial effects ──────────────────────────────
@@ -182,6 +187,28 @@ async function renderAndFill(adminToken = "tok") {
 // =============================================================================
 
 describe("ShelfCatalogEntry — photo retry (F-058)", () => {
+  it("uploads selected photos to only their matching slots", async () => {
+    mockFetch
+      .mockResolvedValueOnce(makePreferencesOk())
+      .mockResolvedValueOnce(makePreferencesSave())
+      .mockResolvedValueOnce(makeAddPartOk(199))
+      .mockResolvedValueOnce(makePhotoOk())
+      .mockResolvedValueOnce(makePhotoOk());
+
+    const result = await renderAndFill();
+    await act(async () => {
+      mockPhotoCb.slot3?.("/tmp/photo3.jpg");
+      mockPhotoCb.slot5?.("/tmp/photo5.jpg");
+    });
+    await act(async () => { fireEvent.press(result.getByText("Add & Done")); });
+    await flushPromises();
+
+    const uploads = mockFetch.mock.calls
+      .filter(([url]) => String(url).endsWith("/photo"))
+      .map(([, options]) => JSON.parse((options as RequestInit).body as string));
+    expect(uploads.map((upload: { slot: number }) => upload.slot)).toEqual([3, 5]);
+  });
+
   it("shows 'Retry failed photos' when a photo upload fails after item creation ('Add & Done')", async () => {
     mockFetch
       .mockResolvedValueOnce(makePreferencesOk())  // GET /admin/shelf-preferences (load)

@@ -33,12 +33,14 @@ const mockSelectWhere = jest.fn();
 const mockSelectLimit = jest.fn();
 const mockSelectFrom = jest.fn(() => ({ where: mockSelectWhere }));
 const mockSelect = jest.fn(() => ({ from: mockSelectFrom }));
+const mockDelete = jest.fn();
 
 jest.mock("@workspace/db", () => ({
   db: {
     insert: mockInsert,
     select: mockSelect,
     update: mockUpdate,
+    delete: mockDelete,
     execute: jest.fn().mockResolvedValue(undefined),
   },
   inventoryTable: {},
@@ -87,6 +89,7 @@ jest.mock("../lib/answerCache", () => ({
 jest.mock("../lib/objectStorage", () => ({
   uploadCatalogImage: jest.fn(),
   isPrivateObjectPath: jest.fn((path: string) => path.startsWith("/objects/uploads/private/")),
+  readPrivateObject: jest.fn(),
   deletePrivateObjects: jest.fn().mockResolvedValue(undefined),
 }));
 
@@ -107,11 +110,20 @@ jest.mock("../utils/aiHelpers", () => ({
 
 // ── Imports ────────────────────────────────────────────────────────────────────
 import supertest from "supertest";
-import { uploadCatalogImage } from "../lib/objectStorage";
+import { inventoryMutationCases, malformedInventoryIds } from "../../__tests__/helpers/inventoryMutationCases";
+import { callOpenAIFallbackWithBoundary, callPoeBotWithChain } from "../lib/poeBot";
+import { generateKeywords } from "../utils/generateKeywords";
+import { deletePrivateObjects, readPrivateObject, uploadCatalogImage } from "../lib/objectStorage";
 import { resizeImages } from "../utils/imageResize";
 import { estimateImageBytes } from "../utils/aiHelpers";
 import app from "../app";
 import { makeInventoryItemFixture } from "./fixtures/inventoryResponseFixtures";
+
+jest.mock("../lib/poeBot", () => ({
+  ...jest.requireActual("../lib/poeBot"),
+  callPoeBotWithChain: jest.fn(),
+  callOpenAIFallbackWithBoundary: jest.fn(),
+}));
 
 // ── Helpers ────────────────────────────────────────────────────────────────────
 
@@ -122,6 +134,37 @@ const makeWellFormedRow = (overrides: Record<string, unknown> = {}) =>
   });
 
 const SMALL_BASE64 = Buffer.alloc(16).toString("base64");
+
+describe("strict inventory mutation path IDs", () => {
+  describe.each(inventoryMutationCases)("$method /:id/$suffix", ({ method, suffix, body }) => {
+    it.each(malformedInventoryIds(1))("rejects %j before any item access or side effect", async raw => {
+      const response = await supertest(app)[method](
+        `/api/inventory/${encodeURIComponent(raw)}${suffix ? `/${suffix}` : ""}`,
+      ).send(body);
+
+      expect(response.status).toBe(400);
+      expect(response.body).toEqual({ error: "Invalid item id" });
+      expect(mockSelect).not.toHaveBeenCalled();
+      expect(mockInsert).not.toHaveBeenCalled();
+      expect(mockUpdate).not.toHaveBeenCalled();
+      expect(mockDelete).not.toHaveBeenCalled();
+      expect(generateKeywords).not.toHaveBeenCalled();
+      expect(callPoeBotWithChain).not.toHaveBeenCalled();
+      expect(callOpenAIFallbackWithBoundary).not.toHaveBeenCalled();
+      expect(uploadCatalogImage).not.toHaveBeenCalled();
+      expect(deletePrivateObjects).not.toHaveBeenCalled();
+      expect(resizeImages).not.toHaveBeenCalled();
+    });
+  });
+
+  it.each(["1", "0001", "2147483647"])("still accepts in-range digit-only ID %s", async id => {
+    const response = await supertest(app)
+      .patch(`/api/inventory/${id}/description`)
+      .send({ description: "Valid ID" });
+    expect(response.status).toBe(200);
+    expect(mockUpdate).toHaveBeenCalledTimes(1);
+  });
+});
 
 beforeEach(() => {
   jest.clearAllMocks();
@@ -155,6 +198,8 @@ beforeEach(() => {
   });
   (estimateImageBytes as jest.Mock).mockReturnValue(1024); // 1 KB — well within limit
   (uploadCatalogImage as jest.Mock).mockResolvedValue("https://gcs.example.com/img.jpg");
+  (deletePrivateObjects as jest.Mock).mockResolvedValue(undefined);
+  (readPrivateObject as jest.Mock).mockResolvedValue(Buffer.from("photo"));
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -205,6 +250,40 @@ describe("PATCH /api/inventory/42/photo — upload slot 2", () => {
   });
 });
 
+describe("PATCH /api/inventory/42/photo — additional slots", () => {
+  it.each([3, 4, 5])("round-trips slot %i without changing slots 1 or 2", async (slot) => {
+    const existingPrimary = "/objects/uploads/private/catalog-images/primary.jpg";
+    const existingDetail = "/objects/uploads/private/catalog-images/detail.jpg";
+    const uploadedFull = `/objects/uploads/private/catalog-images/slot-${slot}-full.jpg`;
+    const uploadedThumb = `/objects/uploads/private/catalog-images/slot-${slot}-thumb.jpg`;
+    (uploadCatalogImage as jest.Mock)
+      .mockResolvedValueOnce(uploadedFull)
+      .mockResolvedValueOnce(uploadedThumb);
+    mockUpdateReturning.mockResolvedValue([
+      makeWellFormedRow({
+        imageUrl: existingPrimary,
+        imageUrl2: existingDetail,
+        [`imageUrl${slot}`]: uploadedFull,
+        [`thumbnailUrl${slot}`]: uploadedThumb,
+      }),
+    ]);
+
+    const res = await supertest(app)
+      .patch("/api/inventory/42/photo")
+      .send({ imageBase64: SMALL_BASE64, slot });
+
+    expect(res.status).toBe(200);
+    expect(res.body[`imageUrl${slot}`]).toBe(`/api/inventory/42/photo?slot=${slot}&variant=full`);
+    expect(res.body[`thumbnailUrl${slot}`]).toBe(`/api/inventory/42/photo?slot=${slot}&variant=thumbnail`);
+    expect(res.body.imageUrl).toBe("/api/inventory/42/photo?slot=1&variant=full");
+    expect(res.body.imageUrl2).toBe("/api/inventory/42/photo?slot=2&variant=full");
+    expect(mockUpdateSet).toHaveBeenCalledWith(expect.objectContaining({
+      [`imageUrl${slot}`]: uploadedFull,
+      [`thumbnailUrl${slot}`]: uploadedThumb,
+    }));
+  });
+});
+
 describe("PATCH /api/inventory/42/photo — remove slot 1", () => {
   it("returns 200 with null imageUrl/thumbnailUrl when remove:true slot:1", async () => {
     mockUpdateReturning.mockResolvedValue([
@@ -238,6 +317,16 @@ describe("PATCH /api/inventory/42/photo — remove slot 2", () => {
 });
 
 describe("PATCH /api/inventory/42/photo — validation errors", () => {
+  it.each([0, 6, "2"])("rejects invalid slot %s without upload or database updates", async (slot) => {
+    const res = await supertest(app)
+      .patch("/api/inventory/42/photo")
+      .send({ remove: true, slot });
+
+    expect(res.status).toBe(400);
+    expect(uploadCatalogImage).not.toHaveBeenCalled();
+    expect(mockUpdate).not.toHaveBeenCalled();
+  });
+
   it("returns 400 when imageBase64 is missing and not a remove op", async () => {
     const res = await supertest(app)
       .patch("/api/inventory/42/photo")
@@ -289,7 +378,52 @@ describe("PATCH /api/inventory/42/photo — not found", () => {
   });
 });
 
+describe("GET /api/inventory/42/photo — private photo delivery", () => {
+  it("serves slot 5 from its own private object path", async () => {
+    const slot5Path = "/objects/uploads/private/catalog-images/slot-5.jpg";
+    mockSelectLimit.mockResolvedValueOnce([{ id: 42, imageUrl5: slot5Path }]);
+
+    const res = await supertest(app)
+      .get("/api/inventory/42/photo?slot=5&variant=full");
+
+    expect(res.status).toBe(200);
+    expect(readPrivateObject).toHaveBeenCalledWith(slot5Path);
+    expect(res.headers["content-type"]).toMatch(/image\/jpeg/);
+  });
+
+  it("rejects slot 6 before looking up an item", async () => {
+    const res = await supertest(app)
+      .get("/api/inventory/42/photo?slot=6&variant=full");
+
+    expect(res.status).toBe(400);
+    expect(mockSelect).not.toHaveBeenCalled();
+    expect(readPrivateObject).not.toHaveBeenCalled();
+  });
+});
+
 describe("PATCH /api/inventory/42/photo — server errors", () => {
+  const full = "/objects/uploads/private/catalog-images/new-full.jpg";
+  const thumb = "/objects/uploads/private/catalog-images/new-thumb.jpg";
+
+  it("deletes the full image when the thumbnail upload fails", async () => {
+    (uploadCatalogImage as jest.Mock).mockResolvedValueOnce(full).mockRejectedValueOnce(new Error("thumbnail failed"));
+    const res = await supertest(app).patch("/api/inventory/42/photo")
+      .send({ imageBase64: SMALL_BASE64, slot: 1 });
+    expect(res.status).toBe(500);
+    expect(deletePrivateObjects).toHaveBeenCalledWith([full]);
+    expect(mockUpdate).not.toHaveBeenCalled();
+  });
+
+  it.each(["throws", "empty"] as const)("deletes both uploads when the database update %s", async outcome => {
+    (uploadCatalogImage as jest.Mock).mockResolvedValueOnce(full).mockResolvedValueOnce(thumb);
+    if (outcome === "throws") mockUpdateReturning.mockRejectedValueOnce(new Error("database failed"));
+    else mockUpdateReturning.mockResolvedValueOnce([]);
+    const res = await supertest(app).patch("/api/inventory/42/photo")
+      .send({ imageBase64: SMALL_BASE64, slot: 2 });
+    expect(res.status).toBe(outcome === "empty" ? 404 : 500);
+    expect(deletePrivateObjects).toHaveBeenCalledWith([full, thumb]);
+  });
+
   it("returns 500 when uploadCatalogImage throws", async () => {
     (uploadCatalogImage as jest.Mock).mockRejectedValue(new Error("GCS unavailable"));
 

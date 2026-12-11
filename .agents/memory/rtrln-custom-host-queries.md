@@ -14,3 +14,13 @@ After a conditional result view updates, reacquire the host input from `root` be
 **Why:** React 19 test-renderer may remount the custom host when result/error children appear, even though the production input remains visually in place.
 
 **How to apply:** Run the root query immediately before each post-result `fireEvent.changeText` or equivalent interaction.
+
+The current test instance's `queryAll` traverses descendants, not the instance itself.
+Inspect `screen.root.props` when a layout handler belongs to the root host.
+
+**Why:** Searching descendants for the bootstrap container's own handler returned
+no matches even though rendering and accessibility queries passed.
+
+**How to apply:** Distinguish root properties from descendants before changing a
+working component to accommodate a test query. This renderer uses `queryAll`,
+not the older react-test-renderer's `findAll`.

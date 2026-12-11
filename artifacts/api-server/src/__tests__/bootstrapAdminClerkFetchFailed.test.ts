@@ -175,10 +175,19 @@ describe("requireAppAuth — bootstrap admin Clerk fetch failure", () => {
 
       expect(res.body).toHaveProperty("isAdmin", true);
 
-      // The write failure must be logged — not silently swallowed.
+      // Preserve the diagnostic without exposing the raw error or its message.
       expect(loggerErrorSpy).toHaveBeenCalledWith(
-        expect.objectContaining({ err: expect.any(Error) }),
+        expect.objectContaining({ errorName: "Error" }),
         expect.stringContaining("bootstrap admin row write failed"),
+      );
+      for (const [diagnostic] of loggerErrorSpy.mock.calls) {
+        expect(diagnostic).not.toHaveProperty("err");
+        expect(diagnostic).not.toHaveProperty("error");
+        expect(diagnostic).not.toHaveProperty("message");
+        expect(diagnostic).not.toHaveProperty("stack");
+      }
+      expect(JSON.stringify(loggerErrorSpy.mock.calls)).not.toContain(
+        "DB connection lost",
       );
     } finally {
       dbInsertSpy.mockRestore();

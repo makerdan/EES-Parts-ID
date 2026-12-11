@@ -7,11 +7,19 @@ const SNAPSHOT_FIELDS = [
   "id", "vendor", "catalog", "orderPurchase", "orderQuantity", "totalOpOq",
   "description", "binLocations", "aiKeywords", "pinnedKeywords", "barcodes",
   "enrichedAt", "imageUrl", "thumbnailUrl", "imageUrl2", "thumbnailUrl2",
+  "imageUrl3", "thumbnailUrl3", "imageUrl4", "thumbnailUrl4", "imageUrl5", "thumbnailUrl5",
+  "imageSource", "imageConfidence", "previousDescription", "catalogPdfJobId",
+  "expandedDescription", "size", "dimensions", "createdAt", "updatedAt",
+] as const;
+const LEGACY_SNAPSHOT_FIELDS = [
+  "id", "vendor", "catalog", "orderPurchase", "orderQuantity", "totalOpOq",
+  "description", "binLocations", "aiKeywords", "pinnedKeywords", "barcodes",
+  "enrichedAt", "imageUrl", "thumbnailUrl", "imageUrl2", "thumbnailUrl2",
   "imageSource", "imageConfidence", "previousDescription", "catalogPdfJobId",
   "expandedDescription", "size", "dimensions", "createdAt", "updatedAt",
 ] as const;
 
-export type SnapshotReason = "scheduled" | "pre-import" | "pre-delete" | "pre-restore" | "incident-empty";
+export type SnapshotReason = "scheduled" | "manual-admin" | "pre-import" | "pre-delete" | "pre-restore" | "incident-empty";
 
 export interface InventorySnapshotManifest {
   formatVersion: number;
@@ -50,13 +58,20 @@ export function schemaFingerprint(): string {
   return createHash("sha256").update(SNAPSHOT_FIELDS.join("\n")).digest("hex");
 }
 
+function fingerprintForFields(fields: ReadonlyArray<string>): string {
+  return createHash("sha256").update(fields.join("\n")).digest("hex");
+}
+
 export function assertValidManifest(value: unknown): asserts value is InventorySnapshotManifest {
   if (!value || typeof value !== "object") throw new Error("Invalid inventory snapshot manifest");
   const manifest = value as Partial<InventorySnapshotManifest>;
   const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
   const sha256 = /^[0-9a-f]{64}$/i;
-  const reasons: ReadonlyArray<SnapshotReason> = ["scheduled", "pre-import", "pre-delete", "pre-restore", "incident-empty"];
-  const fieldsMatch = JSON.stringify(manifest.exportedFields) === JSON.stringify(SNAPSHOT_FIELDS);
+  const reasons: ReadonlyArray<SnapshotReason> = ["scheduled", "manual-admin", "pre-import", "pre-delete", "pre-restore", "incident-empty"];
+  const fieldsMatch = [SNAPSHOT_FIELDS, LEGACY_SNAPSHOT_FIELDS].some((fields) =>
+    JSON.stringify(manifest.exportedFields) === JSON.stringify(fields) &&
+    manifest.schemaFingerprint === fingerprintForFields(fields),
+  );
   const compressedSize = manifest.compressedSize;
   const previousValidSnapshotId = manifest.previousValidSnapshotId;
   const privatePath = (path: unknown): path is string =>
@@ -75,7 +90,7 @@ export function assertValidManifest(value: unknown): asserts value is InventoryS
     !privatePath(manifest.dataPath) || !privatePath(manifest.manifestPath) ||
     !manifest.dataPath.endsWith(`/${manifest.snapshotId}.jsonl.gz`) ||
     !manifest.manifestPath.endsWith(`/${manifest.snapshotId}.json`) ||
-    manifest.schemaFingerprint !== schemaFingerprint() || !fieldsMatch ||
+    !fieldsMatch ||
     (previousValidSnapshotId !== null && previousValidSnapshotId !== undefined && !uuid.test(previousValidSnapshotId)) ||
     (manifest.anomaly !== null && manifest.anomaly !== "empty-inventory") ||
     typeof manifest.lastKnownGood !== "boolean"

@@ -72,8 +72,10 @@ import app from "../src/app";
 import { signAdminToken } from "./helpers/adminAuth";
 import { db, catalogPdfJobTable } from "@workspace/db";
 import { eq, inArray } from "drizzle-orm";
+import { bestEffortFixtureCleanup } from "./helpers/testDb";
 import { extractPdfPages } from "../src/utils/pdfProcessor";
 import { extractCatalogPage } from "../src/utils/catalogExtractor";
+import { SHUTDOWN_ERROR_MESSAGE } from "../src/routes/catalogPdf";
 
 // ── Typed mock handles ─────────────────────────────────────────────────────────
 
@@ -185,9 +187,11 @@ afterEach(() => {
 
 afterAll(async () => {
   if (seededJobIds.length > 0) {
-    await db
-      .delete(catalogPdfJobTable)
-      .where(inArray(catalogPdfJobTable.id, seededJobIds));
+    await bestEffortFixtureCleanup("catalog PDF resume jobs", async () => {
+      await db
+        .delete(catalogPdfJobTable)
+        .where(inArray(catalogPdfJobTable.id, seededJobIds));
+    });
   }
 }, 15_000);
 
@@ -257,7 +261,7 @@ describe("POST /api/admin/catalog-pdf/:jobId/resume — skips already-processed 
       status: "failed",
       processedPages: ALREADY_PROCESSED,
       totalPages: TOTAL_PAGES,
-      errorMessage: "Simulated crash after page 2",
+      errorMessage: SHUTDOWN_ERROR_MESSAGE,
     });
 
     mockExtractPdfPages.mockResolvedValueOnce(makeFakePages(TOTAL_PAGES));
@@ -275,6 +279,23 @@ describe("POST /api/admin/catalog-pdf/:jobId/resume — skips already-processed 
     expect(mockExtractCatalogPage).toHaveBeenCalledTimes(expectedPageCalls);
   });
 
+  it("passes the manual fallback choice to every resumed page", async () => {
+    const jobId = await seedJob({ status: "failed", processedPages: 1, totalPages: 2, errorMessage: SHUTDOWN_ERROR_MESSAGE });
+    mockExtractPdfPages.mockResolvedValueOnce(makeFakePages(2));
+    mockExtractCatalogPage.mockResolvedValue({ entries: [], rawText: "" });
+
+    await supertest(app)
+      .post(`/api/admin/catalog-pdf/${jobId}/resume`)
+      .set("Authorization", `Bearer ${adminToken}`)
+      .set("x-use-openai-fallback", "true")
+      .send({ pdfBase64: FAKE_PDF_BASE64 })
+      .expect(200);
+    await waitForJobTerminal(jobId, adminToken);
+    expect(mockExtractCatalogPage).toHaveBeenCalledWith(
+      "page 2 text", [], VENDOR, true,
+    );
+  });
+
   it("processes only the remaining pages and reaches the correct final processedPages count", async () => {
     const TOTAL_PAGES = 4;
     const ALREADY_PROCESSED = 3;
@@ -283,7 +304,7 @@ describe("POST /api/admin/catalog-pdf/:jobId/resume — skips already-processed 
       status: "failed",
       processedPages: ALREADY_PROCESSED,
       totalPages: TOTAL_PAGES,
-      errorMessage: "Crash on page 4",
+      errorMessage: SHUTDOWN_ERROR_MESSAGE,
     });
 
     mockExtractPdfPages.mockResolvedValueOnce(makeFakePages(TOTAL_PAGES));
@@ -302,14 +323,14 @@ describe("POST /api/admin/catalog-pdf/:jobId/resume — skips already-processed 
     expect(finalRow.processedPages).toBe(TOTAL_PAGES);
   });
 
-  it("does not call extractCatalogPage at all when all pages were already processed (0 remaining)", async () => {
+  it("reprocesses a failed chunk when its page count appears complete", async () => {
     const TOTAL_PAGES = 3;
 
     const jobId = await seedJob({
       status: "failed",
       processedPages: TOTAL_PAGES,
       totalPages: TOTAL_PAGES,
-      errorMessage: "Crash after final page was saved",
+      errorMessage: SHUTDOWN_ERROR_MESSAGE,
     });
 
     mockExtractPdfPages.mockResolvedValueOnce(makeFakePages(TOTAL_PAGES));
@@ -323,8 +344,7 @@ describe("POST /api/admin/catalog-pdf/:jobId/resume — skips already-processed 
 
     await waitForJobTerminal(jobId, adminToken);
 
-    expect(mockExtractCatalogPage).not.toHaveBeenCalled();
-
+    expect(mockExtractCatalogPage).toHaveBeenCalledTimes(TOTAL_PAGES);
     const finalRow = await readJobRow(jobId);
     expect(finalRow.status).toBe("done");
     expect(finalRow.processedPages).toBe(TOTAL_PAGES);
@@ -338,6 +358,7 @@ describe("POST /api/admin/catalog-pdf/:jobId/resume — skips already-processed 
       status: "failed",
       processedPages: ALREADY_PROCESSED,
       totalPages: TOTAL_PAGES,
+      errorMessage: SHUTDOWN_ERROR_MESSAGE,
     });
 
     const pages = makeFakePages(TOTAL_PAGES);
@@ -400,6 +421,7 @@ describe("POST /api/admin/catalog-pdf/:jobId/resume — status transitions to pr
       status: "failed",
       processedPages: ALREADY_PROCESSED,
       totalPages: 5,
+      errorMessage: SHUTDOWN_ERROR_MESSAGE,
     });
 
     mockExtractPdfPages.mockResolvedValueOnce(makeFakePages(5));

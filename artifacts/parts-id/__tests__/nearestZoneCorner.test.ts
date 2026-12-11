@@ -72,6 +72,23 @@ describe("findNearestZoneCorner", () => {
     expect(m!.distance).toBeCloseTo(Math.hypot(2, 1));
   });
 
+  it("uses the resolved overlay matrix for snapping while retaining raw zone coordinates", () => {
+    const z = zone({ id: 1, svgX: 100, svgY: 200, svgWidth: 50, svgHeight: 40 });
+    const placement = { a: 0.5, b: 0, c: 0, d: 0.25, e: 10, f: 5 };
+    // Raw top-left corner (100, 200) is displayed at (60, 55).
+    const m = findNearestZoneCorner(
+      { x: 62, y: 56 },
+      [z],
+      IDENTITY,
+      10,
+      placement,
+    );
+    expect(m).not.toBeNull();
+    expect(m!.worldX).toBe(100);
+    expect(m!.worldY).toBe(200);
+    expect(m!.distance).toBeCloseTo(Math.hypot(2, 1));
+  });
+
   it("returns null for a non-positive or non-finite alignment scale", () => {
     const z = zone({ id: 1 });
     expect(findNearestZoneCorner({ x: 0, y: 0 }, [z], { translateX: 0, translateY: 0, scale: 0 })).toBeNull();

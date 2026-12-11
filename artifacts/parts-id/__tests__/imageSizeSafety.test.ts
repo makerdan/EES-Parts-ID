@@ -83,8 +83,20 @@ describe("Metro image-size safety patch", () => {
     const imageSizeEntry = require.resolve("image-size", {
       paths: [path.dirname(metroPackagePath)],
     });
-    const packageRoot = path.dirname(path.dirname(imageSizeEntry));
-    const packageJsonPath = path.join(packageRoot, "package.json");
+    let packageRoot = path.dirname(imageSizeEntry);
+    let packageJsonPath = path.join(packageRoot, "package.json");
+    while (
+      !existsSync(packageJsonPath) ||
+      (JSON.parse(readFileSync(packageJsonPath, "utf8")) as { name?: string }).name !==
+        "image-size"
+    ) {
+      const parent = path.dirname(packageRoot);
+      if (parent === packageRoot) {
+        throw new Error("Could not locate image-size package root");
+      }
+      packageRoot = parent;
+      packageJsonPath = path.join(packageRoot, "package.json");
+    }
     const packageJson = JSON.parse(readFileSync(packageJsonPath, "utf8")) as {
       main?: string;
       exports?: {

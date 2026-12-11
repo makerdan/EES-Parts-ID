@@ -28,6 +28,7 @@ jest.mock("@/components/PartPhotoPicker", () => ({
 }));
 
 jest.mock("@workspace/api-client-react", () => ({
+  ...jest.requireActual("@workspace/api-client-react"),
   useUpdateItemBins:         jest.fn(() => ({ mutateAsync: jest.fn().mockResolvedValue(undefined) })),
   useUpdateItemKeywords:     jest.fn(() => ({ mutateAsync: jest.fn().mockResolvedValue(undefined) })),
   useUpdateItemBarcodes:     jest.fn(() => ({ mutateAsync: jest.fn().mockResolvedValue(undefined) })),
@@ -79,6 +80,7 @@ jest.mock("@/contexts/AppContext", () => ({
 }));
 
 jest.mock("expo-router", () => ({
+  usePreventRemove: () => () => {},
   useRouter:            jest.fn(() => ({ replace: jest.fn(), back: jest.fn() })),
   useLocalSearchParams: jest.fn(() => ({})),
   useFocusEffect:       jest.fn(),
@@ -91,10 +93,6 @@ jest.mock("expo-router", () => ({
 jest.mock("expo-camera", () => ({
   CameraView:           () => null,
   useCameraPermissions: jest.fn(() => [{ granted: false }, jest.fn()]),
-}));
-
-jest.mock("lidar-measure", () => ({
-  isLiDARSupported: jest.fn(() => false),
 }));
 
 jest.mock("@/components/KeyboardDoneInput", () => ({
@@ -207,8 +205,6 @@ describe("EditItemScreen – delete button admin gate", () => {
 
   const baseAppContext = {
     isLoading:         true,   // keeps shouldRedirectNonAdmin silent during the test
-    pendingLidarDims:  null,
-    setPendingLidarDims: jest.fn(),
     settings:          {},
   };
 
@@ -267,8 +263,6 @@ describe("delete handler behaviour", () => {
 
   const adminAppCtx = {
     isLoading:           true, // keeps shouldRedirectNonAdmin quiet
-    pendingLidarDims:    null,
-    setPendingLidarDims: jest.fn(),
     settings:            {},
     adminToken:          "test-admin-token",
     isAdmin:             true,
@@ -292,9 +286,6 @@ describe("delete handler behaviour", () => {
 
     const cam = require("expo-camera") as { useCameraPermissions: jest.Mock };
     cam.useCameraPermissions.mockReturnValue([{ granted: false }, jest.fn()]);
-
-    (require("lidar-measure") as { isLiDARSupported: jest.Mock })
-      .isLiDARSupported.mockReturnValue(false);
 
     (require("@/utils/adminGuard") as { shouldRedirectNonAdmin: jest.Mock })
       .shouldRedirectNonAdmin.mockReturnValue(false);

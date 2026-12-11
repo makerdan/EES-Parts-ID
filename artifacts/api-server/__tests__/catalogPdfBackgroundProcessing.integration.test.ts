@@ -53,14 +53,65 @@ import supertest from "supertest";
 import app from "../src/app";
 import { signAdminToken } from "./helpers/adminAuth";
 import { db, catalogPdfJobTable } from "@workspace/db";
-import { eq, inArray, sql } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
+import { bestEffortFixtureCleanup } from "./helpers/testDb";
 import { extractPdfPages } from "../src/utils/pdfProcessor";
 import { extractCatalogPage } from "../src/utils/catalogExtractor";
+import { awaitJobTermination } from "../src/routes/catalogPdf";
 
 // ── Typed mock handles ─────────────────────────────────────────────────────────
 
 const mockExtractPdfPages = extractPdfPages as jest.MockedFunction<typeof extractPdfPages>;
 const mockExtractCatalogPage = extractCatalogPage as jest.MockedFunction<typeof extractCatalogPage>;
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((resolvePromise) => {
+    resolve = resolvePromise;
+  });
+  return { promise, resolve };
+}
+
+async function withDeferredWorker(
+  release: () => void,
+  run: (
+    trackJob: (id: number) => void,
+    trackRequest: (request: PromiseLike<unknown>) => void,
+  ) => Promise<void>,
+): Promise<void> {
+  let jobId: number | undefined;
+  const pendingRequests: Promise<void>[] = [];
+  try {
+    await run(
+      (id) => { jobId = id; },
+      (request) => {
+        pendingRequests.push(Promise.resolve(request).then(() => undefined, () => undefined));
+      },
+    );
+  } finally {
+    release();
+    await Promise.all(pendingRequests);
+    if (jobId !== undefined) {
+      // The response may arrive before setImmediate registers the background loop.
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      await awaitJobTermination(jobId);
+    }
+  }
+}
+
+function withinDeadline<T>(
+  promise: PromiseLike<T>,
+  deadlineMs: number,
+  label: string,
+): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  const deadline = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => reject(new Error(`${label} exceeded ${deadlineMs}ms`)), deadlineMs);
+  });
+  return Promise.race([Promise.resolve(promise), deadline]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
+}
 
 // ── Constants ─────────────────────────────────────────────────────────────────
 
@@ -87,23 +138,47 @@ beforeAll(async () => {
   adminToken = signAdminToken(Date.now(), ADMIN_SECRET);
 }, 15_000);
 
-afterEach(() => {
-  jest.clearAllMocks();
+afterEach(async () => {
+  try {
+    const activeRows = await db
+      .select({ id: catalogPdfJobTable.id })
+      .from(catalogPdfJobTable)
+      .where(and(
+        eq(catalogPdfJobTable.ownerClerkUserId, adminToken),
+        eq(catalogPdfJobTable.vendor, VENDOR),
+        inArray(catalogPdfJobTable.status, ["pending", "processing"]),
+      ));
+    const activeIds = activeRows.map((row) => row.id);
+    if (activeIds.length > 0) {
+      await db
+        .update(catalogPdfJobTable)
+        .set({ status: "cancelled", finishedAt: new Date() })
+        .where(and(
+          inArray(catalogPdfJobTable.id, activeIds),
+          inArray(catalogPdfJobTable.status, ["pending", "processing"]),
+        ));
+      await Promise.all(activeIds.map((jobId) => awaitJobTermination(jobId)));
+    }
+  } finally {
+    jest.clearAllMocks();
+  }
 });
 
 afterAll(async () => {
   if (seededJobIds.length > 0) {
-    await db.execute(sql`
-      UPDATE catalog_pdf_job
-      SET status = 'cancelled', finished_at = NOW()
-      WHERE id = ANY(${seededJobIds})
-        AND status IN ('pending', 'processing')
-    `).catch((err: Error) => console.warn("[afterAll cleanup] cancel update failed:", err.message));
-
-    await db
-      .delete(catalogPdfJobTable)
-      .where(inArray(catalogPdfJobTable.id, seededJobIds))
-      .catch((err: Error) => console.warn("[afterAll cleanup] delete jobs failed:", err.message));
+    await bestEffortFixtureCleanup("catalog PDF background jobs cancellation", async () => {
+      await db.update(catalogPdfJobTable)
+        .set({ status: "cancelled", finishedAt: new Date() })
+        .where(and(
+          inArray(catalogPdfJobTable.id, seededJobIds),
+          inArray(catalogPdfJobTable.status, ["pending", "processing"]),
+        ));
+    });
+    await bestEffortFixtureCleanup("catalog PDF background jobs", async () => {
+      await db
+        .delete(catalogPdfJobTable)
+        .where(inArray(catalogPdfJobTable.id, seededJobIds));
+    });
   }
 
   if (_origAdminPassword === undefined) {
@@ -121,65 +196,114 @@ describe("POST /catalog-pdf — responds before extractPdfPages finishes", () =>
   it("responds within 2 seconds even when extractPdfPages never resolves within the test window", async () => {
     // validatePdf passes (mocked to no-op), extractPdfPages never resolves —
     // simulating a hung pdftoppm call for a very large PDF.
-    mockExtractPdfPages.mockImplementation(() => new Promise(() => {}));
+    const extraction = deferred<Awaited<ReturnType<typeof extractPdfPages>>>();
+    const extractionStarted = deferred<void>();
+    mockExtractPdfPages.mockImplementation(() => {
+      extractionStarted.resolve(undefined);
+      return extraction.promise;
+    });
+    mockExtractCatalogPage.mockResolvedValue({ entries: [], rawText: "" });
 
-    const start = Date.now();
+    await withDeferredWorker(() => extraction.resolve(ONE_FAKE_PAGE), async (trackJob, trackRequest) => {
+      const start = Date.now();
+      const responsePromise = supertest(app)
+        .post("/api/admin/catalog-pdf")
+        .set("Authorization", `Bearer ${adminToken}`)
+        .send({ pdfBase64: FAKE_PDF_BASE64, vendor: VENDOR })
+        .timeout(RESPONSE_DEADLINE_MS + 500);
+      trackRequest(responsePromise);
+      const res = await withinDeadline(responsePromise, RESPONSE_DEADLINE_MS, "Initial catalog upload");
+      const elapsed = Date.now() - start;
+      const jobId = Number(res.body.jobId);
+      if (Number.isFinite(jobId)) {
+        seededJobIds.push(jobId);
+        trackJob(jobId);
+      }
 
-    const res = await supertest(app)
-      .post("/api/admin/catalog-pdf")
-      .set("Authorization", `Bearer ${adminToken}`)
-      .send({ pdfBase64: FAKE_PDF_BASE64, vendor: VENDOR })
-      .timeout(RESPONSE_DEADLINE_MS + 500);
-
-    const elapsed = Date.now() - start;
-
-    expect(res.status).toBe(200);
-    expect(res.body).toHaveProperty("jobId");
-    expect(res.body.message).toMatch(/job started/i);
-    expect(elapsed).toBeLessThan(RESPONSE_DEADLINE_MS);
-
-    seededJobIds.push(Number(res.body.jobId));
+      expect(res.status).toBe(200);
+      expect(res.body.jobId).toBe(String(jobId));
+      expect(res.body.message).toMatch(/job started/i);
+      expect(elapsed).toBeLessThan(RESPONSE_DEADLINE_MS);
+      await withinDeadline(extractionStarted.promise, RESPONSE_DEADLINE_MS, "Background PDF extraction start");
+    });
   });
 
-  it("returns the jobId before extractPdfPages completes on a chunked upload", async () => {
-    const [parentRow] = await db
-      .insert(catalogPdfJobTable)
-      .values({
-        vendor: VENDOR,
-        filename: "bg-test-slow-extract.pdf",
-        status: "pending",
-        processedPages: 0,
-        matchedParts: 0,
-        chunkCount: 2,
-      })
-      .returning({ id: catalogPdfJobTable.id });
-    if (!parentRow) throw new Error("Failed to seed parent job");
-    seededJobIds.push(parentRow.id);
+  it("releases extraction and waits for its worker even if a response assertion fails", async () => {
+    const extraction = deferred<Awaited<ReturnType<typeof extractPdfPages>>>();
+    mockExtractPdfPages.mockReturnValue(extraction.promise);
+    mockExtractCatalogPage.mockResolvedValue({ entries: [], rawText: "" });
+    let jobId: number | undefined;
 
-    mockExtractPdfPages.mockImplementation(() => new Promise(() => {}));
+    await expect(withDeferredWorker(() => extraction.resolve(ONE_FAKE_PAGE), async (trackJob, trackRequest) => {
+      const responsePromise = supertest(app)
+        .post("/api/admin/catalog-pdf")
+        .set("Authorization", `Bearer ${adminToken}`)
+        .send({ pdfBase64: FAKE_PDF_BASE64, vendor: VENDOR })
+        .timeout(RESPONSE_DEADLINE_MS + 500);
+      trackRequest(responsePromise);
+      const res = await responsePromise;
+      jobId = Number(res.body.jobId);
+      seededJobIds.push(jobId);
+      trackJob(jobId);
+      // Exercise the real assertion-failure path, not a manually thrown error.
+      expect(res.status).toBe(418);
+    })).rejects.toThrow();
 
-    const start = Date.now();
+    expect(jobId).toBeDefined();
+    expect(mockExtractPdfPages).toHaveBeenCalledTimes(1);
+    expect(mockExtractCatalogPage).toHaveBeenCalledTimes(1);
+    const [row] = await db
+      .select({ status: catalogPdfJobTable.status })
+      .from(catalogPdfJobTable)
+      .where(eq(catalogPdfJobTable.id, jobId!))
+      .limit(1);
+    expect(row?.status).toBe("done");
+  });
 
-    const res = await supertest(app)
-      .post("/api/admin/catalog-pdf")
-      .set("Authorization", `Bearer ${adminToken}`)
-      .send({
-        pdfBase64: FAKE_PDF_BASE64,
-        vendor: VENDOR,
-        chunkIndex: 0,
-        chunkCount: 2,
-        parentJobId: parentRow.id,
-      })
-      .expect(200)
-      .timeout(RESPONSE_DEADLINE_MS + 500);
+  it("returns parent and child IDs before extraction completes when creating the first chunk", async () => {
+    const extraction = deferred<Awaited<ReturnType<typeof extractPdfPages>>>();
+    const extractionStarted = deferred<void>();
+    mockExtractPdfPages.mockImplementation(() => {
+      extractionStarted.resolve(undefined);
+      return extraction.promise;
+    });
+    mockExtractCatalogPage.mockResolvedValue({ entries: [], rawText: "" });
 
-    const elapsed = Date.now() - start;
+    await withDeferredWorker(() => extraction.resolve(ONE_FAKE_PAGE), async (trackJob, trackRequest) => {
+      const start = Date.now();
+      const responsePromise = supertest(app)
+        .post("/api/admin/catalog-pdf")
+        .set("Authorization", `Bearer ${adminToken}`)
+        .send({
+          pdfBase64: FAKE_PDF_BASE64,
+          vendor: VENDOR,
+          chunkIndex: 0,
+          chunkCount: 2,
+        })
+        .timeout(RESPONSE_DEADLINE_MS + 500);
+      trackRequest(responsePromise);
+      const res = await withinDeadline(responsePromise, RESPONSE_DEADLINE_MS, "Chunk catalog upload");
+      const elapsed = Date.now() - start;
+      const parentJobId = Number(res.body.jobId);
+      const chunkJobId = Number(res.body.chunkJobId);
+      if (Number.isFinite(parentJobId)) seededJobIds.push(parentJobId);
+      if (Number.isFinite(chunkJobId)) {
+        seededJobIds.push(chunkJobId);
+        trackJob(chunkJobId);
+      }
 
-    expect(res.body.jobId).toBe(String(parentRow.id));
-    expect(res.body).toHaveProperty("chunkJobId");
-    expect(elapsed).toBeLessThan(RESPONSE_DEADLINE_MS);
-
-    seededJobIds.push(Number(res.body.chunkJobId));
+      expect(res.status).toBe(200);
+      expect(res.body.jobId).toBe(String(parentJobId));
+      expect(res.body.chunkJobId).toBe(String(chunkJobId));
+      expect(elapsed).toBeLessThan(RESPONSE_DEADLINE_MS);
+      const [createdChunk] = await db
+        .select({ parentJobId: catalogPdfJobTable.parentJobId })
+        .from(catalogPdfJobTable)
+        .where(eq(catalogPdfJobTable.id, chunkJobId))
+        .limit(1);
+      expect(createdChunk?.parentJobId).toBe(parentJobId);
+      await withinDeadline(extractionStarted.promise, RESPONSE_DEADLINE_MS, "Background chunk extraction start");
+    });
   });
 });
 
@@ -188,57 +312,88 @@ describe("POST /catalog-pdf — responds before extractPdfPages finishes", () =>
 // ─────────────────────────────────────────────────────────────────────────────
 
 describe("POST /catalog-pdf — responds before processPdfPages finishes", () => {
-  it("responds within 2 seconds even when extractCatalogPage never resolves", async () => {
+  it("passes the manual fallback choice to the initial job's page extractor", async () => {
     mockExtractPdfPages.mockResolvedValueOnce(ONE_FAKE_PAGE);
-    mockExtractCatalogPage.mockImplementation(() => new Promise(() => {}));
-
-    const start = Date.now();
+    mockExtractCatalogPage.mockResolvedValue({ entries: [], rawText: "" });
 
     const res = await supertest(app)
       .post("/api/admin/catalog-pdf")
       .set("Authorization", `Bearer ${adminToken}`)
+      .set("x-use-openai-fallback", "true")
       .send({ pdfBase64: FAKE_PDF_BASE64, vendor: VENDOR })
-      .timeout(RESPONSE_DEADLINE_MS + 500);
-
-    const elapsed = Date.now() - start;
-
-    expect(res.status).toBe(200);
-    expect(res.body).toHaveProperty("jobId");
-    expect(elapsed).toBeLessThan(RESPONSE_DEADLINE_MS);
-
+      .expect(200);
     seededJobIds.push(Number(res.body.jobId));
+    await awaitJobTermination(Number(res.body.jobId));
+    expect(mockExtractCatalogPage).toHaveBeenCalledWith(
+      ONE_FAKE_PAGE[0]!.text, ONE_FAKE_PAGE[0]!.images, VENDOR, true,
+    );
+  });
+
+  it("responds within 2 seconds even when extractCatalogPage never resolves", async () => {
+    mockExtractPdfPages.mockResolvedValueOnce(ONE_FAKE_PAGE);
+    const extraction = deferred<Awaited<ReturnType<typeof extractCatalogPage>>>();
+    const pageExtractionStarted = deferred<void>();
+    mockExtractCatalogPage.mockImplementation(() => {
+      pageExtractionStarted.resolve(undefined);
+      return extraction.promise;
+    });
+
+    await withDeferredWorker(() => extraction.resolve({ entries: [], rawText: "" }), async (trackJob, trackRequest) => {
+      const start = Date.now();
+      const responsePromise = supertest(app)
+        .post("/api/admin/catalog-pdf")
+        .set("Authorization", `Bearer ${adminToken}`)
+        .send({ pdfBase64: FAKE_PDF_BASE64, vendor: VENDOR })
+        .timeout(RESPONSE_DEADLINE_MS + 500);
+      trackRequest(responsePromise);
+      const res = await withinDeadline(responsePromise, RESPONSE_DEADLINE_MS, "Upload with stalled page extraction");
+      const elapsed = Date.now() - start;
+      const jobId = Number(res.body.jobId);
+      if (Number.isFinite(jobId)) {
+        seededJobIds.push(jobId);
+        trackJob(jobId);
+      }
+      expect(res.status).toBe(200);
+      expect(res.body.jobId).toBe(String(jobId));
+      expect(elapsed).toBeLessThan(RESPONSE_DEADLINE_MS);
+      await withinDeadline(pageExtractionStarted.promise, RESPONSE_DEADLINE_MS, "Background page extractor start");
+    });
   });
 
   it("job has status=processing immediately after the 200 response is received", async () => {
     mockExtractPdfPages.mockResolvedValueOnce(ONE_FAKE_PAGE);
-    let releaseProcessing: (() => void) | null = null;
-    mockExtractCatalogPage.mockImplementation(
-      () => new Promise<never>((_r) => { releaseProcessing = _r as () => void; }),
-    );
+    const processing = deferred<Awaited<ReturnType<typeof extractCatalogPage>>>();
+    const pageExtractionStarted = deferred<void>();
+    mockExtractCatalogPage.mockImplementation(() => {
+      pageExtractionStarted.resolve(undefined);
+      return processing.promise;
+    });
 
-    const res = await supertest(app)
-      .post("/api/admin/catalog-pdf")
-      .set("Authorization", `Bearer ${adminToken}`)
-      .send({ pdfBase64: FAKE_PDF_BASE64, vendor: VENDOR })
-      .expect(200)
-      .timeout(RESPONSE_DEADLINE_MS + 500);
+    await withDeferredWorker(() => processing.resolve({ entries: [], rawText: "" }), async (trackJob, trackRequest) => {
+      const responsePromise = supertest(app)
+        .post("/api/admin/catalog-pdf")
+        .set("Authorization", `Bearer ${adminToken}`)
+        .send({ pdfBase64: FAKE_PDF_BASE64, vendor: VENDOR })
+        .timeout(RESPONSE_DEADLINE_MS + 500);
+      trackRequest(responsePromise);
+      const res = await withinDeadline(responsePromise, RESPONSE_DEADLINE_MS, "Upload with stalled page processing");
+      const jobId = Number(res.body.jobId);
+      if (Number.isFinite(jobId)) {
+        seededJobIds.push(jobId);
+        trackJob(jobId);
+      }
+      expect(res.status).toBe(200);
+      expect(res.body.jobId).toBe(String(jobId));
 
-    const jobId = Number(res.body.jobId);
-    seededJobIds.push(jobId);
+      const [row] = await db
+        .select({ status: catalogPdfJobTable.status })
+        .from(catalogPdfJobTable)
+        .where(eq(catalogPdfJobTable.id, jobId))
+        .limit(1);
 
-    // Allow the background setImmediate to fire.
-    await new Promise((r) => setImmediate(r));
-    await new Promise((r) => setImmediate(r));
-
-    const [row] = await db
-      .select({ status: catalogPdfJobTable.status })
-      .from(catalogPdfJobTable)
-      .where(eq(catalogPdfJobTable.id, jobId))
-      .limit(1);
-
-    expect(row?.status).toBe("processing");
-
-    if (releaseProcessing) (releaseProcessing as () => void)();
+      expect(row?.status).toBe("processing");
+      await withinDeadline(pageExtractionStarted.promise, RESPONSE_DEADLINE_MS, "Background page extractor start");
+    });
   });
 });
 
@@ -251,6 +406,7 @@ describe("POST /catalog-pdf/:jobId/resume — responds immediately", () => {
     const [row] = await db
       .insert(catalogPdfJobTable)
       .values({
+        ownerClerkUserId: adminToken,
         vendor: VENDOR,
         filename: "bg-resume-test.pdf",
         status: "failed",
@@ -266,20 +422,29 @@ describe("POST /catalog-pdf/:jobId/resume — responds immediately", () => {
 
   it("responds within 2 seconds even when extractPdfPages never resolves", async () => {
     const jobId = await seedFailedJob();
-    mockExtractPdfPages.mockImplementation(() => new Promise(() => {}));
+    const extraction = deferred<Awaited<ReturnType<typeof extractPdfPages>>>();
+    const extractionStarted = deferred<void>();
+    mockExtractPdfPages.mockImplementation(() => {
+      extractionStarted.resolve(undefined);
+      return extraction.promise;
+    });
+    mockExtractCatalogPage.mockResolvedValue({ entries: [], rawText: "" });
 
-    const start = Date.now();
-
-    const res = await supertest(app)
-      .post(`/api/admin/catalog-pdf/${jobId}/resume`)
-      .set("Authorization", `Bearer ${adminToken}`)
-      .send({ pdfBase64: FAKE_PDF_BASE64 })
-      .timeout(RESPONSE_DEADLINE_MS + 500);
-
-    const elapsed = Date.now() - start;
-
-    expect(res.status).toBe(200);
-    expect(String(res.body.jobId)).toBe(String(jobId));
-    expect(elapsed).toBeLessThan(RESPONSE_DEADLINE_MS);
+    await withDeferredWorker(() => extraction.resolve(ONE_FAKE_PAGE), async (trackJob, trackRequest) => {
+      const start = Date.now();
+      const responsePromise = supertest(app)
+        .post(`/api/admin/catalog-pdf/${jobId}/resume`)
+        .set("Authorization", `Bearer ${adminToken}`)
+        .send({ pdfBase64: FAKE_PDF_BASE64 })
+        .timeout(RESPONSE_DEADLINE_MS + 500);
+      trackRequest(responsePromise);
+      const res = await withinDeadline(responsePromise, RESPONSE_DEADLINE_MS, "Catalog PDF resume");
+      const elapsed = Date.now() - start;
+      trackJob(jobId);
+      expect(res.status).toBe(200);
+      expect(res.body.jobId).toBe(String(jobId));
+      expect(elapsed).toBeLessThan(RESPONSE_DEADLINE_MS);
+      await withinDeadline(extractionStarted.promise, RESPONSE_DEADLINE_MS, "Background resume extraction start");
+    });
   });
 });

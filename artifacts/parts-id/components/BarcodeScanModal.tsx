@@ -95,15 +95,23 @@ export function BarcodeScanModal({ visible, onClose, onFound }: BarcodeScanModal
     clearPendingScan();
   }, [clearPendingScan]);
 
-  useEffect(() => {
+  const [previousVisible, setPreviousVisible] = useState(true);
+  if (previousVisible !== visible) {
+    setPreviousVisible(visible);
     if (!visible) {
-      clearAllTimers();
       setScanPhase("idle");
       setNotFoundCode(null);
       setShowAdminPicker(false);
       setAdminSuccessMsg(null);
       setAdminAssignError(null);
-      clearPendingScan();
+      setPendingCode(null);
+    }
+  }
+  useEffect(() => {
+    if (!visible) {
+      clearAllTimers();
+      pendingCommitRef.current = null;
+      pendingCodeRef.current = null;
     }
   }, [visible, clearPendingScan, clearAllTimers]);
 
@@ -497,7 +505,7 @@ const scanStyles = StyleSheet.create({
     minHeight: 180,
   },
   viewfinderOverlay: {
-    ...StyleSheet.absoluteFillObject,
+    ...StyleSheet.absoluteFill,
     alignItems: "center",
     justifyContent: "center",
   },
