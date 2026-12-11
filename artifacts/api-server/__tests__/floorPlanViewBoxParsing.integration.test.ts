@@ -77,12 +77,14 @@ import app from "../src/app";
 import { db, floorPlanMetaTable } from "@workspace/db";
 import { eq } from "drizzle-orm";
 import { acquireFloorPlanFixtureLock } from "./helpers/floorPlanFixtureLock";
+import { setTestEnv } from "./helpers/testEnv";
 
 // ── Test fixture constants ────────────────────────────────────────────────────
 const TEST_HASH = crypto.createHash("sha256").update(mockSingleQuoteSvg).digest("hex");
 const TEST_OBJECT_PATH = `/objects/jest-test/${mockFixtureInstance}/floor-plan/single-quote.svg`;
 const TILE_CACHE_DIR = path.join(os.tmpdir(), "floor-plan-tiles");
 let releaseFloorPlanFixtureLock: (() => Promise<void>) | undefined;
+let restoreTestEnv: (() => void) | undefined;
 
 // Tile-pyramid constants mirror routes/floorPlan.ts (TILE_PX=512, z0 => 1×1).
 const TILE_PX = 512;
@@ -117,12 +119,20 @@ async function cleanupTileCache() {
 beforeAll(async () => {
   releaseFloorPlanFixtureLock = await acquireFloorPlanFixtureLock();
   try {
+    restoreTestEnv = setTestEnv({
+      DEFAULT_OBJECT_STORAGE_BUCKET_ID: "jest-floor-plan-viewbox-bucket",
+    });
     // Ensure a clean cache miss so sharp() actually runs for this hash.
     await cleanupTileCache();
     await seedFloorPlan();
   } catch (error) {
-    await releaseFloorPlanFixtureLock();
-    releaseFloorPlanFixtureLock = undefined;
+    try {
+      await releaseFloorPlanFixtureLock();
+    } finally {
+      releaseFloorPlanFixtureLock = undefined;
+      restoreTestEnv?.();
+      restoreTestEnv = undefined;
+    }
     throw error;
   }
 }, 15_000);
@@ -132,8 +142,13 @@ afterAll(async () => {
     await cleanupFloorPlan();
     await cleanupTileCache();
   } finally {
-    await releaseFloorPlanFixtureLock?.();
-    releaseFloorPlanFixtureLock = undefined;
+    try {
+      await releaseFloorPlanFixtureLock?.();
+    } finally {
+      releaseFloorPlanFixtureLock = undefined;
+      restoreTestEnv?.();
+      restoreTestEnv = undefined;
+    }
   }
 }, 15_000);
 

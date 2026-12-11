@@ -104,7 +104,7 @@
 - [Public-head history evidence expires](public-head-history-evidence-expires.md) — a dated clean branch-head scan cannot clear newly added public heads; recheck every ref class at release time.
 - [Expo static web serializer artifacts](expo-static-web-serializer-artifacts.md) — detect web export artifacts by their static/js/web filename path when serializer platform metadata is unreliable.
 - [Node -e fixture arguments](node-e-fixtures.md) — inline Node child fixtures receive their first argument at process.argv[1], without a placeholder script filename.
-- [Floor-plan fixture isolation](floor-plan-fixture-isolation.md) — global latest-metadata suites need a shared advisory lock across setup, requests, and cleanup.
+- [Floor-plan fixture isolation](floor-plan-fixture-isolation.md) — serialize shared metadata/cache fixtures and set a deterministic bucket when tests expect stored SVGs.
 - [Dictionary deadline cleanup](dictionary-deadline-cleanup.md) — outer load deadlines must not outrun PostgreSQL transaction cancellation and client release.
 - [Focused Jest selector arguments](validation-step-command-parser.md) — pass the path separately after `--runTestsByPath`; verify the suite count because wrappers can mislabel an ignored selector.
 - [Jest 30 test-path option](jest30-test-path-option.md) — Jest 30 requires the plural `--testPathPatterns`; the singular flag fails before running tests.

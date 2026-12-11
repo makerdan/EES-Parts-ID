@@ -164,6 +164,8 @@ import app from "../src/app"
 ;
 import { acquireFloorPlanFixtureLock } from "./helpers/floorPlanFixtureLock"
 ;
+import { setTestEnv } from "./helpers/testEnv"
+;
 
 
 // ── Test fixture constants ────────────────────────────────────────────────────
@@ -178,6 +180,8 @@ const TEST_OBJECT_PATH = `/objects/jest-test/${mockFixtureInstance}/floor-plan/w
 const TILE_CACHE_DIR = path.join(os.tmpdir(), "floor-plan-tiles")
 ;
 let releaseFloorPlanFixtureLock: (() => Promise<void>) | undefined
+;
+let restoreTestEnv: (() => void) | undefined
 ;
 
 
@@ -234,6 +238,10 @@ describe("GET /api/floor-plan/tiles — floor plan present", () =>
     releaseFloorPlanFixtureLock = await acquireFloorPlanFixtureLock()
 ;
     try {
+      restoreTestEnv = setTestEnv({
+        DEFAULT_OBJECT_STORAGE_BUCKET_ID: "jest-floor-plan-tiles-bucket",
+      })
+;
       await cleanupTileCache()
 ;
       await seedFloorPlan()
@@ -242,6 +250,10 @@ describe("GET /api/floor-plan/tiles — floor plan present", () =>
       await releaseFloorPlanFixtureLock()
 ;
       releaseFloorPlanFixtureLock = undefined
+;
+      restoreTestEnv?.()
+;
+      restoreTestEnv = undefined
 ;
       throw error
 ;
@@ -262,7 +274,14 @@ describe("GET /api/floor-plan/tiles — floor plan present", () =>
       await cleanupTileCache()
 ;
     } finally {
-      await releaseFloorPlanFixtureLock?.()
+      try {
+        await releaseFloorPlanFixtureLock?.()
+      } finally {
+        restoreTestEnv?.()
+;
+        restoreTestEnv = undefined
+;
+      }
 ;
       releaseFloorPlanFixtureLock = undefined
 ;

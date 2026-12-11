@@ -3,7 +3,7 @@
 ## Scope and evidence
 
 **Collection date:** 2026-12-11
-**Repository revision:** `9ec051d72c30053e62c2231bd48088efe6c6f8d5`
+**Repository revision:** `c784ca1c7276d1da4eac0668b07d6b4c732e5d65`
 
 This report is a read-only parity analysis of the exact local revision above. The
 revision is the checkout analyzed **before this report's commit**, not the hash
@@ -26,7 +26,7 @@ The local command, workflow, and coverage mappings were rechecked on
 2026-12-11 against this revision. This is a fresh analysis, not a metadata-only
 relabel of the older report. The owner selected workspace `main` as the source
 of truth before reconciliation. The analyzed workspace revision is
-`0f6080597b534d1efd2f6f661c40372be1cdfd73`; published protected GitHub `main`
+`c784ca1c7276d1da4eac0668b07d6b4c732e5d65`; published protected GitHub `main`
 is `79865dba26bcb283726fcd46e364830c07f2e151`. The workspace source was rebased
 onto Replit's `main` at `0563e8b7`; that local rebase did not change protected
 GitHub `main` or rewrite its history. The current tracked source is being
@@ -248,7 +248,7 @@ heavy-only command. Adding remote coverage is outside this report.
 ## Failures and confidence
 
 The analyzed workspace revision has no Actions run: the exact-SHA query returned
-zero runs for `0f6080597b534d1efd2f6f661c40372be1cdfd73`. Do not treat this as a
+zero runs for `c784ca1c7276d1da4eac0668b07d6b4c732e5d65`. Do not treat this as a
 pass, a failed run, or evidence that GitHub has not activated the workflow.
 The latest read-only protection response confirms that `CI / required` is the
 strict required status on protected `main`; no workflow was dispatched or rerun.
@@ -287,17 +287,36 @@ failed at `validation-runtime-contract`: a clean GitHub checkout lacked the
 ignored `.local/tasks` directory that the fixture tried to write into. That
 fixture now creates its temporary directory.
 
-The exact run for PR head
-`50c1e2cd14f120e5f71b8b3c8d6239a82ef84a7b`,
-[48702015436](https://github.com/makerdan/EES-Parts-ID/actions/runs/48702015436),
-completed with failure at `failure-gate-package-sync`. The check found that the
-tracked Failure Gate archive did not include the current
-`scripts/lib/disposable-postgres.mjs`. After the run, the supported publisher
-refreshed the archive; the local Failure Gate contract and read-only package
-check passed. A normal PR update with that refreshed archive is prepared, but
-its exact-head result was not available at report collection. These are exact
-results for their respective PR commits, not for the analyzed workspace
-revision. No workflow was dispatched or rerun.
+PR #12's earlier head
+`f01c2c774c53f7ccfa85d420d1b0ff6fa154330f` failed at
+`validation-runtime-contract`, and head
+`50c1e2cd14f120e5f71b8b3c8d6239a82ef84a7b` failed at
+`failure-gate-package-sync`. The clean-checkout fixture and tracked Failure
+Gate archive were repaired before the next exact-head run.
+
+At report collection, draft PR #12 pointed at
+`d61ed9eab29c946377fe467f6ae36cddc7365d57`. Its exact run
+[48706000776](https://github.com/makerdan/EES-Parts-ID/actions/runs/48706000776)
+completed with failure at the API test leg. Four tests failed:
+
+- `floorPlanTiles.integration.test.ts` and
+  `floorPlanViewBoxParsing.integration.test.ts` received the bundled floor plan
+  instead of their database-backed SVG fixtures. The hosted environment has no
+  Replit object-storage bucket setting, so the API correctly selected its
+  bundled-SVG fallback. Both fixtures now set and restore a test bucket value.
+- `adminSnapshots.route.integration.test.ts` received HTTP 500 because its dry
+  run needs `SESSION_SECRET`, which is not supplied to GitHub Actions. The test
+  now sets and restores a synthetic session secret.
+- `pdfProcessorLimits.test.ts` reached the PDF.js fallback after native page
+  metadata tooling was unavailable or failed. The test now mocks both native
+  tool success and the fallback path, rather than relying on host Poppler.
+
+The workspace reproduced the floor-plan and snapshot failures with the hosted
+environment values removed. After the fixes, all four affected API suites
+passed locally with `CI=true` and those values unset: 4 suites and 65 tests.
+The fixes are in the analyzed workspace revision; no run for a normal PR update
+containing them existed at collection. These results are exact for their
+respective revisions. No workflow was dispatched or rerun.
 
 The GitHub push response also reported 74 Dependabot alerts on protected
 `main` (4 critical, 27 high, 30 moderate, 13 low). That alert count belongs to
@@ -335,14 +354,21 @@ the default branch and is not an audit result for this workspace revision.
 ## Gaps, risks, and next actions
 
 - **Exact workspace run — owner: CI maintainer.** The analyzed workspace
-  revision `0f6080597b534d1efd2f6f661c40372be1cdfd73` has no Actions run.
+  revision `c784ca1c7276d1da4eac0668b07d6b4c732e5d65` has no Actions run.
   Review the next normal PR update's exact-head run, attempt, jobs, and logs.
   Never dispatch or rerun a workflow to manufacture evidence.
-- **PR #12 validation failure — owner: CI maintainer.** The existing draft
-  had two exact-head failures: run `48700146180` exposed the clean-checkout
-  fixture directory issue, and run `48702015436` found a stale packaged
-  Failure Gate archive. Both causes have local fixes; inspect the next normal
+- **PR #12 validation — owner: CI maintainer.** The exact run on current head
+  `d61ed9eab29c946377fe467f6ae36cddc7365d57` failed in API tests. The hosted
+  environment differences are fixed in the workspace; inspect the next normal
   PR update's exact-head run before calling CI green.
+- **Scheduled audit — owner: repository maintainer.** The latest run on
+  protected `main` stopped before `pnpm audit` because its temporary exception
+  expired. The approved workspace snapshot already removes that exception and
+  runs the unignored low-level audit; a future scheduled run on the updated
+  protected branch is not yet available.
+- **Protected alignment — owner: repository maintainer.** PR #12 remains a
+  draft. Review it and decide whether to make it ready and merge after its
+  required exact-head check passes.
 - **Protected-main maintenance — owner: repository maintainer.** GitHub
   reports 74 default-branch Dependabot alerts. Inspect and prioritize the exact
   alert records separately; the workspace audit does not clear them.

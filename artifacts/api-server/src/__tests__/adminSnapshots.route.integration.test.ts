@@ -1,5 +1,6 @@
 import express from "express";
 import supertest from "supertest";
+import { setTestEnv } from "../../__tests__/helpers/testEnv";
 
 const mockListVerifiedInventorySnapshots = jest.fn();
 const mockReadVerifiedSnapshot = jest.fn();
@@ -83,6 +84,18 @@ app.use(express.json());
 app.use("/api/admin", adminSnapshotsRouter);
 
 describe("admin snapshot route bindings", () => {
+  let restoreTestEnv: (() => void) | undefined;
+
+  beforeAll(() => {
+    restoreTestEnv = setTestEnv({
+      SESSION_SECRET: "jest-admin-snapshot-session-secret",
+    });
+  });
+
+  afterAll(() => {
+    restoreTestEnv?.();
+  });
+
   beforeEach(() => {
     jest.clearAllMocks();
     mockInsertValues.mockResolvedValue(undefined);

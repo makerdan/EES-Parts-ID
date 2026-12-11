@@ -1,3 +1,7 @@
+jest.mock("child_process", () => ({
+  ...jest.requireActual("child_process"),
+  execFile: jest.fn(),
+}));
 jest.mock("pdfjs-dist/legacy/build/pdf.mjs", () => ({
   GlobalWorkerOptions: { workerSrc: "" },
   getDocument: jest.fn(),
@@ -5,26 +9,43 @@ jest.mock("pdfjs-dist/legacy/build/pdf.mjs", () => ({
 }));
 jest.mock("sharp", () => ({ default: jest.fn() }));
 
+import * as childProcess from "child_process";
 import * as pdfjs from "pdfjs-dist/legacy/build/pdf.mjs";
 import { PDFDocument } from "pdf-lib";
 
 import { extractPdfPages, extractRichText, MAX_CATALOG_PDF_PAGES } from "../utils/pdfProcessor";
 
 const getDocument = pdfjs.getDocument as jest.Mock;
+const mockExecFile = childProcess.execFile as unknown as jest.Mock;
 
 describe("catalog PDF extraction limits", () => {
-  beforeEach(() => getDocument.mockReset());
+  beforeEach(() => {
+    getDocument.mockReset();
+    mockExecFile.mockReset();
+  });
 
   it("rejects a large page count before loading any page or structure tree", async () => {
     const getPage = jest.fn();
     getDocument.mockReturnValue({ promise: Promise.resolve({ numPages: MAX_CATALOG_PDF_PAGES + 1, getPage }) });
+    mockExecFile.mockImplementation((
+      _file: unknown,
+      _args: unknown,
+      _options: unknown,
+      callback: (error: Error | null, result?: unknown) => void,
+    ) => callback(new Error("pdfinfo unavailable")));
     await expect(extractPdfPages(Buffer.from("not a PDF"))).rejects.toThrow("too many pages");
     expect(getPage).not.toHaveBeenCalled();
   });
 
-  it("checks real PDF metadata before starting full-page rendering", async () => {
+  it("rejects an oversized native page count before starting full-page rendering", async () => {
     const pdf = await PDFDocument.create();
     for (let i = 0; i <= MAX_CATALOG_PDF_PAGES; i++) pdf.addPage([100, 100]);
+    mockExecFile.mockImplementation((
+      _file: unknown,
+      _args: unknown,
+      _options: unknown,
+      callback: (error: Error | null, result?: unknown) => void,
+    ) => callback(null, { stdout: `Pages: ${MAX_CATALOG_PDF_PAGES + 1}`, stderr: "" }));
     await expect(extractPdfPages(Buffer.from(await pdf.save()))).rejects.toThrow("too many pages");
     expect(getDocument).not.toHaveBeenCalled();
   });
