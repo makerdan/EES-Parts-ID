@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { inspectAccountSkillMirror } from "./lib/account-skill-projection.mjs";
+import { inspectAccountSkillMirror } from "./lib/account-skill-mirror-status.mjs";
 
 const EXIT_CODES = {
   pass: 0,

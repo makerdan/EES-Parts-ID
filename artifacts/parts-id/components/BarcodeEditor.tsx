@@ -463,7 +463,7 @@ const styles = StyleSheet.create({
   // Scanner modal
   scanModal: { flex: 1, backgroundColor: "#000" },
   scanOverlay: {
-    ...StyleSheet.absoluteFillObject,
+    ...StyleSheet.absoluteFill,
     justifyContent: "space-between",
     paddingBottom: 48,
   },

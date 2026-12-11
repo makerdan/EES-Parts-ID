@@ -12,18 +12,18 @@ import {
 } from "../check-patched-dependencies.mjs";
 
 const at = String.fromCharCode(64);
-const imageSizeSpecifier = `image-size${at}2.0.2`;
+const imageSizeSpecifier = `image-size${at}2.0.4`;
 const imageSizePatchPath = `patches/${imageSizeSpecifier}.patch`;
 
 assert.deepEqual(parseExactPackageSpecifier(imageSizeSpecifier), {
   name: "image-size",
-  version: "2.0.2",
+  version: "2.0.4",
 });
 assert.deepEqual(parseExactPackageSpecifier("@scope/image-size@1.2.3-beta.1"), {
   name: "@scope/image-size",
   version: "1.2.3-beta.1",
 });
-assert.equal(parseExactPackageSpecifier("image-size@^2.0.2"), null);
+assert.equal(parseExactPackageSpecifier("image-size@^2.0.4"), null);
 assert.equal(parseExactPackageSpecifier("image-size"), null);
 
 const lockEntries = parsePatchedDependenciesLockfile(`
@@ -42,7 +42,7 @@ assert.deepEqual(lockEntries.get(imageSizeSpecifier), {
 const patch = readFileSync(resolve(imageSizePatchPath));
 assert.equal(
   sha256(patch),
-  "0e0dacbcc59dd86b9e840f5fd4a87111b3c8742b17ab1c957fc8027bb303fa5b",
+  "b04e947e9576d7f9579198ce474a0b5338132060485ae0f6870ab8ab718ef4f7",
 );
 assert.ok(patch.toString("utf8").endsWith("\n"), "tracked patch must preserve its final newline");
 

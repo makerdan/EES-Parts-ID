@@ -185,3 +185,80 @@ export function matrixToSvgString(matrix: AffineMatrix): string {
   const format = (value: number) => parseFloat(value.toFixed(6));
   return `matrix(${format(matrix.a)},${format(matrix.b)},${format(matrix.c)},${format(matrix.d)},${format(matrix.e)},${format(matrix.f)})`;
 }
+
+export interface ZonePlacementInput {
+  svg: string;
+  zones: ReadonlyArray<{ svgX: number; svgY: number; svgWidth: number; svgHeight: number }>;
+  anchors: ReadonlyArray<AnchorPoint>;
+  alignment: { translateX: number; translateY: number; scale: number };
+}
+
+export interface ZonePlacement {
+  matrix: AffineMatrix;
+  anchorsActive: boolean;
+  warning: string | null;
+  unsafe: boolean;
+}
+
+const IDENTITY: AffineMatrix = { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 };
+
+/** Pure render-time placement; never mutates zones or calibration records. */
+export function resolveZonePlacement({ svg, zones, anchors, alignment }: ZonePlacementInput): ZonePlacement {
+  const root = /<svg\b[^>]*>/i.exec(svg)?.[0] ?? "";
+  const frame = /viewBox\s*=\s*["']\s*([-\d.]+)[,\s]+([-\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)\s*["']/i.exec(root);
+  const width = frame ? Number(frame[3]) : NaN;
+  const height = frame ? Number(frame[4]) : NaN;
+  const align = Number.isFinite(alignment.scale) && alignment.scale >= 0.1 && alignment.scale <= 5 &&
+    Number.isFinite(alignment.translateX) && Number.isFinite(alignment.translateY) &&
+    Math.abs(alignment.translateX) <= 10000 && Math.abs(alignment.translateY) <= 10000
+    ? alignment : { translateX: 0, translateY: 0, scale: 1 };
+  const inner: AffineMatrix = { a: align.scale, b: 0, c: 0, d: align.scale, e: align.translateX, f: align.translateY };
+  const anchor = computeAnchorTransform([...anchors]);
+  const compose = (outer: AffineMatrix): AffineMatrix => ({
+    a: outer.a * inner.a, b: outer.b * inner.a, c: outer.c * inner.d, d: outer.d * inner.d,
+    e: outer.a * inner.e + outer.c * inner.f + outer.e,
+    f: outer.b * inner.e + outer.d * inner.f + outer.f,
+  });
+  // This *specific* corrected floor plan wraps the old 7329×4997 artwork in
+  // a scale group. Some saved zones still occupy that original drawing frame.
+  // Never infer a conversion merely from an arbitrary uploaded SVG's dimensions.
+  const legacy = /id\s*=\s*["']svg1["']/i.test(root)
+    ? /<g\s+transform\s*=\s*["']scale\(\s*(0\.49014270)\s+(0\.49174953)\s*\)["']/i.exec(svg.slice(root.length, root.length + 300))
+    : null;
+  const legacyMatrix: AffineMatrix | null = legacy
+    ? { a: Number(legacy[1]), b: 0, c: 0, d: Number(legacy[2]), e: 0, f: 0 }
+    : null;
+  const coverage = (matrix: AffineMatrix): number => {
+    if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0 || !zones.length) return 1;
+    return zones.filter(zone => {
+      const x = zone.svgX + zone.svgWidth / 2;
+      const y = zone.svgY + zone.svgHeight / 2;
+      const px = matrix.a * x + matrix.c * y + matrix.e;
+      const py = matrix.b * x + matrix.d * y + matrix.f;
+      return px >= 0 && px <= width && py >= 0 && py <= height;
+    }).length / zones.length;
+  };
+  const direct = compose(anchor ?? IDENTITY);
+  const legacyPlacement = legacyMatrix ? compose(legacyMatrix) : null;
+  if (legacyPlacement && zones.length >= 3 && coverage(direct) < 0.5 && coverage(legacyPlacement) >= 0.9) {
+    return {
+      matrix: legacyPlacement,
+      anchorsActive: false,
+      warning: anchors.length
+        ? "Saved anchors do not match this floor plan. Using the original drawing frame; review them in Anchor Calibration."
+        : "Using the original drawing frame. Add anchors in Anchor Calibration to confirm placement.",
+      unsafe: false,
+    };
+  }
+  const unsafe = zones.length >= 3 && coverage(direct) < 0.5;
+  return {
+    matrix: direct,
+    anchorsActive: anchor !== null && !unsafe,
+    warning: unsafe
+      ? "Zone placement cannot be verified against this floor plan. Review it in Anchor Calibration."
+      : anchors.length > 0 && anchor === null
+      ? "Saved anchors are incomplete or unusable. Using uncalibrated zone placement; review them in Anchor Calibration."
+      : null,
+    unsafe,
+  };
+}

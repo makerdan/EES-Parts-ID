@@ -26,6 +26,7 @@ import { useApp } from "@/contexts/AppContext";
 import { useColors } from "@/hooks/useColors";
 import { shouldRedirectNonAdmin } from "@/utils/adminGuard";
 import { API_BASE } from "@/utils/apiBase";
+import { DEFAULT_FETCH_TIMEOUT_MS, fetchWithAuth } from "@/utils/appAuth";
 import { useTrackScreen } from "@/utils/useTrackScreen";
 
 type AuditRow = {
@@ -186,16 +187,20 @@ export default function AdminAuditLogScreen() {
   const [loadMoreError, setLoadMoreError] = useState<string | null>(null);
   const nextCursorRef = useRef<number | null>(null);
   const hasMoreRef = useRef(true);
+  const [hasMore, setHasMore] = useState(true);
   const requestVersionRef = useRef(0);
   const fullPageRequestRef = useRef<number | null>(null);
   const activeLoadMoreRequestRef = useRef<number | null>(null);
   const nextLoadMoreRequestIdRef = useRef(0);
   const mountedRef = useRef(false);
   const adminAccessRef = useRef(false);
+  const expiredTokenRef = useRef<string | null>(null);
   const fullPageAbortControllerRef = useRef<AbortController | null>(null);
   const loadMoreAbortControllerRef = useRef<AbortController | null>(null);
 
-  adminAccessRef.current = !isLoading && isAdmin && Boolean(adminToken);
+  React.useLayoutEffect(() => {
+    adminAccessRef.current = !isLoading && isAdmin && Boolean(adminToken) && adminToken !== expiredTokenRef.current;
+  }, [adminToken, isAdmin, isLoading]);
 
   const cancelRequests = useCallback((resetUi = false) => {
     requestVersionRef.current += 1;
@@ -222,13 +227,19 @@ export default function AdminAuditLogScreen() {
     const url = beforeId !== null
       ? `${API_BASE}/admin/audit-log?limit=${PAGE_SIZE}&before_id=${beforeId}`
       : `${API_BASE}/admin/audit-log?limit=${PAGE_SIZE}`;
-    const res = await fetch(url, {
+    const res = await fetchWithAuth(url, {
       headers: { Authorization: `Bearer ${token}` },
       signal,
-    });
+    }, DEFAULT_FETCH_TIMEOUT_MS);
+    if (res.status === 401) {
+      expiredTokenRef.current = token;
+      adminAccessRef.current = false;
+      cancelRequests(true);
+      throw new Error("Session expired");
+    }
     if (!res.ok) throw new Error(`Server error ${res.status}`);
     return res.json() as Promise<AuditLogPage>;
-  }, []);
+  }, [cancelRequests]);
 
   const fetchLog = useCallback(async (isRefresh = false) => {
     if (!adminToken || !mountedRef.current || !adminAccessRef.current) return;
@@ -240,16 +251,10 @@ export default function AdminAuditLogScreen() {
     loadMoreAbortControllerRef.current = null;
     fullPageRequestRef.current = requestVersion;
     activeLoadMoreRequestRef.current = null;
-    setLoadingMore(false);
-    setLoadMoreError(null);
     const controller = new AbortController();
     fullPageAbortControllerRef.current = controller;
 
-    if (isRefresh) setRefreshing(true);
-    else setLoading(true);
-    setError(null);
-    try {
-      const page = await fetchPage(null, adminToken, controller.signal);
+    await Promise.resolve().then(() => fetchPage(null, adminToken, controller.signal)).then((page) => {
       if (
         requestVersion !== requestVersionRef.current ||
         controller.signal.aborted ||
@@ -259,7 +264,8 @@ export default function AdminAuditLogScreen() {
       setRows(mergeAuditRows([], page.rows));
       nextCursorRef.current = page.nextCursor;
       hasMoreRef.current = page.nextCursor !== null;
-    } catch (err) {
+      setHasMore(page.nextCursor !== null);
+    }).catch((err: unknown) => {
       if (
         requestVersion !== requestVersionRef.current ||
         controller.signal.aborted ||
@@ -269,7 +275,7 @@ export default function AdminAuditLogScreen() {
       ) return;
       if (err instanceof TypeError) reportNetworkFailure();
       setError(err instanceof Error ? err.message : "Failed to load audit log");
-    } finally {
+    }).finally(() => {
       if (
         requestVersion !== requestVersionRef.current ||
         fullPageAbortControllerRef.current !== controller ||
@@ -280,8 +286,16 @@ export default function AdminAuditLogScreen() {
       fullPageRequestRef.current = null;
       if (isRefresh) setRefreshing(false);
       else setLoading(false);
-    }
+    });
   }, [adminToken, fetchPage, reportNetworkFailure]);
+  const requestLog = (isRefresh = false) => {
+    setLoadingMore(false);
+    setLoadMoreError(null);
+    if (isRefresh) setRefreshing(true);
+    else setLoading(true);
+    setError(null);
+    void fetchLog(isRefresh);
+  };
 
   const loadMore = useCallback(async () => {
     if (
@@ -313,6 +327,7 @@ export default function AdminAuditLogScreen() {
       setRows((prev) => mergeAuditRows(prev, page.rows));
       nextCursorRef.current = page.nextCursor;
       hasMoreRef.current = page.nextCursor !== null;
+      setHasMore(page.nextCursor !== null);
     } catch (err) {
       if (
         requestVersion !== requestVersionRef.current ||
@@ -351,13 +366,24 @@ export default function AdminAuditLogScreen() {
     cancelRequests(!isLoading);
   }, [adminToken, cancelRequests, isAdmin, isLoading]);
 
+  const [logScope, setLogScope] = useState({ adminToken: null as string | null, isLoading: !isLoading, isAdmin });
+  if (logScope.adminToken !== adminToken || logScope.isLoading !== isLoading || logScope.isAdmin !== isAdmin) {
+    setLogScope({ adminToken, isLoading, isAdmin });
+    setRows([]);
+    setLoading(!isLoading && isAdmin && Boolean(adminToken));
+    setRefreshing(false);
+    setLoadingMore(false);
+    setLoadMoreError(null);
+    setError(null);
+    setHasMore(true);
+  }
   useEffect(() => {
     if (shouldRedirectNonAdmin(isLoading, isAdmin)) {
       router.replace("/(tabs)");
       return;
     }
     if (!isLoading && isAdmin) {
-      fetchLog();
+      void fetchLog();
     }
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isLoading, adminToken, isAdmin, fetchLog, router]);
@@ -389,7 +415,7 @@ export default function AdminAuditLogScreen() {
         <Text style={[styles.retryText, { color: colors.primary }]}>Retry</Text>
       </Pressable>
     </View>
-  ) : hasMoreRef.current && rows.length > 0 ? (
+  ) : hasMore && rows.length > 0 ? (
     <Pressable
       onPress={loadMore}
       style={[styles.loadMoreBtn, { borderColor: colors.border }]}
@@ -410,7 +436,7 @@ export default function AdminAuditLogScreen() {
         ⚠ {error}
       </Text>
       <Pressable
-        onPress={() => fetchLog(true)}
+        onPress={() => requestLog(true)}
         style={[styles.retryBtn, { borderColor: colors.border }]}
         accessibilityRole="button"
         accessibilityLabel="Retry refreshing audit log"
@@ -440,11 +466,11 @@ export default function AdminAuditLogScreen() {
         <View style={styles.headerCenter}>
           <Text style={[styles.headerTitle, { color: colors.foreground }]}>Audit Log</Text>
           <Text style={[styles.headerSub, { color: colors.mutedForeground }]}>
-            {rows.length} event{rows.length !== 1 ? "s" : ""}{hasMoreRef.current ? "+" : ""}
+            {rows.length} event{rows.length !== 1 ? "s" : ""}{hasMore ? "+" : ""}
           </Text>
         </View>
         <Pressable
-          onPress={() => fetchLog(hasLoadedRows)}
+          onPress={() => requestLog(hasLoadedRows)}
           style={styles.refreshBtn}
           accessibilityLabel={refreshing ? "Refreshing audit log" : "Refresh"}
           accessibilityHint="Reload audit events to include actions from other admin sessions"
@@ -484,7 +510,7 @@ export default function AdminAuditLogScreen() {
             ⚠ {error}
           </Text>
           <Pressable
-            onPress={() => fetchLog(false)}
+            onPress={() => requestLog(false)}
             style={[styles.retryBtn, { borderColor: colors.border }]}
             accessibilityRole="button"
             accessibilityLabel="Retry loading audit log"
@@ -505,14 +531,14 @@ export default function AdminAuditLogScreen() {
           refreshControl={
             <RefreshControl
               refreshing={refreshing}
-              onRefresh={() => fetchLog(true)}
+              onRefresh={() => requestLog(true)}
               tintColor={colors.primary}
               colors={[colors.primary]}
             />
           }
           renderItem={({ item }) => <AuditItem row={item} colors={colors} />}
-          ListHeaderComponent={ListHeader}
-          ListFooterComponent={ListFooter}
+          ListHeaderComponent={ListHeader ?? undefined}
+          ListFooterComponent={ListFooter ?? undefined}
           ListEmptyComponent={
             <View style={styles.centered}>
               <Text style={[styles.emptyText, { color: colors.mutedForeground }]}>

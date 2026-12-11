@@ -41,12 +41,19 @@ jobs:
       DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/testdb
       DATABASE_ENV: test
       CI: true
+      TEST_ALL_DIAGNOSTICS_ROOT: /tmp
     steps:
       - name: Checkout repository
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
+          ref: ${{ github.ref }}
           fetch-depth: 0
+          fetch-tags: true
           persist-credentials: false
+
+      - name: Fetch provider-retained pull-request refs
+        shell: bash
+        run: git fetch --no-tags origin '+refs/pull/*/head:refs/pull/*/head'
 
       - name: Set up repository toolchain
         uses: ./.github/actions/setup-node-pnpm
@@ -67,12 +74,41 @@ jobs:
         shell: bash
         run: psql "$DATABASE_URL" --set=ON_ERROR_STOP=1 --command="CREATE EXTENSION IF NOT EXISTS pg_trgm;"
 
+      - name: Provision immutable_array_to_string function
+        shell: bash
+        run: psql "$DATABASE_URL" --set=ON_ERROR_STOP=1 --file=lib/db/drizzle/immutable_array_to_string.sql
+
+      - name: Verify immutable_array_to_string function
+        shell: bash
+        run: |
+          signature="$(psql "$DATABASE_URL" --set=ON_ERROR_STOP=1 --no-align --tuples-only --command="SELECT to_regprocedure('immutable_array_to_string(text[],text)')::text;")"
+          if [[ "$signature" != "immutable_array_to_string(text[],text)" ]]; then
+            echo "Expected immutable_array_to_string(text[],text) but resolved '$signature'." >&2
+            exit 1
+          fi
+
       - name: Prepare isolated PostgreSQL schema
         shell: bash
         run: pnpm --filter @workspace/db run push-force
 
+      - name: Provision inventory_chip_text function
+        shell: bash
+        run: psql "$DATABASE_URL" --set=ON_ERROR_STOP=1 --file=lib/db/drizzle/inventory_chip_text.sql
+
+      - name: Verify inventory_chip_text function
+        shell: bash
+        run: |
+          signature="$(psql "$DATABASE_URL" --set=ON_ERROR_STOP=1 --no-align --tuples-only --command="SELECT to_regprocedure('inventory_chip_text(text,text,text,text[])')::text;")"
+          if [[ "$signature" != "inventory_chip_text(text,text,text,text[])" ]]; then
+            echo "Expected inventory_chip_text(text,text,text,text[]) but resolved '$signature'." >&2
+            exit 1
+          fi
+
       - name: Run the canonical standard-plus validation tier
         shell: bash
+        env:
+          BOUNDARY_REQUIRED_REF: ${{ github.ref }}
+          BOUNDARY_REQUIRED_COMMIT: ${{ github.sha }}
         run: pnpm run test-standard-plus
 
       - name: Report opt-in live Poe provider validation
@@ -88,9 +124,7 @@ jobs:
         with:
           name: ci-diagnostics-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
-            /tmp/jest-run-manifest.json
-            /tmp/jest-results-*.json
-            /tmp/test-timeout-report-*.txt
+            /tmp/test-all-diagnostics-*/*
             artifacts/api-server/coverage
             coverage
           if-no-files-found: ignore

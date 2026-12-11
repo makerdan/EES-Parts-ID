@@ -1,7 +1,7 @@
 import { Feather } from "@expo/vector-icons";
 import type { InventoryItem } from "@workspace/api-client-react";
 import * as FileSystem from "expo-file-system/legacy";
-import React, { useEffect, useState } from "react";
+import React, { useState } from "react";
 import {
   ActivityIndicator,
   Alert,
@@ -19,16 +19,25 @@ import { PartPhotoPicker } from "@/components/PartPhotoPicker";
 import { useApp } from "@/contexts/AppContext";
 import { useColors } from "@/hooks/useColors";
 import { API_BASE } from "@/utils/apiBase";
+import {
+  DIMENSION_INPUT_ERROR,
+  validateDimensionInputs,
+} from "@/utils/dimensionValidation";
 
 function fmtDim(v: number | null | undefined): string {
   if (v == null) return "";
   return String(v);
 }
 
-function parseDimField(s: string): number | null {
-  const n = parseFloat(s);
-  return isNaN(n) || n < 0 ? null : Math.round(n * 10) / 10;
-}
+type PhotoSlot = 1 | 2 | 3 | 4 | 5;
+
+const PHOTO_SLOT_LABELS: Record<PhotoSlot, string> = {
+  1: "Box / Label",
+  2: "Detail / Wire Frame",
+  3: "Detail 2",
+  4: "Box / Label 2",
+  5: "Box / Label 3",
+};
 
 export interface AddPartFormProps {
   adminToken: string | null;
@@ -52,23 +61,31 @@ export function AddPartForm({ adminToken, onSuccess, initialDimensions }: AddPar
   }, []);
   const [fieldErrors, setFieldErrors] = useState<{ catalog?: string; vendor?: string; bin?: string }>({});
   const [createdItem, setCreatedItem] = useState<InventoryItem | null>(null);
-  const [photoUri, setPhotoUri] = useState<string | null>(null);
-  const [photoUri2, setPhotoUri2] = useState<string | null>(null);
+  const [photoUris, setPhotoUris] = useState<Partial<Record<PhotoSlot, string>>>({});
 
   // Dimensions
-  const [dimLength, setDimLength] = useState("");
-  const [dimWidth, setDimWidth] = useState("");
-  const [dimHeight, setDimHeight] = useState("");
-  const [dimDiameter, setDimDiameter] = useState("");
+  const [dimLength, setDimLength] = useState(() => fmtDim(initialDimensions?.length));
+  const [dimWidth, setDimWidth] = useState(() => fmtDim(initialDimensions?.width));
+  const [dimHeight, setDimHeight] = useState(() => fmtDim(initialDimensions?.height));
+  const [dimDiameter, setDimDiameter] = useState(() => fmtDim(initialDimensions?.diameter));
   const [measureOpen, setMeasureOpen] = useState(false);
+  const dimensionValidation = validateDimensionInputs({
+    length: dimLength,
+    width: dimWidth,
+    height: dimHeight,
+    diameter: dimDiameter,
+  });
 
-  useEffect(() => {
-    if (!initialDimensions) return;
-    setDimLength(fmtDim(initialDimensions.length));
-    setDimWidth(fmtDim(initialDimensions.width));
-    setDimHeight(fmtDim(initialDimensions.height));
-    setDimDiameter(fmtDim(initialDimensions.diameter));
-  }, [initialDimensions]);
+  const [previousDimensions, setPreviousDimensions] = useState(initialDimensions);
+  if (previousDimensions !== initialDimensions) {
+    setPreviousDimensions(initialDimensions);
+    if (initialDimensions) {
+      setDimLength(fmtDim(initialDimensions.length));
+      setDimWidth(fmtDim(initialDimensions.width));
+      setDimHeight(fmtDim(initialDimensions.height));
+      setDimDiameter(fmtDim(initialDimensions.diameter));
+    }
+  }
 
   const reset = () => {
     setCatalog("");
@@ -81,8 +98,7 @@ export function AddPartForm({ adminToken, onSuccess, initialDimensions }: AddPar
     setDimWidth("");
     setDimHeight("");
     setDimDiameter("");
-    setPhotoUri(null);
-    setPhotoUri2(null);
+    setPhotoUris({});
   };
 
   const validate = () => {
@@ -91,7 +107,7 @@ export function AddPartForm({ adminToken, onSuccess, initialDimensions }: AddPar
     if (!vendor.trim()) errs.vendor = "Vendor code is required";
     if (!binLocation.trim()) errs.bin = "Bin location is required";
     setFieldErrors(errs);
-    return Object.keys(errs).length === 0;
+    return Object.keys(errs).length === 0 && dimensionValidation.valid;
   };
 
   const handleMeasureConfirm = (dims: PartDimensions) => {
@@ -102,7 +118,7 @@ export function AddPartForm({ adminToken, onSuccess, initialDimensions }: AddPar
     setDimDiameter(fmtDim(dims.diameter));
   };
 
-  const uploadPhoto = async (itemId: number, uri: string, slot: 1 | 2) => {
+  const uploadPhoto = async (itemId: number, uri: string, slot: PhotoSlot) => {
     try {
       const base64 = await FileSystem.readAsStringAsync(uri, { encoding: "base64" });
       const res = await fetch(`${API_BASE}/inventory/${itemId}/photo`, {
@@ -127,6 +143,7 @@ export function AddPartForm({ adminToken, onSuccess, initialDimensions }: AddPar
     if (loading) return;
     setError(null);
     if (!validate()) return;
+    if (!dimensionValidation.valid) return;
     if (!adminToken) {
       setError("Admin session not found. Please unlock admin access first.");
       return;
@@ -171,7 +188,8 @@ export function AddPartForm({ adminToken, onSuccess, initialDimensions }: AddPar
       // If dimensions were entered, persist them in a second call.
       // If the PATCH fails, roll back by deleting the just-created part so we
       // never leave a dimension-less orphan in the database.
-      const hasDims = dimLength || dimWidth || dimHeight || dimDiameter;
+      const hasDims = [dimLength, dimWidth, dimHeight, dimDiameter]
+        .some((value) => value.trim() !== "");
       if (hasDims) {
         const dimRes = await fetch(`${API_BASE}/inventory/${newItem.id}/dimensions`, {
           method: "PATCH",
@@ -179,38 +197,31 @@ export function AddPartForm({ adminToken, onSuccess, initialDimensions }: AddPar
             "Content-Type": "application/json",
             Authorization: `Bearer ${adminToken}`,
           },
-          body: JSON.stringify({
-            length: parseDimField(dimLength),
-            width: parseDimField(dimWidth),
-            height: parseDimField(dimHeight),
-            diameter: parseDimField(dimDiameter),
-          }),
+          body: JSON.stringify(dimensionValidation.values),
         });
         if (!dimRes.ok) {
           const dimErr = await dimRes.json().catch(() => ({})) as { error?: string };
-          // Roll back: delete the created part to avoid leaving an orphan without dimensions.
+          let rolledBack = false;
           try {
-            await fetch(`${API_BASE}/inventory/${newItem.id}`, {
+            const deleteRes = await fetch(`${API_BASE}/inventory/${newItem.id}`, {
               method: "DELETE",
               headers: { Authorization: `Bearer ${adminToken}` },
             });
+            rolledBack = deleteRes.ok;
           } catch {
-            // Best-effort cleanup — ignore if it also fails.
+            // The part may still exist; do not advise creating another one.
           }
           if (!isMountedRef.current) return;
-          setError(dimErr.error ?? "Could not save dimensions. The part was not created. Please try again.");
+          setError(rolledBack
+            ? "Could not save dimensions. The part was not created. Please try again."
+            : `Could not save dimensions${dimErr.error ? ` (${dimErr.error})` : ""}. The part was created, but cleanup failed. Check the inventory before trying to add it again.`);
           return;
         }
       }
 
       // Upload photos for each slot that has a URI. Failures are non-fatal.
-      const photoUploads: Array<() => Promise<void>> = [];
-      if (photoUri) {
-        photoUploads.push(() => uploadPhoto(newItem.id, photoUri, 1));
-      }
-      if (photoUri2) {
-        photoUploads.push(() => uploadPhoto(newItem.id, photoUri2, 2));
-      }
+      const photoUploads = (Object.entries(photoUris) as Array<[string, string]>)
+        .map(([slot, uri]) => () => uploadPhoto(newItem.id, uri, Number(slot) as PhotoSlot));
 
       if (photoUploads.length > 0) {
         const results = await Promise.allSettled(photoUploads.map(fn => fn()));
@@ -324,8 +335,20 @@ export function AddPartForm({ adminToken, onSuccess, initialDimensions }: AddPar
         <View style={apfStyles.fieldGroup}>
           <Text style={[apfStyles.label, { color: colors.foreground }]}>Photos — optional</Text>
           <View style={apfStyles.photoSlots}>
-            <PartPhotoPicker slot={1} label="Box / Label" value={photoUri} onChange={setPhotoUri} />
-            <PartPhotoPicker slot={2} label="Detail / Wire Frame" value={photoUri2} onChange={setPhotoUri2} />
+            {([1, 2, 3, 4, 5] as const).map((slot) => (
+              <PartPhotoPicker
+                key={slot}
+                slot={slot}
+                label={PHOTO_SLOT_LABELS[slot]}
+                value={photoUris[slot] ?? null}
+                onChange={(uri) => setPhotoUris((current) => {
+                  const next = { ...current };
+                  if (uri) next[slot] = uri;
+                  else delete next[slot];
+                  return next;
+                })}
+              />
+            ))}
           </View>
         </View>
 
@@ -347,48 +370,57 @@ export function AddPartForm({ adminToken, onSuccess, initialDimensions }: AddPar
             <View style={apfStyles.dimHalf}>
               <Text style={[apfStyles.dimFieldLabel, { color: colors.mutedForeground }]}>Length</Text>
               <KeyboardDoneInput
-                style={[apfStyles.dimInput, { backgroundColor: colors.muted, borderColor: colors.border, color: colors.foreground }]}
+                accessibilityLabel="Length"
+                style={[apfStyles.dimInput, { backgroundColor: colors.muted, borderColor: !dimensionValidation.valid && dimensionValidation.invalidFields.includes("length") ? colors.destructive : colors.border, color: colors.foreground }]}
                 placeholder="–"
                 placeholderTextColor={colors.mutedForeground}
                 value={dimLength}
-                onChangeText={v => setDimLength(v.replace(/[^0-9.]/g, ""))}
+                onChangeText={setDimLength}
                 keyboardType="numeric"
               />
             </View>
             <View style={apfStyles.dimHalf}>
               <Text style={[apfStyles.dimFieldLabel, { color: colors.mutedForeground }]}>Width</Text>
               <KeyboardDoneInput
-                style={[apfStyles.dimInput, { backgroundColor: colors.muted, borderColor: colors.border, color: colors.foreground }]}
+                accessibilityLabel="Width"
+                style={[apfStyles.dimInput, { backgroundColor: colors.muted, borderColor: !dimensionValidation.valid && dimensionValidation.invalidFields.includes("width") ? colors.destructive : colors.border, color: colors.foreground }]}
                 placeholder="–"
                 placeholderTextColor={colors.mutedForeground}
                 value={dimWidth}
-                onChangeText={v => setDimWidth(v.replace(/[^0-9.]/g, ""))}
+                onChangeText={setDimWidth}
                 keyboardType="numeric"
               />
             </View>
             <View style={apfStyles.dimHalf}>
               <Text style={[apfStyles.dimFieldLabel, { color: colors.mutedForeground }]}>Height</Text>
               <KeyboardDoneInput
-                style={[apfStyles.dimInput, { backgroundColor: colors.muted, borderColor: colors.border, color: colors.foreground }]}
+                accessibilityLabel="Height"
+                style={[apfStyles.dimInput, { backgroundColor: colors.muted, borderColor: !dimensionValidation.valid && dimensionValidation.invalidFields.includes("height") ? colors.destructive : colors.border, color: colors.foreground }]}
                 placeholder="–"
                 placeholderTextColor={colors.mutedForeground}
                 value={dimHeight}
-                onChangeText={v => setDimHeight(v.replace(/[^0-9.]/g, ""))}
+                onChangeText={setDimHeight}
                 keyboardType="numeric"
               />
             </View>
             <View style={apfStyles.dimHalf}>
               <Text style={[apfStyles.dimFieldLabel, { color: colors.mutedForeground }]}>Diameter</Text>
               <KeyboardDoneInput
-                style={[apfStyles.dimInput, { backgroundColor: colors.muted, borderColor: colors.border, color: colors.foreground }]}
+                accessibilityLabel="Diameter"
+                style={[apfStyles.dimInput, { backgroundColor: colors.muted, borderColor: !dimensionValidation.valid && dimensionValidation.invalidFields.includes("diameter") ? colors.destructive : colors.border, color: colors.foreground }]}
                 placeholder="–"
                 placeholderTextColor={colors.mutedForeground}
                 value={dimDiameter}
-                onChangeText={v => setDimDiameter(v.replace(/[^0-9.]/g, ""))}
+                onChangeText={setDimDiameter}
                 keyboardType="numeric"
               />
             </View>
           </View>
+          {!dimensionValidation.valid ? (
+            <Text accessibilityRole="alert" style={[apfStyles.fieldError, { color: colors.destructive }]}>
+              {DIMENSION_INPUT_ERROR}
+            </Text>
+          ) : null}
           {(dimLength || dimWidth || dimHeight || dimDiameter) ? (
             <Text style={[apfStyles.dimSummary, { color: colors.primary }]}>
               {[
@@ -419,7 +451,7 @@ export function AddPartForm({ adminToken, onSuccess, initialDimensions }: AddPar
         )}
       </Pressable>
 
-      {/* Measure modal — iOS only (LiDAR or AI Vision estimate) */}
+      {/* Measure modal — AI Vision estimate */}
       {Platform.OS === "ios" ? (
         <MeasurePartScreen
           visible={measureOpen}

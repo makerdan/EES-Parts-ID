@@ -30,20 +30,30 @@ jest.mock("expo-file-system/legacy", () => ({
 const mockPhotoCbs: {
   slot1?: ((uri: string | null) => void) | undefined;
   slot2?: ((uri: string | null) => void) | undefined;
+  slot3?: ((uri: string | null) => void) | undefined;
+  slot4?: ((uri: string | null) => void) | undefined;
+  slot5?: ((uri: string | null) => void) | undefined;
 } = {};
+const mockPhotoOrder: Array<{ slot: number; label: string }> = [];
+const mockPhotoValues = new Map<number, string | null>();
 
 jest.mock("@/components/PartPhotoPicker", () => ({
   PartPhotoPicker: ({
     onChange,
     slot,
+    label,
+    value,
   }: {
     onChange: (uri: string | null) => void;
     slot?: number;
+    label?: string;
+    value: string | null;
   }) => {
-    if (slot === 2) {
-      mockPhotoCbs.slot2 = onChange;
-    } else {
-      mockPhotoCbs.slot1 = onChange;
+    if (slot === 1) mockPhotoOrder.length = 0;
+    if (slot) {
+      mockPhotoOrder.push({ slot, label: label ?? "" });
+      mockPhotoValues.set(slot, value);
+      mockPhotoCbs[`slot${slot}` as keyof typeof mockPhotoCbs] = onChange;
     }
     return null;
   },
@@ -65,6 +75,7 @@ jest.mock("@/contexts/AppContext", () => ({
 // ─── expo-router mock ─────────────────────────────────────────────────────────
 
 jest.mock("expo-router", () => ({
+  usePreventRemove: () => () => {},
   useRouter:            jest.fn(() => ({ replace: jest.fn(), back: jest.fn() })),
   useLocalSearchParams: jest.fn(() => ({})),
   useFocusEffect:       jest.fn(),
@@ -81,11 +92,8 @@ jest.mock("expo-camera", () => ({
   useCameraPermissions: jest.fn(() => [{ granted: false }, jest.fn()]),
 }));
 
-jest.mock("lidar-measure", () => ({
-  isLiDARSupported: jest.fn(() => false),
-}));
-
 jest.mock("@workspace/api-client-react", () => ({
+  ...jest.requireActual("@workspace/api-client-react"),
   useUpdateItemBins:        jest.fn(() => ({ mutateAsync: jest.fn().mockResolvedValue(undefined) })),
   useUpdateItemBarcodes:    jest.fn(() => ({ mutateAsync: jest.fn().mockResolvedValue(undefined) })),
   useUpdateItemKeywords:    jest.fn(() => ({ mutateAsync: jest.fn().mockResolvedValue(undefined) })),
@@ -210,6 +218,9 @@ function makeItem(overrides: Partial<InventoryItem> = {}): InventoryItem {
     aiKeywords: [],
     imageUrl: null,
     imageUrl2: null,
+    imageUrl3: null,
+    imageUrl4: null,
+    imageUrl5: null,
     ...overrides,
   } as unknown as InventoryItem;
 }
@@ -219,8 +230,6 @@ function makeAppContext(overrides: Record<string, unknown> = {}) {
     isLoading:           true,   // keeps shouldRedirectNonAdmin guard silent
     isAdmin:             true,
     adminToken:          "test-admin-token",
-    pendingLidarDims:    null,
-    setPendingLidarDims: jest.fn(),
     settings:            {},
     logout:              jest.fn(),
     ...overrides,
@@ -256,6 +265,11 @@ afterEach(async () => {
   jest.clearAllMocks();
   mockPhotoCbs.slot1 = undefined;
   mockPhotoCbs.slot2 = undefined;
+  mockPhotoCbs.slot3 = undefined;
+  mockPhotoCbs.slot4 = undefined;
+  mockPhotoCbs.slot5 = undefined;
+  mockPhotoOrder.length = 0;
+  mockPhotoValues.clear();
   // Restore safe defaults after clearAllMocks.
   mockFetch.mockResolvedValue({
     ok: true,
@@ -418,6 +432,65 @@ describe("EditItemScreen – PATCH /photo non-ok response surfaces as error bann
 // =============================================================================
 
 describe("EditItemScreen – successful photo upload calls PATCH /photo with imageBase64", () => {
+  it("shows five slots in the required order and retains every slot after save and reload", async () => {
+    const savedPhotos = {
+      imageUrl: "https://example.com/photo-1.jpg",
+      imageUrl2: "https://example.com/photo-2.jpg",
+      imageUrl3: "https://example.com/photo-3.jpg",
+      imageUrl4: "https://example.com/photo-4.jpg",
+      imageUrl5: "https://example.com/photo-5.jpg",
+    };
+    mockFetch.mockResolvedValue({
+      ok: true,
+      json: jest.fn().mockResolvedValue(savedPhotos),
+    });
+    const { useLocalSearchParams } = require("expo-router") as {
+      useLocalSearchParams: jest.Mock;
+    };
+    useLocalSearchParams.mockReturnValue({ item: JSON.stringify(makeItem()) });
+
+    const EditItemScreen = getEditItemScreen();
+    let result = await render(<EditItemScreen />);
+    activeTree = result;
+    expect(mockPhotoOrder).toEqual([
+      { slot: 1, label: "Photo" },
+      { slot: 2, label: "Detail 1" },
+      { slot: 3, label: "Detail 2" },
+      { slot: 4, label: "Box / Label 1" },
+      { slot: 5, label: "Box / Label 2" },
+    ]);
+
+    await act(async () => {
+      for (const slot of [1, 2, 3, 4, 5]) {
+        mockPhotoCbs[`slot${slot}` as keyof typeof mockPhotoCbs]!("file:///new/photo-" + slot + ".jpg");
+      }
+    });
+    const saveBtn = findPressable(result.root!, "Save Details");
+    expect(saveBtn).not.toBeNull();
+    await act(async () => { fireEvent.press(saveBtn!); });
+    await flushPromises();
+
+    const uploadedSlots = mockFetch.mock.calls
+      .map((call: [string, RequestInit]) => JSON.parse(String(call[1]?.body)).slot as number)
+      .sort((a: number, b: number) => a - b);
+    expect(uploadedSlots).toEqual([1, 2, 3, 4, 5]);
+
+    await result.unmount();
+    activeTree = null;
+    useLocalSearchParams.mockReturnValue({
+      item: JSON.stringify(makeItem(savedPhotos)),
+    });
+    result = await render(<EditItemScreen />);
+    activeTree = result;
+    expect([...mockPhotoValues.entries()]).toEqual([
+      [1, savedPhotos.imageUrl],
+      [2, savedPhotos.imageUrl2],
+      [3, savedPhotos.imageUrl3],
+      [4, savedPhotos.imageUrl4],
+      [5, savedPhotos.imageUrl5],
+    ]);
+  });
+
   it("calls fetch with imageBase64 body and slot=1 when slot-1 photo is changed", async () => {
     const fakeBase64 = "ZmFrZWJhc2U2NA==";
     mockReadAsStringAsync.mockResolvedValue(fakeBase64);

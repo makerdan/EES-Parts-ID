@@ -15,6 +15,10 @@ import type { RenderResult } from "@testing-library/react-native";
 import type { TestInstance } from "test-renderer";
 import type { InventoryItem } from "@workspace/api-client-react";
 
+const mockScrollToIndex = jest.fn();
+const mockScrollToOffset = jest.fn();
+const mockScrollToEnd = jest.fn();
+
 // Keep this suite focused on BrowseByAisle instead of pulling in the rest of
 // the app's native component graph.
 jest.mock("react-native", () => {
@@ -42,7 +46,7 @@ jest.mock("react-native", () => {
     BackHandler: {
       addEventListener: jest.fn(() => ({ remove: jest.fn() })),
     },
-    FlatList: function FlatList({
+    FlatList: R.forwardRef(function FlatList({
       data,
       renderItem,
       keyExtractor,
@@ -56,7 +60,12 @@ jest.mock("react-native", () => {
       ListHeaderComponent?: React.ReactNode;
       ListFooterComponent?: React.ReactNode;
       refreshControl?: React.ReactNode;
-    }) {
+    }, ref: React.ForwardedRef<unknown>) {
+      R.useImperativeHandle(ref, () => ({
+        scrollToIndex: mockScrollToIndex,
+        scrollToOffset: mockScrollToOffset,
+        scrollToEnd: mockScrollToEnd,
+      }));
       const children = [
         refreshControl,
         typeof ListHeaderComponent === "function"
@@ -73,7 +82,7 @@ jest.mock("react-native", () => {
           : ListFooterComponent,
       ];
       return R.createElement("rn-flat-list", null, ...children);
-    },
+    }),
     PanResponder: {
       create: () => ({ panHandlers: {} }),
     },
@@ -92,7 +101,9 @@ jest.mock("react-native", () => {
 
 jest.mock("@expo/vector-icons", () => ({ Feather: () => null }));
 jest.mock("expo-router", () => ({ router: { push: jest.fn() } }));
-jest.mock("@/components/AddPartModal", () => ({ AddPartModal: () => null }));
+jest.mock("@/components/AddPartModal", () => ({
+  AddPartModal: jest.fn(() => null),
+}));
 jest.mock("@/components/ResultCard", () => ({ ResultCard: () => null }));
 jest.mock("@/hooks/useColors", () => ({
   useColors: () => ({
@@ -106,10 +117,12 @@ jest.mock("@/hooks/useColors", () => ({
     mutedForeground: "#888",
     success: "#10b981",
     destructive: "#ef4444",
+    warning: "#f59e0b",
   }),
 }));
 
 import { BrowseByAisle } from "../BrowseByAisle";
+import { AddPartModal } from "@/components/AddPartModal";
 
 const inventory = [{
   id: 1,
@@ -129,6 +142,12 @@ function findByType(root: Root, type: string): TestInstance {
   const match = root.queryAll((node: TestInstance) => node.type === type, { includeSelf: true })[0];
   if (!match) throw new Error(`Expected ${type} in rendered tree`);
   return match;
+}
+
+function textContent(node: TestInstance): string {
+  return node.children.map((child) =>
+    typeof child === "string" ? child : textContent(child as TestInstance),
+  ).join("");
 }
 
 function findPressableWithText(root: Root, text: string): TestInstance {
@@ -178,6 +197,9 @@ describe("BrowseByAisle — callbacks cannot update after close", () => {
 
   beforeEach(() => {
     jest.useFakeTimers();
+    mockScrollToIndex.mockClear();
+    mockScrollToOffset.mockClear();
+    mockScrollToEnd.mockClear();
   });
 
   afterEach(async () => {
@@ -257,5 +279,189 @@ describe("BrowseByAisle — callbacks cannot update after close", () => {
     expect(clearTimeoutSpy).toHaveBeenCalledWith(highlightTimer);
     clearTimeoutSpy.mockRestore();
     setTimeoutSpy.mockRestore();
+  });
+
+  it("announces aisle and section navigation, including disabled boundaries", async () => {
+    const onRefresh = jest.fn().mockResolvedValue(undefined);
+    const onClose = jest.fn();
+    await act(async () => {
+      tree = await render(<BrowseHarness onRefresh={onRefresh} onClose={onClose} />);
+    });
+
+    const root = tree!.root!;
+    const aisleRow = root.queryAll(
+      node => node.type === "rn-pressable" &&
+        node.props.accessibilityLabel === "Aisle 01, 1 part, 1 section",
+      { includeSelf: true },
+    )[0];
+    expect(aisleRow).toBeDefined();
+    expect(aisleRow!.props.accessibilityRole).toBe("button");
+    await act(async () => { aisleRow!.props.onPress(); });
+
+    const sectionRow = tree!.root!.queryAll(
+      node => node.type === "rn-pressable" &&
+        node.props.accessibilityLabel === "Section 02, 1 part, 1 shelf row",
+      { includeSelf: true },
+    )[0];
+    expect(sectionRow).toBeDefined();
+    await act(async () => { sectionRow!.props.onPress(); });
+
+    const previousSection = tree!.root!.queryAll(
+      node => node.props.accessibilityLabel === "No previous section",
+      { includeSelf: true },
+    )[0];
+    const nextSection = tree!.root!.queryAll(
+      node => node.props.accessibilityLabel === "No next section",
+      { includeSelf: true },
+    )[0];
+    expect(previousSection!.props.accessibilityRole).toBe("button");
+    expect(previousSection!.props.disabled).toBe(true);
+    expect(previousSection!.props.accessibilityState).toEqual({ disabled: true });
+    expect(nextSection!.props.disabled).toBe(true);
+    expect(nextSection!.props.accessibilityState).toEqual({ disabled: true });
+  });
+
+  it("keeps admin section add and navigation actions separate", async () => {
+    const onRefresh = jest.fn().mockResolvedValue(undefined);
+    const onClose = jest.fn();
+    await act(async () => {
+      tree = await render(
+        <BrowseByAisle
+          inventory={inventory}
+          isSyncing={false}
+          shelfViewEnabled={false}
+          isAdmin
+          onRefresh={onRefresh}
+          onClose={onClose}
+        />,
+      );
+    });
+
+    await act(async () => {
+      const aisleRow = tree!.root!.queryAll(
+        node => node.type === "rn-pressable" &&
+          node.props.accessibilityLabel === "Aisle 01, 1 part, 1 section",
+        { includeSelf: true },
+      )[0];
+      aisleRow!.props.onPress();
+    });
+
+    const root = tree!.root!;
+    const sectionRow = root.queryAll(
+      node => node.type === "rn-pressable" &&
+        node.props.accessibilityLabel === "Section 02, 1 part, 1 shelf row",
+      { includeSelf: true },
+    )[0];
+    expect(sectionRow).toBeDefined();
+    expect(sectionRow!.props.accessibilityRole).toBe("button");
+    expect(
+      sectionRow!.queryAll(
+        node => node.type === "rn-pressable",
+        { includeSelf: true },
+      ),
+    ).toHaveLength(1);
+
+    const addHere = root.queryAll(
+      node => node.type === "rn-pressable" &&
+        node.props.accessibilityLabel === "Add a part to Section 02",
+      { includeSelf: true },
+    )[0];
+    expect(addHere).toBeDefined();
+    expect(addHere!.props.accessibilityRole).toBe("button");
+    await act(async () => { addHere!.props.onPress(); });
+
+    const addPartModalProps = (AddPartModal as jest.Mock).mock.calls.slice(-1)[0]?.[0];
+    expect(addPartModalProps.visible).toBe(true);
+    expect(addPartModalProps.defaultBin).toBe("01-02");
+
+    const navigation = tree!.root!.queryAll(
+      node => node.type === "rn-pressable" &&
+        node.props.accessibilityLabel === "Section 02, 1 part, 1 shelf row",
+      { includeSelf: true },
+    )[0];
+    await act(async () => { navigation!.props.onPress(); });
+    expect(
+      tree!.root!.queryAll(
+        node => node.type === "rn-pressable" &&
+          node.props.accessibilityLabel === "No previous section",
+        { includeSelf: true },
+      ),
+    ).toHaveLength(1);
+    expect(
+      tree!.root!.queryAll(
+        node => node.type === "rn-pressable" &&
+          node.props.accessibilityLabel === "No next section",
+        { includeSelf: true },
+      ),
+    ).toHaveLength(1);
+  });
+
+  it("opens the chosen bin directly and scrolls its shelf and slot into view", async () => {
+    const targetInventory = [{
+      ...inventory[0],
+      id: 2,
+      catalog: "PART-002",
+      binLocations: ["09-04-250"],
+    }] as unknown as InventoryItem[];
+
+    await act(async () => {
+      tree = await render(
+        <BrowseByAisle
+          inventory={targetInventory}
+          isSyncing={false}
+          shelfViewEnabled={false}
+          initialAisle={1}
+          initialBinTarget={{ itemId: 2, binCode: "09-04-250" }}
+          onRefresh={jest.fn().mockResolvedValue(undefined)}
+          onClose={jest.fn()}
+        />,
+      );
+    });
+
+    const root = tree!.root!;
+    const targetSlot = root.queryAll(
+      node => node.props.accessibilityLabel === "Select PART-002 in bin 09-04-250",
+      { includeSelf: true },
+    )[0];
+
+    expect(targetSlot).toBeDefined();
+    expect(targetSlot!.props.accessibilityState).toEqual({ selected: true });
+    expect(mockScrollToIndex).toHaveBeenCalledWith({
+      index: 0,
+      animated: true,
+      viewPosition: 0.5,
+    });
+    expect(mockScrollToOffset).toHaveBeenCalledWith({ offset: 12, animated: true });
+    expect(mockScrollToEnd).not.toHaveBeenCalled();
+  });
+
+  it("explains a missing exact target without highlighting another item", async () => {
+    await act(async () => {
+      tree = await render(
+        <BrowseByAisle
+          inventory={inventory}
+          isSyncing={false}
+          shelfViewEnabled
+          initialAisle={1}
+          initialBinTarget={{ itemId: 999, binCode: "01-02-100" }}
+          onRefresh={jest.fn().mockResolvedValue(undefined)}
+          onClose={jest.fn()}
+        />,
+      );
+    });
+
+    const root = tree!.root!;
+    const alertBanner = root.queryAll(
+      node => node.props.accessibilityRole === "alert",
+      { includeSelf: true },
+    )[0];
+    expect(alertBanner).toBeDefined();
+    expect(textContent(alertBanner!)).toContain("Couldn’t highlight bin 01-02-100");
+    expect(root.queryAll(
+      node => node.props.accessibilityState?.selected === true,
+      { includeSelf: true },
+    )).toHaveLength(0);
+    expect(mockScrollToIndex).not.toHaveBeenCalled();
+    expect(mockScrollToOffset).not.toHaveBeenCalled();
   });
 });

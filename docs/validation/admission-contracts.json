@@ -1,0 +1,51 @@
+{
+  "failureGate": "359d14ed06ca57843124521a8b0ff1893248dfa1f8bece11880daa008e23ed14",
+  "regressionGuard": "0ed7f26f05283b0a20f74e2e5688dd34881c164da30eb0e42ba93cd5de4700e4",
+  "historicalFailureGates": {
+    "a58fb2fa149b5a1b4209979601ab86ed954ebba6ded12abc960946d919177e93": {
+      "handler": "unified-local-v1",
+      "canonicalPrefix": ".agents/skills/failure-gate-unified/",
+      "normativeFiles": [
+        "SKILL.md",
+        "references/gate-maintenance.md",
+        "references/planning-and-publication.md",
+        "references/resumable-validation.md"
+      ]
+    },
+    "cc38ffd545b1acadf079202056be2037f5eb1b6af760c1995fcb21f460e41135": {
+      "handler": "unified-local-v1",
+      "canonicalPrefix": ".agents/skills/failure-gate-unified/",
+      "normativeFiles": [
+        "SKILL.md",
+        "references/gate-maintenance.md",
+        "references/planning-and-publication.md"
+      ]
+    },
+    "16cc3dcbc059928fe1e59abbd00f2df008029685533f6b54091b7a2968141d5a": {
+      "handler": "unified-local-v1"
+    },
+    "018a28086598ffbbb150b60e3d79462a286300e64018a5e9cec20b5a6b293687": {
+      "handler": "unified-local-v1"
+    },
+    "3dad7eea1fb2e366c7cc9faf06ed463bb0872f448b5c3512ea37ab1fb4b38b0a": {
+      "handler": "unified-local-v1",
+      "canonicalPrefix": ".agents/skills/failure-gate-unified/",
+      "normativeFiles": [
+        "SKILL.md",
+        "references/gate-maintenance.md",
+        "references/planning-and-publication.md",
+        "references/resumable-validation.md"
+      ]
+    },
+    "aa61cf97262dc7a9a2ef50604ac89c74a0cc35fd89516bbf262aff3248df513d": {
+      "handler": "unified-local-v1",
+      "canonicalPrefix": ".agents/skills/failure-gate-unified/",
+      "normativeFiles": [
+        "SKILL.md",
+        "references/gate-maintenance.md",
+        "references/planning-and-publication.md",
+        "references/resumable-validation.md"
+      ]
+    }
+  }
+}

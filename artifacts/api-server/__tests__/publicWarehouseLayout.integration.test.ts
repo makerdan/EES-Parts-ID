@@ -25,7 +25,7 @@ jest.mock("@workspace/integrations-openai-ai-server/batch", () => ({
   isRateLimitError: jest.fn(() => false),
 }));
 
-const PUBLIC_LAYOUT_INSTANCE = `${process.pid}-${process.env.JEST_WORKER_ID ?? "single"}`;
+const PUBLIC_LAYOUT_INSTANCE = "public-warehouse-layout";
 const PUBLIC_SVG =
   '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">' +
   `<rect width="100" height="100"/><!-- ${PUBLIC_LAYOUT_INSTANCE} --></svg>`;
@@ -48,6 +48,7 @@ jest.mock("sharp", () => {
 
 import crypto from "node:crypto";
 
+import { Client } from "pg";
 import supertest from "supertest";
 import {
   db,
@@ -58,6 +59,7 @@ import {
 import { eq, inArray, sql } from "drizzle-orm";
 
 import app from "../src/app";
+import { acquireFloorPlanFixtureLock } from "./helpers/floorPlanFixtureLock";
 import { workerQualifiedUserId } from "./helpers/testDb";
 import { setTestEnv } from "./helpers/testEnv";
 
@@ -79,6 +81,7 @@ let expectedAnchors: Array<{
   worldY: number;
 }> = [];
 let restoreTestEnv: (() => void) | undefined;
+let releaseFloorPlanFixtureLock: (() => Promise<void>) | undefined;
 
 async function cleanupFixtures(): Promise<void> {
   await db.delete(warehouseZoneTable).where(eq(warehouseZoneTable.aisleId, LAYOUT_AISLE));
@@ -89,63 +92,82 @@ async function cleanupFixtures(): Promise<void> {
 }
 
 beforeAll(async () => {
-  restoreTestEnv = setTestEnv({
-    DEFAULT_OBJECT_STORAGE_BUCKET_ID: "jest-public-layout-bucket",
-  });
-  await cleanupFixtures();
-  await db.insert(warehouseZoneTable).values({
-    aisleId: LAYOUT_AISLE,
-    sectionNum: 7,
-    isInventory: true,
-    svgX: 10,
-    svgY: 20,
-    svgWidth: 30,
-    svgHeight: 40,
-    sortOrder: 9876,
-  });
-  const existingAnchors = await db
-    .select()
-    .from(mapAnchorPointsTable);
-  const seededAnchors = await db.insert(mapAnchorPointsTable).values([
-    { id: ANCHOR_ID_BASE + 1, name: `${ANCHOR_PREFIX}1`, svgX: 10, svgY: 10, worldX: 0, worldY: 0 },
-    { id: ANCHOR_ID_BASE + 2, name: `${ANCHOR_PREFIX}2`, svgX: 90, svgY: 10, worldX: 80, worldY: 0 },
-    { id: ANCHOR_ID_BASE + 3, name: `${ANCHOR_PREFIX}3`, svgX: 10, svgY: 90, worldX: 0, worldY: 80 },
-  ]).returning();
-  insertedAnchorIds = seededAnchors.map((anchor) => anchor.id);
-  expectedAnchors = [...existingAnchors, ...seededAnchors].map(
-    ({ name, svgX, svgY, worldX, worldY }) => ({
-      name,
-      svgX,
-      svgY,
-      worldX,
-      worldY,
-    }),
-  );
-  await db.insert(floorPlanMetaTable).values({
-    objectPath: `/objects/uploads/public/floor-plan/${PUBLIC_LAYOUT_INSTANCE}/warehouse-map.svg`,
-    hash: SVG_HASH,
-    uploadedAt: new Date("2099-01-01T00:00:00.000Z"),
-  });
+  releaseFloorPlanFixtureLock = await acquireFloorPlanFixtureLock();
+  try {
+    restoreTestEnv = setTestEnv({
+      DEFAULT_OBJECT_STORAGE_BUCKET_ID: "jest-public-layout-bucket",
+    });
+    await cleanupFixtures();
+    await db.insert(warehouseZoneTable).values({
+      aisleId: LAYOUT_AISLE,
+      sectionNum: 7,
+      isInventory: true,
+      svgX: 10,
+      svgY: 20,
+      svgWidth: 30,
+      svgHeight: 40,
+      sortOrder: 9876,
+    });
+    const seededAnchors = await db.insert(mapAnchorPointsTable).values([
+      { id: ANCHOR_ID_BASE + 1, name: `${ANCHOR_PREFIX}1`, svgX: 10, svgY: 10, worldX: 0, worldY: 0 },
+      { id: ANCHOR_ID_BASE + 2, name: `${ANCHOR_PREFIX}2`, svgX: 90, svgY: 10, worldX: 80, worldY: 0 },
+      { id: ANCHOR_ID_BASE + 3, name: `${ANCHOR_PREFIX}3`, svgX: 10, svgY: 90, worldX: 0, worldY: 80 },
+    ]).returning();
+    insertedAnchorIds = seededAnchors.map((anchor) => anchor.id);
+    await db.insert(floorPlanMetaTable).values({
+      objectPath: `/objects/uploads/public/floor-plan/${PUBLIC_LAYOUT_INSTANCE}/warehouse-map.svg`,
+      hash: SVG_HASH,
+      uploadedAt: new Date("2099-01-01T00:00:00.000Z"),
+    });
+  } catch (error) {
+    await releaseFloorPlanFixtureLock();
+    releaseFloorPlanFixtureLock = undefined;
+    throw error;
+  }
 }, 15_000);
 
 afterAll(async () => {
-  await cleanupFixtures();
-  if (insertedAnchorIds.length > 0) {
-    await db.delete(mapAnchorPointsTable).where(inArray(mapAnchorPointsTable.id, insertedAnchorIds));
+  try {
+    await cleanupFixtures();
+    if (insertedAnchorIds.length > 0) {
+      await db.delete(mapAnchorPointsTable).where(inArray(mapAnchorPointsTable.id, insertedAnchorIds));
+    }
+    restoreTestEnv?.();
+  } finally {
+    await releaseFloorPlanFixtureLock?.();
+    releaseFloorPlanFixtureLock = undefined;
   }
-  restoreTestEnv?.();
 }, 15_000);
 
 describe("anonymous warehouse layout", () => {
   it("returns the complete minimized render contract with public cache policy", async () => {
-    const [meta, svg, tile, zones, anchors, alignment] = await Promise.all([
-      supertest(app).get("/api/floor-plan/meta").expect(200),
-      supertest(app).get("/api/floor-plan/svg").expect(200),
-      supertest(app).get("/api/floor-plan/tiles/0/0/0").expect(200),
-      supertest(app).get("/api/warehouse-zones").expect(200),
-      supertest(app).get("/api/warehouse-zones/anchors").expect(200),
-      supertest(app).get("/api/warehouse-zones/alignment").expect(200),
-    ]);
+    // Hold a read-compatible table lock while taking the exact global snapshot
+    // and requesting it. Other Jest workers can still read, but cannot add or
+    // remove anchors between the snapshot and the route's SELECT.
+    const anchorLock = new Client({ connectionString: process.env.DATABASE_URL });
+    await anchorLock.connect();
+    const [meta, svg, tile, zones, anchors, alignment] = await (async () => {
+      try {
+        await anchorLock.query("BEGIN");
+        await anchorLock.query("LOCK TABLE public.map_anchor_points IN SHARE MODE");
+        expectedAnchors = (await db.select().from(mapAnchorPointsTable)).map(
+          ({ name, svgX, svgY, worldX, worldY }) => ({
+            name, svgX, svgY, worldX, worldY,
+          }),
+        );
+        return await Promise.all([
+          supertest(app).get("/api/floor-plan/meta").expect(200),
+          supertest(app).get("/api/floor-plan/svg").expect(200),
+          supertest(app).get("/api/floor-plan/tiles/0/0/0").expect(200),
+          supertest(app).get("/api/warehouse-zones").expect(200),
+          supertest(app).get("/api/warehouse-zones/anchors").expect(200),
+          supertest(app).get("/api/warehouse-zones/alignment").expect(200),
+        ]);
+      } finally {
+        await anchorLock.query("ROLLBACK");
+        await anchorLock.end();
+      }
+    })();
 
     expect(meta.headers["cache-control"]).toMatch(/^public,/);
     expect(meta.body).toEqual({ hash: SVG_HASH });

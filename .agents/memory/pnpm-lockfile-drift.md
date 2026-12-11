@@ -7,4 +7,12 @@ description: Why any pnpm install/remove currently rewrites ~12k lockfile lines,
 
 **Why:** Removing an unused dep (dompurify) during the map-fix task produced a monster lockfile diff that would have polluted the task merge; had to `git checkout -- pnpm-lock.yaml package.json` and re-run `pnpm install` to restore.
 
+**Scope is not a lockfile guarantee:** A parent-qualified override constrains its
+dependency selection, but changing it can still trigger unrelated resolution.
+**Why:** A narrowly scoped lint dependency repair proposed an unrelated bundler
+downgrade during lockfile regeneration.
+**How to apply:** Inspect every changed package and peer snapshot, preserve the
+existing graph outside the authorized consumer, and verify that a frozen install
+accepts the final lockfile.
+
 **How to apply:** RESOLVED July 2026 — lockfile reconciled (`pnpm install --lockfile-only` now yields empty diff); dep changes are surgical again. If drift ever recurs: revert `pnpm-lock.yaml` (and touched `package.json`) to HEAD, `pnpm install` to re-link, then reconcile via `pnpm install --lockfile-only` in an isolated commit. Note: a real `pnpm add/remove` may flip the jest↔@types/node peer snapshot vs a lockfile-only run; the post-install state is the stable fixed point — verify with two consecutive `pnpm install --lockfile-only` runs producing no diff.

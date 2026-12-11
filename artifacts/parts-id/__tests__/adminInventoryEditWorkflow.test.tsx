@@ -15,6 +15,7 @@ global.IS_REACT_ACT_ENVIRONMENT = true;
 
 import React from "react";
 import { act, fireEvent, render } from "@testing-library/react-native";
+import { AppState } from "react-native";
 import type { TestInstance } from "test-renderer";
 import type {
   InventoryItem,
@@ -33,6 +34,10 @@ const mockSetQueryData = jest.fn();
 const mockInvalidateAllCachesAfterSave = jest.fn().mockResolvedValue(undefined);
 const mockInvalidateListCache = jest.fn().mockResolvedValue(undefined);
 const mockRouter = { back: jest.fn(), replace: jest.fn() };
+const mockBarcodeScanned: { current: ((event: { data: string }) => void) | null } = { current: null };
+const mockUseCameraPermissions = jest.fn(
+  (): [{ granted: boolean }, jest.Mock] => [{ granted: false }, jest.fn()],
+);
 const mockNavigation = {
   addListener: jest.fn(() => jest.fn()),
   dispatch: jest.fn(),
@@ -63,6 +68,7 @@ jest.mock("@/components/KeyboardDoneInput", () => {
 });
 
 jest.mock("@workspace/api-client-react", () => ({
+  ...jest.requireActual("@workspace/api-client-react"),
   getListInventoryQueryKey: jest.fn(() => ["inventory"]),
   useUpdateItemBins: jest.fn(() => ({ mutateAsync: jest.fn().mockResolvedValue(undefined) })),
   useUpdateItemBarcodes: jest.fn(() => ({ mutateAsync: jest.fn().mockResolvedValue(undefined) })),
@@ -106,12 +112,15 @@ jest.mock("@react-native-async-storage/async-storage", () => ({
 
 jest.mock("@/utils/editItemCache", () => {
   const actual = jest.requireActual("@/utils/editItemCache") as {
+    INVENTORY_REFRESH_WARNING: string;
     invalidateAllCachesAfterSave: (...args: unknown[]) => Promise<unknown>;
   };
   return {
+    INVENTORY_REFRESH_WARNING: actual.INVENTORY_REFRESH_WARNING,
     evictDeletedItemFromAllCaches: jest.fn().mockResolvedValue(undefined),
-    invalidateAllCachesAfterSave: (...args: unknown[]) => {
-      mockInvalidateAllCachesAfterSave(...args);
+    invalidateAllCachesAfterSave: async (...args: unknown[]) => {
+      const mockedResult = await mockInvalidateAllCachesAfterSave(...args);
+      if (mockedResult !== undefined) return mockedResult;
       return actual.invalidateAllCachesAfterSave(...args);
     },
     invalidateListCache: (...args: unknown[]) => mockInvalidateListCache(...args),
@@ -123,12 +132,11 @@ jest.mock("@/hooks/useColors", () => require("./helpers/mapMocks").createUseColo
 jest.mock("@expo/vector-icons", () => require("./helpers/mapMocks").createVectorIconsMock());
 
 jest.mock("expo-camera", () => ({
-  CameraView: () => null,
-  useCameraPermissions: jest.fn(() => [{ granted: false }, jest.fn()]),
-}));
-
-jest.mock("lidar-measure", () => ({
-  isLiDARSupported: jest.fn(() => false),
+  CameraView: (props: { onBarcodeScanned: (event: { data: string }) => void }) => {
+    mockBarcodeScanned.current = props.onBarcodeScanned;
+    return null;
+  },
+  useCameraPermissions: () => mockUseCameraPermissions(),
 }));
 
 jest.mock("@/utils/apiBase", () => ({
@@ -145,6 +153,7 @@ jest.mock("@/utils/adminGuard", () => ({
 }));
 
 jest.mock("expo-router", () => ({
+  usePreventRemove: () => () => {},
   useRouter: jest.fn(() => mockRouter),
   useLocalSearchParams: jest.fn(() => (
     routeItem ? { item: JSON.stringify(routeItem) } : {}
@@ -184,6 +193,14 @@ function response(body: unknown, status = 200) {
   };
 }
 
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((resolvePromise) => {
+    resolve = resolvePromise;
+  });
+  return { promise, resolve };
+}
+
 function instText(node: Inst | string): string {
   if (typeof node === "string") return node;
   return (node.children ?? [])
@@ -220,10 +237,47 @@ function hasText(root: Inst, value: string): boolean {
   return instText(root).includes(value);
 }
 
+type AppStateListener = (state: string) => void;
+const appStateListeners = new Set<AppStateListener>();
+
+function AppStateRenderHarness({ renderState }: {
+  renderState: (state: string) => React.ReactElement;
+}) {
+  const [state, setState] = React.useState("active");
+  React.useEffect(() => {
+    const subscription = AppState.addEventListener("change", setState);
+    return () => subscription.remove();
+  }, []);
+  return renderState(state);
+}
+
+function installAppStateHarness() {
+  appStateListeners.clear();
+  (AppState.addEventListener as unknown as jest.Mock).mockImplementation(
+    (_event: string, listener: AppStateListener) => {
+      appStateListeners.add(listener);
+      return { remove: () => appStateListeners.delete(listener) };
+    },
+  );
+}
+
+function emitAppState(state: string) {
+  for (const listener of [...appStateListeners]) listener(state);
+}
+
 async function renderScreen() {
   // eslint-disable-next-line @typescript-eslint/no-require-imports
   const EditItemScreen = require("@/app/edit-item").default as React.ComponentType;
   return render(<EditItemScreen />);
+}
+
+async function renderScreenWithAppState() {
+  installAppStateHarness();
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  const EditItemScreen = require("@/app/edit-item").default as React.ComponentType;
+  return render(
+    <AppStateRenderHarness renderState={() => <EditItemScreen />} />,
+  );
 }
 
 function makeCaches(item: InventoryItem) {
@@ -252,8 +306,6 @@ beforeEach(() => {
     adminToken: "admin-test-token",
     isAdmin: true,
     isLoading: false,
-    pendingLidarDims: null,
-    setPendingLidarDims: jest.fn(),
   });
 
   mockFetch.mockReset();
@@ -270,7 +322,7 @@ beforeEach(() => {
     return response({});
   });
 
-  mockSetQueriesData.mockClear();
+  mockSetQueriesData.mockReset();
   mockSetQueryData.mockClear();
   mockInvalidateAllCachesAfterSave.mockClear();
   mockInvalidateAllCachesAfterSave.mockResolvedValue(undefined);
@@ -278,6 +330,8 @@ beforeEach(() => {
   mockInvalidateListCache.mockResolvedValue(undefined);
   mockRouter.back.mockClear();
   mockRouter.replace.mockClear();
+  mockUseCameraPermissions.mockReturnValue([{ granted: false }, jest.fn()]);
+  mockBarcodeScanned.current = null;
   mockNavigation.addListener.mockClear();
   mockNavigation.dispatch.mockClear();
 });
@@ -296,6 +350,81 @@ afterEach(async () => {
 // =============================================================================
 
 describe("EditItemScreen — administrator inventory edit workflow", () => {
+  it("keeps saved OP/OQ values and selects them on focus with the numeric keypad", async () => {
+    routeItem = makeItem({ orderPurchase: 12, orderQuantity: 34, totalOpOq: 46 });
+    activeTree = await renderScreen();
+
+    const inputs = activeTree.root!.queryAll(
+      (node) =>
+        (node.type as string) === "rn-textinput" &&
+        node.props.placeholder === "0",
+      { includeSelf: true },
+    );
+    expect(inputs).toHaveLength(2);
+    expect(inputs.map((input) => input.props.value)).toEqual(["12", "34"]);
+    for (const input of inputs) {
+      expect(input.props.selectTextOnFocus).toBe(true);
+      expect(input.props.keyboardType).toBe("number-pad");
+    }
+  });
+
+  it("groups OP/OQ after blur and saves the ungrouped integer values", async () => {
+    routeItem = makeItem({ orderPurchase: 1234, orderQuantity: 2345, totalOpOq: 3579 });
+    serverItem = { ...routeItem };
+    makeCaches(serverItem);
+    activeTree = await renderScreen();
+
+    const inputs = activeTree.root!.queryAll(
+      (node) =>
+        (node.type as string) === "rn-textinput" &&
+        node.props.placeholder === "0",
+      { includeSelf: true },
+    );
+    expect(inputs.map((input) => input.props.value)).toEqual(["1,234", "2,345"]);
+
+    await fireEvent(inputs[0]!, "focus");
+    expect(
+      activeTree.root!.queryAll(
+        (node) =>
+          (node.type as string) === "rn-textinput" &&
+          node.props.placeholder === "0",
+        { includeSelf: true },
+      )[0]!.props.value,
+    ).toBe("1234");
+    await fireEvent.changeText(inputs[0]!, "1,235");
+    expect(
+      activeTree.root!.queryAll(
+        (node) =>
+          (node.type as string) === "rn-textinput" &&
+          node.props.placeholder === "0",
+        { includeSelf: true },
+      )[0]!.props.value,
+    ).toBe("1235");
+    await fireEvent(inputs[0]!, "blur");
+    expect(
+      activeTree.root!.queryAll(
+        (node) =>
+          (node.type as string) === "rn-textinput" &&
+          node.props.placeholder === "0",
+        { includeSelf: true },
+      )[0]!.props.value,
+    ).toBe("1,235");
+    expect(findByA11yLabel(activeTree.root!, "Total OP/OQ 3,580")).not.toBeNull();
+
+    const saveButton = findPressable(activeTree.root!, "Save Details");
+    expect(saveButton).not.toBeNull();
+    await fireEvent.press(saveButton!);
+
+    const orderRequest = mockFetch.mock.calls.find(([url]) =>
+      String(url).endsWith("/inventory/42/order"),
+    );
+    expect(orderRequest).toBeDefined();
+    expect(JSON.parse(String((orderRequest![1] as RequestInit).body))).toEqual({
+      orderPurchase: 1235,
+      orderQuantity: 2345,
+    });
+  });
+
   it("shows a read-only live OP/OQ total", async () => {
     activeTree = await renderScreen();
 
@@ -374,7 +503,7 @@ describe("EditItemScreen — administrator inventory edit workflow", () => {
     expect(reloadedInput!.props.value).toBe("Persisted workflow description");
   });
 
-  it("rolls the edited field back and shows actionable feedback when the save is rejected", async () => {
+  it("keeps the failed field available for retry and shows actionable feedback", async () => {
     failDescriptionSave = true;
     activeTree = await renderScreen();
 
@@ -393,12 +522,630 @@ describe("EditItemScreen — administrator inventory edit workflow", () => {
 
     expect(mockFetch).toHaveBeenCalledTimes(1);
     expect(findTextInput(activeTree.root!, "Brief description of the part…")!.props.value)
-      .toBe("Original description");
+      .toBe("This must not persist");
     expect(hasText(activeTree.root!, "Description failed")).toBe(true);
     expect(hasText(activeTree.root!, "✓ Saved")).toBe(false);
+    expect(mockRouter.back).not.toHaveBeenCalled();
+    expect(mockRouter.replace).not.toHaveBeenCalled();
     expect(inventoryCache.items[0]!.description).toBe("Original description");
     expect(searchCache.results[0]!.item.description).toBe("Original description");
     expect(serverItem.description).toBe("Original description");
+  });
+
+  it("locks the submitted draft through a delayed success and scheduled exit", async () => {
+    activeTree = await renderScreen();
+    const descriptionInput = findTextInput(activeTree.root!, "Brief description of the part…")!;
+    await fireEvent.changeText(descriptionInput, "Submitted description");
+
+    const pendingResponse = deferred<ReturnType<typeof response>>();
+    mockFetch.mockImplementation(async (_url: string, init?: RequestInit) => {
+      const res = await pendingResponse.promise;
+      const submitted = JSON.parse(String(init?.body)) as { description: string };
+      serverItem = { ...serverItem, description: submitted.description };
+      return res;
+    });
+    const saveButton = findPressable(activeTree.root!, "Save Details")!;
+    let saving!: Promise<void>;
+    await act(async () => {
+      saving = (saveButton.props.onPress as () => Promise<void>)();
+      await Promise.resolve();
+    });
+
+    const lockedInput = findTextInput(activeTree.root!, "Brief description of the part…")!;
+    expect(lockedInput.props.editable).toBe(false);
+    expect(saveButton.props.disabled).toBe(true);
+    await fireEvent.changeText(lockedInput, "Late edit");
+    await act(async () => {
+      (lockedInput.props.onChangeText as (value: string) => void)("Late callback");
+      await (saveButton.props.onPress as () => Promise<void>)();
+    });
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+    expect(findTextInput(activeTree.root!, "Brief description of the part…")!.props.value)
+      .toBe("Submitted description");
+
+    pendingResponse.resolve(response({ id: 42, description: "Submitted description" }));
+    await act(async () => { await saving; });
+    expect(findTextInput(activeTree.root!, "Brief description of the part…")!.props.editable).toBe(false);
+    expect(findTextInput(activeTree.root!, "Brief description of the part…")!.props.value)
+      .toBe("Submitted description");
+    expect(serverItem.description).toBe("Submitted description");
+
+    await act(async () => { jest.advanceTimersByTime(500); });
+    expect(mockRouter.back).toHaveBeenCalledTimes(1);
+  });
+
+  it("unlocks editing after a delayed rejection without losing the submitted draft", async () => {
+    activeTree = await renderScreen();
+    const descriptionInput = findTextInput(activeTree.root!, "Brief description of the part…")!;
+    await fireEvent.changeText(descriptionInput, "Retryable description");
+
+    const pendingResponse = deferred<ReturnType<typeof response>>();
+    mockFetch.mockImplementation(() => pendingResponse.promise);
+    const saveButton = findPressable(activeTree.root!, "Save Details")!;
+    let saving!: Promise<void>;
+    await act(async () => {
+      saving = (saveButton.props.onPress as () => Promise<void>)();
+      await Promise.resolve();
+    });
+    expect(findTextInput(activeTree.root!, "Brief description of the part…")!.props.editable).toBe(false);
+
+    pendingResponse.resolve(response({ error: "Description save unavailable" }, 503));
+    await act(async () => { await saving; });
+    const inputAfterFailure = findTextInput(activeTree.root!, "Brief description of the part…")!;
+    expect(inputAfterFailure.props.editable).toBe(true);
+    expect(inputAfterFailure.props.value).toBe("Retryable description");
+    expect(serverItem.description).toBe("Original description");
+    expect(mockRouter.back).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["success", true],
+    ["failure", false],
+  ] as const)("keeps the Save Details draft consistent across background and resume (%s)", async (_label, succeeds) => {
+    const blankDimensions = { length: null, width: null, height: null, diameter: null };
+    serverItem = makeItem({ dimensions: blankDimensions });
+    routeItem = { ...serverItem };
+    makeCaches(serverItem);
+    activeTree = await renderScreenWithAppState();
+    const descriptionInput = findTextInput(activeTree.root!, "Brief description of the part…")!;
+    await fireEvent.changeText(descriptionInput, "Submitted across app interruption");
+    await fireEvent.changeText(findByA11yLabel(activeTree.root!, "Length")!, "12");
+
+    const pendingDescription = deferred<ReturnType<typeof response>>();
+    const pendingDimensions = deferred<ReturnType<typeof response>>();
+    mockFetch.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (url.endsWith(`/inventory/${serverItem.id}/description`)) {
+        const result = await pendingDescription.promise;
+        if (result.ok) {
+          const body = JSON.parse(String(init?.body)) as { description: string };
+          serverItem = { ...serverItem, description: body.description };
+        }
+        return result;
+      }
+      if (url.endsWith(`/inventory/${serverItem.id}/dimensions`)) {
+        const result = await pendingDimensions.promise;
+        if (result.ok) {
+          const dimensions = JSON.parse(String(init?.body)) as NonNullable<InventoryItem["dimensions"]>;
+          serverItem = { ...serverItem, dimensions };
+        }
+        return result;
+      }
+      return response({});
+    });
+
+    let saving!: Promise<void>;
+    await act(async () => {
+      saving = (findPressable(activeTree!.root!, "Save Details")!.props.onPress as () => Promise<void>)();
+      await Promise.resolve();
+    });
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+    expect(findTextInput(activeTree.root!, "Brief description of the part…")!.props.editable).toBe(false);
+    expect(findByA11yLabel(activeTree.root!, "Length")!.props.editable).toBe(false);
+
+    await act(async () => { emitAppState("background"); });
+    await act(async () => { emitAppState("active"); });
+    expect(findTextInput(activeTree.root!, "Brief description of the part…")!.props.editable).toBe(false);
+    expect(findTextInput(activeTree.root!, "Brief description of the part…")!.props.value)
+      .toBe("Submitted across app interruption");
+    expect(findByA11yLabel(activeTree.root!, "Length")!.props.value).toBe("12");
+    expect(findByA11yLabel(activeTree.root!, "Save Details")!.props.disabled).toBe(true);
+
+    pendingDescription.resolve(response({ id: serverItem.id, description: "Submitted across app interruption" }));
+    pendingDimensions.resolve(succeeds
+      ? response({ id: serverItem.id, dimensions: { length: 12, width: null, height: null, diameter: null } })
+      : response({ error: "Dimensions save unavailable" }, 503));
+    await act(async () => { await saving; });
+
+    const settledInput = findTextInput(activeTree.root!, "Brief description of the part…")!;
+    const settledLength = findByA11yLabel(activeTree.root!, "Length")!;
+    expect(settledInput.props.value).toBe("Submitted across app interruption");
+    expect(settledInput.props.editable).toBe(!succeeds);
+    expect(settledLength.props.value).toBe("12");
+    expect(settledLength.props.editable).toBe(!succeeds);
+    expect(serverItem.description).toBe("Submitted across app interruption");
+    expect(serverItem.dimensions).toEqual(succeeds
+      ? { length: 12, width: null, height: null, diameter: null }
+      : blankDimensions);
+    if (succeeds) {
+      expect(searchCache.results[0]!.item.description).toBe("Submitted across app interruption");
+      expect(searchCache.results[0]!.item.dimensions).toEqual({ length: 12, width: null, height: null, diameter: null });
+      expect(hasText(activeTree.root!, "✓ Saved")).toBe(true);
+    } else {
+      expect(hasText(activeTree.root!, "Dimensions save unavailable")).toBe(true);
+      expect(searchCache.results[0]!.item.description).toBe("Submitted across app interruption");
+      expect(searchCache.results[0]!.item.dimensions).toEqual(blankDimensions);
+    }
+  });
+
+  it("reconciles Search after a pending save settles on an unmounted editor", async () => {
+    activeTree = await renderScreen();
+    await fireEvent.changeText(
+      findTextInput(activeTree.root!, "Brief description of the part…")!,
+      "Persisted while editor was recreated",
+    );
+
+    const pendingResponse = deferred<ReturnType<typeof response>>();
+    const requestSignals: Array<AbortSignal | null> = [];
+    mockFetch.mockImplementation(async (_url: string, init?: RequestInit) => {
+      requestSignals.push(init?.signal ?? null);
+      const result = await pendingResponse.promise;
+      const body = JSON.parse(String(init?.body)) as { description: string };
+      serverItem = { ...serverItem, description: body.description };
+      return result;
+    });
+    let saving!: Promise<void>;
+    await act(async () => {
+      saving = (findPressable(activeTree!.root!, "Save Details")!.props.onPress as () => Promise<void>)();
+      await Promise.resolve();
+    });
+
+    await activeTree.unmount();
+    activeTree = null;
+    expect(requestSignals.length).toBeGreaterThan(0);
+    expect(requestSignals.every((signal) => signal?.aborted === false)).toBe(true);
+    routeItem = { ...serverItem, description: "Original description" };
+    activeTree = await renderScreen();
+    await fireEvent.changeText(
+      findTextInput(activeTree.root!, "Brief description of the part…")!,
+      "Newer draft in recreated editor",
+    );
+    pendingResponse.resolve(response({
+      id: serverItem.id,
+      description: "Persisted while editor was recreated",
+    }));
+    await act(async () => { await saving; });
+
+    expect(serverItem.description).toBe("Persisted while editor was recreated");
+    expect(searchCache.results[0]!.item.description).toBe("Persisted while editor was recreated");
+    expect(findTextInput(activeTree.root!, "Brief description of the part…")!.props.value)
+      .toBe("Newer draft in recreated editor");
+  });
+
+  it("keeps a delayed partial save locked, preserves successful fields, and retries only the failed field", async () => {
+    activeTree = await renderScreen();
+    const tree = activeTree!;
+    const descriptionInput = findTextInput(tree.root!, "Brief description of the part…")!;
+    const lengthInput = findByA11yLabel(tree.root!, "Length")!;
+    const initialDimensions = serverItem.dimensions;
+    expect(lengthInput).not.toBeNull();
+
+    await fireEvent.changeText(descriptionInput, "Submitted description");
+    await fireEvent.changeText(lengthInput, "12.34");
+
+    const pendingDescription = deferred<ReturnType<typeof response>>();
+    const pendingDimensions = deferred<ReturnType<typeof response>>();
+    mockFetch.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (url.endsWith(`/inventory/${serverItem.id}/description`)) {
+        const result = await pendingDescription.promise;
+        if (result.ok) {
+          const body = JSON.parse(String(init?.body)) as { description: string };
+          serverItem = { ...serverItem, description: body.description };
+        }
+        return result;
+      }
+      if (url.endsWith(`/inventory/${serverItem.id}/dimensions`)) {
+        const result = await pendingDimensions.promise;
+        if (result.ok) {
+          const dimensions = JSON.parse(String(init?.body)) as NonNullable<InventoryItem["dimensions"]>;
+          serverItem = { ...serverItem, dimensions };
+        }
+        return result;
+      }
+      return response({});
+    });
+
+    const saveButton = findPressable(tree.root!, "Save Details")!;
+    let saving!: Promise<void>;
+    await act(async () => {
+      saving = (saveButton.props.onPress as () => Promise<void>)();
+      await Promise.resolve();
+    });
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+    const lockedDescription = findTextInput(tree.root!, "Brief description of the part…")!;
+    const lockedLength = findByA11yLabel(tree.root!, "Length")!;
+    expect(lockedDescription.props.editable).toBe(false);
+    expect(lockedLength.props.editable).toBe(false);
+
+    await fireEvent.changeText(lockedDescription, "Late description");
+    await fireEvent.changeText(lockedLength, "99");
+    expect(findTextInput(tree.root!, "Brief description of the part…")!.props.value)
+      .toBe("Submitted description");
+    expect(findByA11yLabel(tree.root!, "Length")!.props.value).toBe("12.34");
+
+    pendingDescription.resolve(response({ id: serverItem.id, description: "Submitted description" }));
+    pendingDimensions.resolve(response({ error: "Dimensions save unavailable" }, 503));
+    await act(async () => { await saving; });
+
+    const afterPartialDescription = findTextInput(tree.root!, "Brief description of the part…")!;
+    const afterPartialLength = findByA11yLabel(tree.root!, "Length")!;
+    expect(afterPartialDescription.props.editable).toBe(true);
+    expect(afterPartialDescription.props.value).toBe("Submitted description");
+    expect(afterPartialLength.props.editable).toBe(true);
+    expect(afterPartialLength.props.value).toBe("12.34");
+    expect(hasText(tree.root!, "Dimensions failed")).toBe(true);
+    expect(serverItem.description).toBe("Submitted description");
+    expect(serverItem.dimensions).toEqual(initialDimensions);
+    expect(inventoryCache.items[0]!.description).toBe("Submitted description");
+    expect(inventoryCache.items[0]!.dimensions).toEqual(initialDimensions);
+    expect(searchCache.results[0]!.item.description).toBe("Submitted description");
+    expect(searchCache.results[0]!.item.dimensions).toEqual(initialDimensions);
+    expect(mockRouter.back).not.toHaveBeenCalled();
+
+    mockFetch.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (url.endsWith(`/inventory/${serverItem.id}/description`)) {
+        const body = JSON.parse(String(init?.body)) as { description: string };
+        serverItem = { ...serverItem, description: body.description };
+        return response({ id: serverItem.id, description: body.description });
+      }
+      if (url.endsWith(`/inventory/${serverItem.id}/dimensions`)) {
+        const dimensions = JSON.parse(String(init?.body)) as NonNullable<InventoryItem["dimensions"]>;
+        serverItem = { ...serverItem, dimensions };
+        return response({ id: serverItem.id, dimensions });
+      }
+      return response({});
+    });
+    await act(async () => {
+      await (findPressable(tree.root!, "Save Details")!.props.onPress as () => Promise<void>)();
+    });
+
+    expect(mockFetch).toHaveBeenCalledTimes(3);
+    expect(mockFetch.mock.calls.map(([url]) => url)).toEqual([
+      "http://localhost:8080/api/inventory/42/description",
+      "http://localhost:8080/api/inventory/42/dimensions",
+      "http://localhost:8080/api/inventory/42/dimensions",
+    ]);
+    expect(serverItem.dimensions).toEqual({ length: 12.3, width: null, height: null, diameter: null });
+    expect(inventoryCache.items[0]!.dimensions)
+      .toEqual({ length: 12.3, width: null, height: null, diameter: null });
+    expect(searchCache.results[0]!.item.dimensions)
+      .toEqual({ length: 12.3, width: null, height: null, diameter: null });
+    expect(mockRouter.back).not.toHaveBeenCalled();
+  });
+
+  it("keeps the saved draft editable and retryable after a cache refresh warning", async () => {
+    activeTree = await renderScreen();
+    const tree = activeTree!;
+    const descriptionInput = findTextInput(activeTree.root!, "Brief description of the part…")!;
+    await fireEvent.changeText(descriptionInput, "Saved despite refresh warning");
+    mockInvalidateAllCachesAfterSave.mockResolvedValue(undefined);
+    mockSetQueriesData.mockImplementation(() => {
+      throw new Error("cache refresh unavailable");
+    });
+
+    await act(async () => {
+      await (findPressable(tree.root!, "Save Details")!.props.onPress as () => Promise<void>)();
+    });
+    const afterWarning = findTextInput(activeTree.root!, "Brief description of the part…")!;
+    expect(afterWarning.props.editable).toBe(true);
+    expect(afterWarning.props.value).toBe("Saved despite refresh warning");
+    expect(mockInvalidateAllCachesAfterSave).toHaveBeenCalled();
+    expect(mockSetQueriesData).toHaveBeenCalled();
+    expect(hasText(activeTree.root!, "Saved, but refresh failed. Search may be stale.")).toBe(true);
+    expect(mockRouter.back).not.toHaveBeenCalled();
+
+    await fireEvent.changeText(afterWarning, "Retry after warning");
+    mockSetQueriesData.mockReset();
+    await act(async () => {
+      await (findPressable(tree.root!, "Save Details")!.props.onPress as () => Promise<void>)();
+    });
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+    expect(serverItem.description).toBe("Retry after warning");
+  });
+
+  it("preserves a newer Size draft across a delayed save and keeps Save Details separate", async () => {
+    activeTree = await renderScreen();
+    const tree = activeTree!;
+    const sizeInput = findTextInput(tree.root!, 'e.g. 1/2"')!;
+    await fireEvent.changeText(sizeInput, "Submitted size");
+
+    const pendingResponse = deferred<ReturnType<typeof response>>();
+    mockFetch.mockImplementation(() => pendingResponse.promise);
+    mockInvalidateAllCachesAfterSave.mockResolvedValue({ ok: false });
+
+    let saving!: Promise<void>;
+    await act(async () => {
+      saving = (findPressable(tree.root!, "Save")!.props.onPress as () => Promise<void>)();
+      await Promise.resolve();
+    });
+    expect(JSON.parse(String(mockFetch.mock.calls[0]![1]?.body))).toEqual({ size: "Submitted size" });
+    expect(findTextInput(tree.root!, 'e.g. 1/2"')!.props.editable).toBe(true);
+
+    await fireEvent.changeText(findTextInput(tree.root!, 'e.g. 1/2"')!, "Newer size draft");
+    const saveDetails = findPressable(tree.root!, "Save Details")!;
+    await act(async () => {
+      await (saveDetails.props.onPress as () => Promise<void>)();
+    });
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+
+    pendingResponse.resolve(response({ id: 42, size: "Submitted size" }));
+    await act(async () => { await saving; });
+    expect(findTextInput(tree.root!, 'e.g. 1/2"')!.props.value).toBe("Newer size draft");
+    expect(findTextInput(tree.root!, 'e.g. 1/2"')!.props.editable).toBe(true);
+    expect(findPressable(tree.root!, "Save")!.props.disabled).toBe(false);
+    expect(hasText(tree.root!, "Saved, but refresh failed. Search may be stale.")).toBe(true);
+
+    mockFetch.mockResolvedValue(response({ id: 42, size: "Newer size draft" }));
+    mockInvalidateAllCachesAfterSave.mockResolvedValue({ ok: true });
+    await act(async () => {
+      await (findPressable(tree.root!, "Save")!.props.onPress as () => Promise<void>)();
+    });
+    expect(JSON.parse(String(mockFetch.mock.calls[1]![1]?.body))).toEqual({ size: "Newer size draft" });
+  });
+
+  it.each([
+    { firstResolvedField: "size" as const },
+    { firstResolvedField: "expandedDescription" as const },
+  ])(
+    "preserves simultaneous Size and Expanded Description saves when $firstResolvedField resolves first",
+    async ({ firstResolvedField }) => {
+      routeItem = makeItem({ size: "Original size", expandedDescription: "Original expanded text" });
+      serverItem = { ...routeItem };
+      makeCaches(serverItem);
+      activeTree = await renderScreen();
+      const tree = activeTree!;
+
+      await fireEvent.changeText(findTextInput(tree.root!, 'e.g. 1/2"')!, "Committed size");
+      await fireEvent.changeText(
+        findTextInput(tree.root!, "No expanded description yet…")!,
+        "Committed expanded text",
+      );
+
+      const sizeResponse = deferred<ReturnType<typeof response>>();
+      const expandedDescriptionResponse = deferred<ReturnType<typeof response>>();
+      mockFetch.mockImplementation((url: string) => {
+        if (url.endsWith("/size")) return sizeResponse.promise;
+        if (url.endsWith("/expanded-description")) return expandedDescriptionResponse.promise;
+        throw new Error(`Unexpected save endpoint: ${url}`);
+      });
+      mockInvalidateAllCachesAfterSave.mockResolvedValue(undefined);
+
+      let savingSize!: Promise<void>;
+      let savingExpandedDescription!: Promise<void>;
+      await act(async () => {
+        savingSize = (findPressable(tree.root!, "Save")!.props.onPress as () => Promise<void>)();
+        savingExpandedDescription = (
+          findPressable(tree.root!, "Save Expanded Description")!.props.onPress as () => Promise<void>
+        )();
+        await Promise.resolve();
+      });
+
+      expect(mockFetch).toHaveBeenCalledTimes(2);
+      expect(JSON.parse(String(mockFetch.mock.calls[0]![1]?.body))).toEqual({ size: "Committed size" });
+      expect(JSON.parse(String(mockFetch.mock.calls[1]![1]?.body))).toEqual({
+        expandedDescription: "Committed expanded text",
+      });
+
+      if (firstResolvedField === "size") {
+        sizeResponse.resolve(response({ id: 42, size: "Committed size" }));
+        await act(async () => { await savingSize; });
+        expandedDescriptionResponse.resolve(response({
+          id: 42,
+          expandedDescription: "Committed expanded text",
+        }));
+        await act(async () => { await savingExpandedDescription; });
+      } else {
+        expandedDescriptionResponse.resolve(response({
+          id: 42,
+          expandedDescription: "Committed expanded text",
+        }));
+        await act(async () => { await savingExpandedDescription; });
+        sizeResponse.resolve(response({ id: 42, size: "Committed size" }));
+        await act(async () => { await savingSize; });
+      }
+
+      const requestUrls = mockFetch.mock.calls.map(([url]) => String(url));
+      expect(requestUrls).toEqual(expect.arrayContaining([
+        expect.stringMatching(/\/inventory\/42\/size$/),
+        expect.stringMatching(/\/inventory\/42\/expanded-description$/),
+      ]));
+      expect(requestUrls).toHaveLength(2);
+      expect(requestUrls.some((url) => url.endsWith("/description"))).toBe(false);
+
+      expect(inventoryCache.items[0]).toEqual(expect.objectContaining({
+        size: "Committed size",
+        expandedDescription: "Committed expanded text",
+      }));
+      expect(searchCache.results[0]!.item).toEqual(expect.objectContaining({
+        size: "Committed size",
+        expandedDescription: "Committed expanded text",
+      }));
+      const reconciledItem = (mockInvalidateAllCachesAfterSave.mock.calls.at(-1)![0] as {
+        updatedItem: InventoryItem;
+      }).updatedItem;
+      expect(reconciledItem).toEqual(expect.objectContaining({
+        size: "Committed size",
+        expandedDescription: "Committed expanded text",
+      }));
+    },
+  );
+
+  it("shows separately saved Size and Expanded Description after reopening refreshed inventory data", async () => {
+    serverItem = makeItem({
+      size: "Original size",
+      expandedDescription: "Original expanded text",
+    });
+    routeItem = { ...serverItem };
+    makeCaches(serverItem);
+    mockFetch.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (url.endsWith("/size")) {
+        const { size } = JSON.parse(String(init?.body)) as {
+          size: Exclude<InventoryItem["size"], undefined>;
+        };
+        serverItem = { ...serverItem, size };
+        return response({ id: serverItem.id, size: serverItem.size });
+      }
+      if (url.endsWith("/expanded-description")) {
+        const { expandedDescription } = JSON.parse(String(init?.body)) as {
+          expandedDescription: Exclude<InventoryItem["expandedDescription"], undefined>;
+        };
+        serverItem = { ...serverItem, expandedDescription };
+        return response({ id: serverItem.id, expandedDescription: serverItem.expandedDescription });
+      }
+      throw new Error(`Unexpected save endpoint: ${url}`);
+    });
+
+    activeTree = await renderScreen();
+    await fireEvent.changeText(findTextInput(activeTree.root!, 'e.g. 1/2"')!, "Saved size");
+    await fireEvent.changeText(
+      findTextInput(activeTree.root!, "No expanded description yet…")!,
+      "Saved expanded text",
+    );
+
+    await act(async () => {
+      await (findPressable(activeTree!.root!, "Save")!.props.onPress as () => Promise<void>)();
+    });
+    await act(async () => {
+      await (
+        findPressable(activeTree!.root!, "Save Expanded Description")!.props.onPress as () => Promise<void>
+      )();
+    });
+
+    expect(mockFetch.mock.calls.map(([url]) => String(url))).toEqual([
+      "http://localhost:8080/api/inventory/42/size",
+      "http://localhost:8080/api/inventory/42/expanded-description",
+    ]);
+    expect(mockFetch.mock.calls.map(([, init]) => JSON.parse(String(init?.body)))).toEqual([
+      { size: "Saved size" },
+      { expandedDescription: "Saved expanded text" },
+    ]);
+    expect(serverItem).toEqual(expect.objectContaining({
+      size: "Saved size",
+      expandedDescription: "Saved expanded text",
+    }));
+
+    // Simulate a fresh inventory result, then unmount so the editor's local draft
+    // cannot satisfy the reopened-value assertions.
+    makeCaches(serverItem);
+    expect(inventoryCache.items[0]).toEqual(expect.objectContaining({
+      size: "Saved size",
+      expandedDescription: "Saved expanded text",
+    }));
+    routeItem = { ...inventoryCache.items[0]! };
+    await activeTree.unmount();
+    activeTree = await renderScreen();
+
+    expect(findTextInput(activeTree.root!, 'e.g. 1/2"')!.props.value).toBe("Saved size");
+    expect(findTextInput(activeTree.root!, "No expanded description yet…")!.props.value)
+      .toBe("Saved expanded text");
+  });
+
+  it("preserves an expanded-description edit made during its delayed save", async () => {
+    activeTree = await renderScreen();
+    const tree = activeTree!;
+    const expandedInput = findTextInput(tree.root!, "No expanded description yet…")!;
+    await fireEvent.changeText(expandedInput, "Submitted expanded text");
+
+    const pendingResponse = deferred<ReturnType<typeof response>>();
+    mockFetch.mockImplementation(() => pendingResponse.promise);
+    mockInvalidateAllCachesAfterSave.mockResolvedValue({ ok: true });
+
+    let saving!: Promise<void>;
+    await act(async () => {
+      saving = (findPressable(tree.root!, "Save Expanded Description")!.props.onPress as () => Promise<void>)();
+      await Promise.resolve();
+    });
+    expect(JSON.parse(String(mockFetch.mock.calls[0]![1]?.body))).toEqual({
+      expandedDescription: "Submitted expanded text",
+    });
+
+    await fireEvent.changeText(
+      findTextInput(tree.root!, "No expanded description yet…")!,
+      "Newer expanded draft",
+    );
+    const saveDetails = findPressable(tree.root!, "Save Details")!;
+    await act(async () => {
+      await (saveDetails.props.onPress as () => Promise<void>)();
+    });
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+
+    pendingResponse.resolve(response({ id: 42, expandedDescription: "Submitted expanded text" }));
+    await act(async () => { await saving; });
+    expect(findTextInput(tree.root!, "No expanded description yet…")!.props.value)
+      .toBe("Newer expanded draft");
+    expect(findPressable(tree.root!, "Save Expanded Description")!.props.disabled).toBe(false);
+  });
+
+  it("keeps a newer expanded-description draft after a delayed clear failure", async () => {
+    routeItem = makeItem({ expandedDescription: "Existing expanded text" });
+    serverItem = { ...routeItem };
+    activeTree = await renderScreen();
+    const tree = activeTree!;
+    const pendingResponse = deferred<ReturnType<typeof response>>();
+    mockFetch
+      .mockImplementationOnce(() => pendingResponse.promise)
+      .mockResolvedValueOnce(response({ id: 42, expandedDescription: "Newer expanded draft" }));
+
+    let clearing!: Promise<void>;
+    await act(async () => {
+      clearing = (findByA11yLabel(tree.root!, "Clear expanded description")!.props.onPress as () => Promise<void>)();
+      await Promise.resolve();
+    });
+    await fireEvent.changeText(
+      findTextInput(tree.root!, "No expanded description yet…")!,
+      "Newer expanded draft",
+    );
+    pendingResponse.resolve(response({ error: "Clear unavailable" }, 503));
+    await act(async () => { await clearing; });
+
+    expect(findTextInput(tree.root!, "No expanded description yet…")!.props.value)
+      .toBe("Newer expanded draft");
+    const retry = findByA11yLabel(tree.root!, "Retry saving expanded description")!;
+    await act(async () => {
+      await (retry.props.onPress as () => Promise<void>)();
+    });
+    expect(JSON.parse(String(mockFetch.mock.calls[1]![1]?.body))).toEqual({
+      expandedDescription: "Newer expanded draft",
+    });
+  });
+
+  it("ignores a scanner result delivered after Save Details starts", async () => {
+    mockUseCameraPermissions.mockReturnValue([{ granted: true }, jest.fn()]);
+    activeTree = await renderScreen();
+    const tree = activeTree!;
+    await fireEvent.press(findByA11yLabel(tree.root!, "Scan barcode with camera")!);
+    expect(mockBarcodeScanned.current).toEqual(expect.any(Function));
+
+    const descriptionInput = findTextInput(activeTree.root!, "Brief description of the part…")!;
+    await fireEvent.changeText(descriptionInput, "Submitted description");
+    const pendingResponse = deferred<ReturnType<typeof response>>();
+    mockFetch.mockImplementation(async (_url: string, init?: RequestInit) => {
+      const res = await pendingResponse.promise;
+      serverItem = { ...serverItem, description: (JSON.parse(String(init?.body)) as { description: string }).description };
+      return res;
+    });
+    let saving!: Promise<void>;
+    await act(async () => {
+      saving = (findPressable(tree.root!, "Save Details")!.props.onPress as () => Promise<void>)();
+      await Promise.resolve();
+    });
+    await act(async () => { mockBarcodeScanned.current?.({ data: "late-scanned-barcode" }); });
+    expect(hasText(activeTree.root!, "late-scanned-barcode")).toBe(false);
+
+    pendingResponse.resolve(response({ id: 42, description: "Submitted description" }));
+    await act(async () => { await saving; });
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+    expect(serverItem.barcodes ?? []).toEqual([]);
+    expect(hasText(activeTree.root!, "late-scanned-barcode")).toBe(false);
   });
 });
 
@@ -412,8 +1159,6 @@ describe("EditItemScreen — protected inventory mutations", () => {
       adminToken: null,
       isAdmin: false,
       isLoading: false,
-      pendingLidarDims: null,
-      setPendingLidarDims: jest.fn(),
     });
     activeTree = await renderScreen();
 

@@ -26,12 +26,14 @@ function compareVersions(left, right) {
   return 0;
 }
 
-const engineRangeMatch = engineRange?.match(/^>=(\d+\.\d+\.\d+)\s+<(\d+)(?:\.\d+\.\d+)?$/);
+const engineRangeMatch = engineRange?.match(/^>=(\d+\.\d+\.\d+)\s+<(\d+)(?:\.(\d+)\.(\d+))?$/);
 const minimum = engineRangeMatch ? parseVersion(engineRangeMatch[1]) : null;
-const upperMajor = engineRangeMatch ? Number(engineRangeMatch[2]) : null;
+const upper = engineRangeMatch
+  ? engineRangeMatch.slice(2, 5).map((part) => Number(part ?? 0))
+  : null;
 const declaredVersion = parseVersion(declared);
 
-if (!engineRangeMatch || !minimum || upperMajor === null) {
+if (!engineRangeMatch || !minimum || !upper) {
   issues.push(
     `package.json engines.node must be a bounded range like ">=24.12.0 <25", found ${engineRange || "<missing>"}`,
   );
@@ -41,9 +43,9 @@ if (!declaredVersion) {
 }
 if (
   minimum &&
-  upperMajor !== null &&
+  upper &&
   declaredVersion &&
-  (compareVersions(declaredVersion, minimum) < 0 || declaredVersion[0] >= upperMajor)
+  (compareVersions(declaredVersion, minimum) < 0 || compareVersions(declaredVersion, upper) >= 0)
 ) {
   issues.push(`.node-version (${declared}) is outside package.json engines.node (${engineRange})`);
 }

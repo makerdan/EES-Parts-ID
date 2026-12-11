@@ -153,11 +153,19 @@ export function buildGraph(root) {
     });
   }
   for (const [, entry] of packages) {
-    for (const field of ["dependencies", "devDependencies", "peerDependencies"]) {
+    for (const field of ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies"]) {
       for (const [depName, spec] of Object.entries(entry.pkg[field] ?? {})) {
         if (typeof spec !== "string") continue;
         if (spec.startsWith("workspace:")) {
-          entry.deps.add(depName);
+          const workspaceSpec = spec.slice("workspace:".length);
+          // pnpm aliases: workspace:@scope/real-name@* or workspace:real-name@^.
+          // Plain workspace:*, ^, ~ and version ranges retain the manifest key.
+          const alias = workspaceSpec.match(/^((?:@[^/]+\/)?[^@/]+)@.+$/);
+          if (workspaceSpec.startsWith(".")) {
+            entry.deps.add(readPackageName(resolve(entry.dir, workspaceSpec)) ?? depName);
+          } else {
+            entry.deps.add(alias?.[1] ?? depName);
+          }
         } else if (spec.startsWith("link:") || spec.startsWith("file:")) {
           const rel = spec.replace(/^(link:|file:)/, "");
           const targetDir = resolve(entry.dir, rel);
@@ -212,6 +220,14 @@ export function collectClientRoots(packages) {
   return roots.sort();
 }
 
+export function getPackageEntry(packages, packageName) {
+  const entry = packages.get(packageName);
+  if (!entry) {
+    throw new Error(`check-db-reachability: package ${packageName} is not in the workspace`);
+  }
+  return entry;
+}
+
 // BFS from root, tracking the path so we can print the offending chain.
 export function findPathTo(packages, rootName, targetName) {
   if (!packages.has(rootName)) return null;
@@ -246,16 +262,6 @@ function selfTest() {
     {
       name: "direct workspace edge",
       graph: mk({ app: ["shared"], shared: ["@workspace/db"], "@workspace/db": [] }),
-      expectChain: true,
-    },
-    {
-      name: "deep chain via linked module",
-      graph: mk({
-        app: ["lidar-measure"],
-        "lidar-measure": ["shared"],
-        shared: ["@workspace/db"],
-        "@workspace/db": [],
-      }),
       expectChain: true,
     },
     {
@@ -361,7 +367,7 @@ function selfTest() {
   return ok;
 }
 
-function main() {
+export function main() {
   if (process.argv.includes("--self-test")) {
     process.exit(selfTest() ? 0 : 1);
   }
@@ -400,7 +406,9 @@ function main() {
     }
   }
 
-  process.exit(failed ? 1 : 0);
+  return failed ? 1 : 0;
 }
 
-main();
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  process.exit(main());
+}

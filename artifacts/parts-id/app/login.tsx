@@ -1,5 +1,5 @@
 import { useSignIn } from "@clerk/expo";
-import { Link, useRouter } from "expo-router";
+import { useRouter } from "expo-router";
 import React, { useState } from "react";
 import {
   ActivityIndicator,
@@ -34,6 +34,19 @@ function getAuthErrorMessage(error: unknown, fallback: string): string {
   return fallback;
 }
 
+function getIncompleteSignInMessage(status: string): string {
+  if (status === "needs_new_password") {
+    return "This account must update its password before sign-in can continue. Contact your administrator for help resetting it.";
+  }
+  if (status === "needs_client_trust") {
+    return "This sign-in requires an additional device security check that this screen cannot complete. Contact your administrator for help.";
+  }
+  if (status === "needs_second_factor") {
+    return "This account requires an additional verification step that this screen cannot complete. Contact your administrator for help.";
+  }
+  return "Sign-in could not finish because another verification step is required. Contact your administrator for help.";
+}
+
 export default function LoginScreen() {
   const colors = useColors();
   const router = useRouter();
@@ -42,6 +55,7 @@ export default function LoginScreen() {
   const [emailAddress, setEmailAddress] = useState("");
   const [password, setPassword] = useState("");
   const [localError, setLocalError] = useState<string | null>(null);
+  const [emailSignupFocused, setEmailSignupFocused] = useState(false);
 
   const loading = fetchStatus === "fetching";
 
@@ -71,6 +85,8 @@ export default function LoginScreen() {
             }
           },
         });
+      } else {
+        setLocalError(getIncompleteSignInMessage(signIn.status));
       }
     } catch (error) {
       setLocalError(getAuthErrorMessage(error, "Sign in failed. Please try again."));
@@ -82,6 +98,10 @@ export default function LoginScreen() {
     (errors?.fields?.identifier?.message ||
       errors?.fields?.password?.message ||
       null);
+
+  const levelOneHeadingProps = {
+    "aria-level": 1,
+  } as unknown as React.ComponentProps<typeof Text>;
 
   const styles = StyleSheet.create({
     container: {
@@ -120,8 +140,34 @@ export default function LoginScreen() {
       color: colors.mutedForeground,
       textAlign: "center",
       marginTop: 6,
-      marginBottom: 28,
+      marginBottom: 18,
       fontFamily: "Inter_400Regular",
+    },
+    emailSignupButton: {
+      width: "100%",
+      minHeight: 48,
+      paddingHorizontal: 12,
+      paddingVertical: 12,
+      marginTop: 12,
+      borderWidth: 1,
+      borderColor: colors.accentForeground,
+      borderRadius: colors.radius,
+      backgroundColor: colors.accent,
+      alignItems: "center",
+      justifyContent: "center",
+    },
+    emailSignupButtonFocused: {
+      borderWidth: 2,
+      borderColor: colors.accentForeground,
+    },
+    emailSignupButtonText: {
+      fontSize: 16,
+      fontWeight: "600",
+      color: colors.accentForeground,
+      textAlign: "center",
+      lineHeight: 20,
+      flexShrink: 1,
+      fontFamily: "Inter_600SemiBold",
     },
     label: {
       fontSize: 13,
@@ -164,34 +210,20 @@ export default function LoginScreen() {
       color: colors.primaryForeground,
       fontFamily: "Inter_700Bold",
     },
-    footer: {
-      marginTop: 20,
-      alignItems: "center",
-      flexDirection: "row",
-      justifyContent: "center",
-      gap: 4,
-    },
-    footerText: {
-      fontSize: 13,
-      color: colors.mutedForeground,
-      fontFamily: "Inter_400Regular",
-    },
-    footerLink: {
-      fontSize: 13,
-      color: colors.primary,
-      fontFamily: "Inter_600SemiBold",
-    },
   });
 
   return (
     <KeyboardAvoidingView
       behavior={Platform.OS === "ios" ? "padding" : "height"}
       style={styles.container}
+      role="main"
     >
       <ScrollView style={styles.scroll} contentContainerStyle={styles.scrollContent} keyboardShouldPersistTaps="handled" showsVerticalScrollIndicator={false}>
       <View style={styles.card}>
         <Text style={styles.logo}>⚡</Text>
-        <Text style={styles.title}>Parts ID</Text>
+        <Text style={styles.title} role="heading" {...levelOneHeadingProps}>
+          Parts ID
+        </Text>
         <Text style={styles.subtitle}>
           Electrical parts identification{"\n"}& warehouse lookup
         </Text>
@@ -199,6 +231,7 @@ export default function LoginScreen() {
         <Text style={styles.label}>Email</Text>
         <KeyboardDoneInput
           style={[styles.input, displayError ? styles.inputError : null]}
+          accessibilityLabel="Email"
           value={emailAddress}
           onChangeText={setEmailAddress}
           placeholder="Enter your email"
@@ -212,6 +245,7 @@ export default function LoginScreen() {
         <Text style={styles.label}>Password</Text>
         <KeyboardDoneInput
           style={[styles.input, displayError ? styles.inputError : null]}
+          accessibilityLabel="Password"
           value={password}
           onChangeText={setPassword}
           secureTextEntry
@@ -225,9 +259,14 @@ export default function LoginScreen() {
         {displayError ? <Text style={styles.error}>{displayError}</Text> : null}
 
         <Pressable
+          testID="login-submit-button"
           style={[styles.button, loading && { opacity: 0.6 }]}
           onPress={handleSubmit}
           disabled={loading}
+          accessibilityRole="button"
+          accessibilityLabel="Sign In"
+          accessibilityState={{ disabled: loading, busy: loading }}
+          aria-busy={loading}
         >
           {loading ? (
             <ActivityIndicator color={colors.primaryForeground} />
@@ -236,15 +275,28 @@ export default function LoginScreen() {
           )}
         </Pressable>
 
-        <OAuthButtons mode="sign-in" />
+        <Pressable
+          testID="email-signup-button"
+          style={[
+            styles.emailSignupButton,
+            emailSignupFocused && styles.emailSignupButtonFocused,
+          ]}
+          onPress={() => {
+            // eslint-disable-next-line @typescript-eslint/no-explicit-any
+            router.push("/sign-up" as any);
+          }}
+          onFocus={() => setEmailSignupFocused(true)}
+          onBlur={() => setEmailSignupFocused(false)}
+          accessibilityRole="link"
+          accessibilityLabel="Create account with email"
+          focusable
+        >
+          <Text style={styles.emailSignupButtonText}>
+            Create account with email
+          </Text>
+        </Pressable>
 
-        <View style={styles.footer}>
-          <Text style={styles.footerText}>Don&apos;t have an account?</Text>
-          {/* eslint-disable-next-line @typescript-eslint/no-explicit-any */}
-          <Link href={"/sign-up" as any}>
-            <Text style={styles.footerLink}>Sign up</Text>
-          </Link>
-        </View>
+        <OAuthButtons mode="sign-in" />
       </View>
       </ScrollView>
     </KeyboardAvoidingView>

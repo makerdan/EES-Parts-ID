@@ -33,6 +33,12 @@ export function AuthGate() {
   const timeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   // Increment to restart the timeout after the user taps "Try again".
   const [retryKey, setRetryKey] = useState(0);
+  const [timeoutScope, setTimeoutScope] = useState({ clerkLoaded, isSignedIn, approvalStatus, retryKey });
+  if (timeoutScope.clerkLoaded !== clerkLoaded || timeoutScope.isSignedIn !== isSignedIn ||
+      timeoutScope.approvalStatus !== approvalStatus || timeoutScope.retryKey !== retryKey) {
+    setTimeoutScope({ clerkLoaded, isSignedIn, approvalStatus, retryKey });
+    setTimedOut(false);
+  }
 
   // Arm (or re-arm) the 15s timeout whenever loading state resets.
   useEffect(() => {
@@ -41,8 +47,6 @@ export function AuthGate() {
       clearTimeout(timeoutRef.current);
       timeoutRef.current = null;
     }
-    setTimedOut(false);
-
     // If we're still waiting for Clerk or approval status, start the countdown.
     const stillWaiting =
       !clerkLoaded ||
@@ -158,7 +162,7 @@ export function AuthGate() {
 
 const styles = StyleSheet.create({
   overlay: {
-    ...StyleSheet.absoluteFillObject,
+    ...StyleSheet.absoluteFill,
     alignItems: "center",
     justifyContent: "center",
     backgroundColor: "rgba(255,255,255,0.95)",

@@ -16,6 +16,7 @@ import {
 import { useColors } from "@/hooks/useColors";
 import { API_BASE } from "@/utils/apiBase";
 import { fetchWithAuth } from "@/utils/appAuth";
+import { formatOpOq } from "@/utils/opOqFormatting";
 
 if (Platform.OS === "android" && UIManager.setLayoutAnimationEnabledExperimental) {
   UIManager.setLayoutAnimationEnabledExperimental(true);
@@ -88,7 +89,7 @@ export function PartCard({
   const isMountedRef = useRef(true);
   const controllerRef = useRef<AbortController | null>(null);
   const fetchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const spinAnim = useRef(new Animated.Value(0)).current;
+  const [spinAnim] = useState(() => new Animated.Value(0));
   const spinLoopRef = useRef<Animated.CompositeAnimation | null>(null);
 
   const startSpin = () => {
@@ -113,13 +114,6 @@ export function PartCard({
   const triggerFetch = React.useCallback((opts?: { force?: boolean }) => {
     if (!opts?.force && fetchedRef.current) return;
     fetchedRef.current = true;
-
-    if (opts?.force) {
-      startSpin();
-      setIsRefreshing(true);
-    } else {
-      setFetchState({ status: "loading" });
-    }
 
     // Abort any previous in-flight request before starting a new one.
     if (fetchTimerRef.current !== null) {
@@ -183,18 +177,33 @@ export function PartCard({
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  useEffect(() => {
+  const [previousAutoExpand, setPreviousAutoExpand] = useState(false);
+  if (previousAutoExpand !== autoExpand) {
+    setPreviousAutoExpand(autoExpand);
     if (autoExpand) {
       setOpen(true);
-      triggerFetch();
+      if (fetchState.status === "idle") setFetchState({ status: "loading" });
     }
+  }
+  useEffect(() => {
+    if (autoExpand) triggerFetch();
   }, [autoExpand, triggerFetch]);
+  const requestFetch = (opts?: { force?: boolean }) => {
+    if (!opts?.force && fetchedRef.current) return;
+    if (opts?.force) {
+      startSpin();
+      setIsRefreshing(true);
+    } else {
+      setFetchState({ status: "loading" });
+    }
+    triggerFetch(opts);
+  };
 
   const toggle = () => {
     LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
     const next = !open;
     setOpen(next);
-    if (next) triggerFetch();
+    if (next) requestFetch();
   };
 
   const chevronName = open ? "chevron-up" : "chevron-down";
@@ -226,15 +235,15 @@ export function PartCard({
           <View
             style={[pcStyles.inventoryGrid, { borderColor: colors.border }]}
             accessible
-            accessibilityLabel={`Inventory data: OP ${orderPurchase}, OQ ${orderQuantity}`}
+            accessibilityLabel={`Inventory data: OP ${formatOpOq(orderPurchase)}, OQ ${formatOpOq(orderQuantity)}`}
           >
             <View style={[pcStyles.specRow, { borderBottomColor: colors.border }]}>
               <Text style={[pcStyles.specLabel, { color: colors.mutedForeground }]}>OP</Text>
-              <Text style={[pcStyles.specValue, { color: colors.foreground }]}>{orderPurchase}</Text>
+              <Text style={[pcStyles.specValue, { color: colors.foreground }]}>{formatOpOq(orderPurchase)}</Text>
             </View>
             <View style={[pcStyles.specRow, pcStyles.specRowLast]}>
               <Text style={[pcStyles.specLabel, { color: colors.mutedForeground }]}>OQ</Text>
-              <Text style={[pcStyles.specValue, { color: colors.foreground }]}>{orderQuantity}</Text>
+              <Text style={[pcStyles.specValue, { color: colors.foreground }]}>{formatOpOq(orderQuantity)}</Text>
             </View>
           </View>
 
@@ -311,7 +320,7 @@ export function PartCard({
                     {formatCachedAge(fetchState.data.cachedAt)}
                   </Text>
                   <Pressable
-                    onPress={() => triggerFetch({ force: true })}
+                    onPress={() => requestFetch({ force: true })}
                     hitSlop={8}
                     disabled={isRefreshing}
                     accessibilityRole="button"

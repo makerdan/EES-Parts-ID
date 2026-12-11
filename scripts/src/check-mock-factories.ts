@@ -123,53 +123,215 @@ export function resolveModulePath(rawPath: string, fromFile: string): string | n
 
 // ── Class-export detection ────────────────────────────────────────────────────
 
+interface LocalClassExport {
+  localName: string;
+  exportedName: string;
+}
+
+interface ReExportedClass {
+  modulePath: string;
+  importedName: string;
+  exportedName: string;
+}
+
+interface ImportedClassBinding {
+  modulePath: string;
+  importedName: string;
+}
+
+interface ModuleClassExports {
+  localClassNames: Set<string>;
+  directExports: Set<string>;
+  localExports: LocalClassExport[];
+  reExports: ReExportedClass[];
+  importedBindings: Map<string, ImportedClassBinding>;
+  starExports: string[];
+}
+
 /**
- * Returns the names of top-level `export class Foo` declarations in a source
- * file.  Uses a simple regex — accurate enough for well-structured TS source.
+ * Returns the exported names that resolve to class declarations, following
+ * local source re-exports. Third-party and otherwise unresolved modules stay
+ * outside the scanner's existing workspace/source boundary.
  */
 export function exportedClassNames(filePath: string): string[] {
-  if (!existsSync(filePath)) return [];
-  const src = readFileSync(filePath, "utf-8");
-  const sourceFile = ts.createSourceFile(
-    filePath,
-    src,
-    ts.ScriptTarget.Latest,
-    true,
-    filePath.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS,
-  );
-  const localClasses = new Set<string>();
-  const exportedClasses = new Set<string>();
+  const modules = new Map<string, ModuleClassExports>();
+  const loadModule = (path: string): void => {
+    const normalizedPath = resolve(path);
+    if (modules.has(normalizedPath) || !existsSync(normalizedPath)) return;
 
-  const hasExportModifier = (node: ts.Node): boolean =>
-    ts.canHaveModifiers(node) &&
-    !!ts.getModifiers(node)?.some((modifier) => modifier.kind === ts.SyntaxKind.ExportKeyword);
+    const moduleExports: ModuleClassExports = {
+      localClassNames: new Set(),
+      directExports: new Set(),
+      localExports: [],
+      reExports: [],
+      importedBindings: new Map(),
+      starExports: [],
+    };
+    // Register before visiting dependencies so cyclic barrels terminate.
+    modules.set(normalizedPath, moduleExports);
 
-  const visit = (node: ts.Node): void => {
-    if (ts.isClassDeclaration(node) && node.name) {
-      localClasses.add(node.name.text);
-      if (hasExportModifier(node)) exportedClasses.add(node.name.text);
-    }
+    const sourceFile = ts.createSourceFile(
+      normalizedPath,
+      readFileSync(normalizedPath, "utf-8"),
+      ts.ScriptTarget.Latest,
+      true,
+      scriptKindForPath(normalizedPath),
+    );
+    const hasModifier = (node: ts.Node, kind: ts.SyntaxKind): boolean =>
+      ts.canHaveModifiers(node) && !!ts.getModifiers(node)?.some((modifier) => modifier.kind === kind);
 
-    if (
-      ts.isExportDeclaration(node) &&
-      node.exportClause &&
-      ts.isNamedExports(node.exportClause)
-    ) {
-      for (const element of node.exportClause.elements) {
-        if (localClasses.has(element.propertyName?.text ?? element.name.text)) {
-          exportedClasses.add(element.name.text);
+    for (const statement of sourceFile.statements) {
+      if (ts.isClassDeclaration(statement)) {
+        if (statement.name) moduleExports.localClassNames.add(statement.name.text);
+        if (hasModifier(statement, ts.SyntaxKind.ExportKeyword)) {
+          moduleExports.directExports.add(
+            hasModifier(statement, ts.SyntaxKind.DefaultKeyword)
+              ? "default"
+              : statement.name?.text ?? "default",
+          );
         }
+        continue;
+      }
+
+      if (ts.isImportDeclaration(statement) && statement.importClause && !statement.importClause.isTypeOnly) {
+        const moduleSpecifier = getModuleSpecifierText(statement.moduleSpecifier);
+        const resolved = moduleSpecifier ? resolveModulePath(moduleSpecifier, normalizedPath) : null;
+        if (!resolved) continue;
+
+        const clause = statement.importClause;
+        if (clause.name) {
+          moduleExports.importedBindings.set(clause.name.text, {
+            modulePath: resolved,
+            importedName: "default",
+          });
+        }
+        if (clause.namedBindings && ts.isNamedImports(clause.namedBindings)) {
+          for (const element of clause.namedBindings.elements) {
+            if (element.isTypeOnly) continue;
+            moduleExports.importedBindings.set(element.name.text, {
+              modulePath: resolved,
+              importedName: element.propertyName?.text ?? element.name.text,
+            });
+          }
+        }
+        continue;
+      }
+
+      if (ts.isExportDeclaration(statement) && !statement.isTypeOnly) {
+        const moduleSpecifier = getModuleSpecifierText(statement.moduleSpecifier);
+        const resolved = moduleSpecifier ? resolveModulePath(moduleSpecifier, normalizedPath) : null;
+
+        if (!statement.exportClause) {
+          if (resolved) moduleExports.starExports.push(resolved);
+          continue;
+        }
+
+        if (!ts.isNamedExports(statement.exportClause)) continue;
+        for (const element of statement.exportClause.elements) {
+          if (element.isTypeOnly) continue;
+          const importedName = element.propertyName?.text ?? element.name.text;
+          if (resolved) {
+            moduleExports.reExports.push({
+              modulePath: resolved,
+              importedName,
+              exportedName: element.name.text,
+            });
+          } else if (!moduleSpecifier) {
+            moduleExports.localExports.push({
+              localName: importedName,
+              exportedName: element.name.text,
+            });
+          }
+        }
+        continue;
+      }
+
+      if (ts.isExportAssignment(statement) && ts.isIdentifier(statement.expression)) {
+        moduleExports.localExports.push({
+          localName: statement.expression.text,
+          exportedName: "default",
+        });
       }
     }
 
-    if (ts.isExportAssignment(node) && ts.isIdentifier(node.expression)) {
-      if (localClasses.has(node.expression.text)) exportedClasses.add("default");
+    const referencedModules = new Set<string>([
+      ...moduleExports.starExports,
+      ...moduleExports.reExports.map(({ modulePath: source }) => source),
+    ]);
+    for (const { localName } of moduleExports.localExports) {
+      const imported = moduleExports.importedBindings.get(localName);
+      if (imported) referencedModules.add(imported.modulePath);
     }
-
-    ts.forEachChild(node, visit);
+    for (const referencedPath of referencedModules) loadModule(referencedPath);
   };
-  visit(sourceFile);
-  return [...exportedClasses];
+
+  const scriptKindForPath = (path: string): ts.ScriptKind => {
+    switch (extname(path).toLowerCase()) {
+      case ".tsx":
+        return ts.ScriptKind.TSX;
+      case ".jsx":
+        return ts.ScriptKind.JSX;
+      case ".js":
+      case ".mjs":
+      case ".cjs":
+        return ts.ScriptKind.JS;
+      default:
+        return ts.ScriptKind.TS;
+    }
+  };
+  const getModuleSpecifierText = (
+    node: ts.Expression | undefined,
+  ): string | null =>
+    node && (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node))
+      ? node.text
+      : null;
+
+  if (!existsSync(filePath)) return [];
+  loadModule(filePath);
+
+  const exportedByModule = new Map<string, Set<string>>();
+  for (const [path, moduleExports] of modules) {
+    exportedByModule.set(path, new Set(moduleExports.directExports));
+  }
+
+  // Resolve exports as a monotonic fixed point. Unlike a recursive early
+  // return, this preserves class names that cross a cycle through named links.
+  let changed = true;
+  while (changed) {
+    changed = false;
+    const addExport = (modulePath: string, exportedName: string): void => {
+      const names = exportedByModule.get(modulePath);
+      if (names && !names.has(exportedName)) {
+        names.add(exportedName);
+        changed = true;
+      }
+    };
+
+    for (const [path, moduleExports] of modules) {
+      for (const { localName, exportedName } of moduleExports.localExports) {
+        if (moduleExports.localClassNames.has(localName)) {
+          addExport(path, exportedName);
+          continue;
+        }
+        const imported = moduleExports.importedBindings.get(localName);
+        if (imported && exportedByModule.get(imported.modulePath)?.has(imported.importedName)) {
+          addExport(path, exportedName);
+        }
+      }
+
+      for (const { modulePath: source, importedName, exportedName } of moduleExports.reExports) {
+        if (exportedByModule.get(source)?.has(importedName)) addExport(path, exportedName);
+      }
+
+      for (const source of moduleExports.starExports) {
+        for (const exportedName of exportedByModule.get(source) ?? []) {
+          if (exportedName !== "default") addExport(path, exportedName);
+        }
+      }
+    }
+  }
+
+  return [...(exportedByModule.get(resolve(filePath)) ?? [])];
 }
 
 // ── jest.mock call parsing ────────────────────────────────────────────────────

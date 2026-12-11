@@ -30,6 +30,7 @@ jest.mock("expo-camera", () => {
 });
 
 jest.mock("@workspace/api-client-react", () => ({
+  ...jest.requireActual("@workspace/api-client-react"),
   lookupByBarcode: jest.fn(),
   useUpdateItemBarcodes: jest.fn(() => ({ mutateAsync: jest.fn() })),
 }));

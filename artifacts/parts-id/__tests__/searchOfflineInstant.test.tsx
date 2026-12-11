@@ -37,6 +37,7 @@ jest.mock("expo-router", () => ({
 const mockUseSearchInventory = jest.fn();
 
 jest.mock("@workspace/api-client-react", () => ({
+  ...jest.requireActual("@workspace/api-client-react"),
   useSearchInventory:  (...args: unknown[]) => mockUseSearchInventory(...args),
   useAiIdentifyPart:   jest.fn(() => ({ mutateAsync: jest.fn(), isPending: false, isSuccess: false, isError: false, reset: jest.fn() })),
   setAuthTokenGetter:  jest.fn(),
@@ -195,17 +196,23 @@ jest.mock("@/utils/appAuth", () => ({
 
 jest.mock("@/utils/useTrackScreen", () => ({ useTrackScreen: jest.fn() }));
 
-jest.mock("@/utils/searchHistory", () => ({
-  appendQueryHistory:  jest.fn().mockResolvedValue(undefined),
-  appendViewedHistory: jest.fn().mockResolvedValue(undefined),
-  clearQueryHistory:   jest.fn().mockResolvedValue(undefined),
-  clearViewedHistory:  jest.fn().mockResolvedValue(undefined),
-  loadQueryHistory:    jest.fn().mockResolvedValue([]),
-  loadViewedHistory:   jest.fn().mockResolvedValue([]),
-}));
+jest.mock("@/contexts/UserHistoryContext", () => {
+  const value = {
+    history: { queryHistory: [], viewedHistory: [], scanHistory: [] },
+    status: "ready",
+    recordQuery: jest.fn().mockResolvedValue(undefined),
+    clearQueries: jest.fn().mockResolvedValue(undefined),
+    recordViewed: jest.fn().mockResolvedValue(undefined),
+    clearViewed: jest.fn().mockResolvedValue(undefined),
+    recordScan: jest.fn().mockResolvedValue(undefined),
+    clearScans: jest.fn().mockResolvedValue(undefined),
+  };
+  return { useUserHistory: () => value };
+});
 
 jest.mock("@/utils/searchResetEvent", () => ({
   searchResetEvent: { subscribe: jest.fn(() => jest.fn()), emit: jest.fn() },
+  searchRefreshEvent: { subscribe: jest.fn(() => jest.fn()), emit: jest.fn() },
 }));
 
 jest.mock("@/utils/translateQuery", () => ({
@@ -303,6 +310,7 @@ jest.mock("@/utils/mapViewport", () => ({
   makeTileViewBox:     jest.fn(),
   tileGridSize:        jest.fn().mockReturnValue(1),
   zoomStopForScale:    jest.fn().mockReturnValue(0),
+  tileLevelForScale:   jest.fn().mockReturnValue(0),
 }));
 
 jest.mock("@/hooks/useScanHistory", () => ({
@@ -543,5 +551,63 @@ describe("SearchScreen truly-offline fast path (isConnected: false)", () => {
     const textAfter = gatherText(result.root!);
     expect(textAfter).toContain("Offline search unavailable");
     expect(textAfter).toContain("Connect to the internet and search once to enable offline mode");
+  });
+
+  it("routes keyboard submission through offline search once with the latest query", async () => {
+    mockResolveOfflineFallback.mockReturnValue({ results: [], cacheType: "fuse" });
+
+    const result = await mountScreen();
+    const input = () =>
+      result.root!.queryAll(
+        (node: Inst) => (node.type as unknown as string) === "keyword-input",
+        { includeSelf: true },
+      )[0]!;
+
+    await act(async () => {
+      fireEvent.changeText(input(), "relay 2");
+    });
+    expect(input().props.returnKeyType).toBe("search");
+    expect(input().props.submitBehavior).toBe("submit");
+    expect(input().props.onSubmitEditing).toEqual(expect.any(Function));
+    await act(async () => {
+      fireEvent(input(), "submitEditing", { nativeEvent: { text: "relay 2" } });
+    });
+    await flushMicrotasks();
+
+    expect(mockResolveOfflineFallback).toHaveBeenCalledTimes(1);
+    expect(mockResolveOfflineFallback.mock.calls[0]![0]).toMatchObject({
+      keywords: "RELAY 2",
+    });
+    expect(mutateFn).not.toHaveBeenCalled();
+  });
+
+  it("keeps the Search button on the same offline search path", async () => {
+    mockResolveOfflineFallback.mockReturnValue({ results: [], cacheType: "fuse" });
+
+    const result = await mountScreen();
+    const input = () =>
+      result.root!.queryAll(
+        (node: Inst) => (node.type as unknown as string) === "keyword-input",
+        { includeSelf: true },
+      )[0]!;
+    const searchButton = () =>
+      result.root!.queryAll(
+        (node: Inst) => node.props.accessibilityLabel === "Search",
+        { includeSelf: true },
+      )[0]!;
+
+    await act(async () => {
+      fireEvent.changeText(input(), "vendor relay");
+    });
+    await act(async () => {
+      fireEvent.press(searchButton());
+    });
+    await flushMicrotasks();
+
+    expect(mockResolveOfflineFallback).toHaveBeenCalledTimes(1);
+    expect(mockResolveOfflineFallback.mock.calls[0]![0]).toMatchObject({
+      keywords: "VENDOR RELAY",
+    });
+    expect(mutateFn).not.toHaveBeenCalled();
   });
 });

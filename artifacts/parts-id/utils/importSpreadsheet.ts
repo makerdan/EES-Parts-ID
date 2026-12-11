@@ -21,6 +21,8 @@ export const CATALOG_ALIASES = [
 ];
 export const DESC_ALIASES = ["description", "desc", "name", "product", "productname", "title", "item description"];
 export const BIN_ALIASES = ["bin", "bin location", "binlocation", "location", "loc", "shelf", "aisle", "bin#", "bin no"];
+export const PRIMARY_BIN_ALIASES = ["primary bin", "primarybin", "primary bin location", "primarybinlocation", "primary location", "primarylocation", "bin location 1", "binlocation1", "bin 1", "bin1"];
+export const SECONDARY_BIN_ALIASES = ["secondary bin", "secondarybin", "secondary bin location", "secondarybinlocation", "secondary location", "secondarylocation", "bin location 2", "binlocation2", "bin 2", "bin2"];
 export const BARCODE_ALIASES = ["barcode", "barcodes", "barcode#", "upc", "ean", "gtin"];
 export const OP_ALIASES = ["op", "order purchase", "orderpurchase", "order purchase qty", "orderpurchaseqty"];
 export const OQ_ALIASES = ["oq", "order quantity", "orderquantity", "order qty", "orderqty"];
@@ -68,6 +70,8 @@ export function normalizeSpreadsheetRows(
 
   const descCol = findSpreadsheetColumn(headers, DESC_ALIASES);
   const binCol = findSpreadsheetColumn(headers, BIN_ALIASES);
+  const primaryBinCol = findSpreadsheetColumn(headers, PRIMARY_BIN_ALIASES);
+  const secondaryBinCol = findSpreadsheetColumn(headers, SECONDARY_BIN_ALIASES);
   const barcodeCol = findSpreadsheetColumn(headers, BARCODE_ALIASES);
   const opCol = findSpreadsheetColumn(headers, OP_ALIASES);
   const oqCol = findSpreadsheetColumn(headers, OQ_ALIASES);
@@ -78,16 +82,36 @@ export function normalizeSpreadsheetRows(
     const vendor = vendorCol >= 0 ? cells[vendorCol] ?? "" : "";
     const catalog = catalogCol >= 0 ? cells[catalogCol] ?? "" : "";
     if (!vendor && !catalog) continue;
+    const primaryBin = primaryBinCol >= 0 ? cells[primaryBinCol] ?? "" : "";
+    const secondaryBin = secondaryBinCol >= 0 ? cells[secondaryBinCol] ?? "" : "";
+    const combinedBins = binCol >= 0 ? parseBinCell(cells[binCol] ?? "") : [];
+    const binLocations = [...combinedBins, ...parseBinCell(primaryBin), ...parseBinCell(secondaryBin)]
+      .filter((bin, index, all) => all.indexOf(bin) === index);
+    const opValue = opCol >= 0 ? cells[opCol] ?? "" : "";
+    const oqValue = oqCol >= 0 ? cells[oqCol] ?? "" : "";
     rows.push({
       vendor: vendor || "UNKNOWN",
       catalog: catalog || "UNKNOWN",
       description: descCol >= 0 ? cells[descCol] ?? "" : "",
-      binLocations: binCol >= 0 ? parseBinCell(cells[binCol] ?? "") : [],
+      binLocations,
       barcodes: barcodeCol >= 0
         ? (cells[barcodeCol] ?? "").split(/[,;|]/).map(barcode => barcode.trim()).filter(barcode => barcode.length > 0)
         : [],
-      ...(opCol >= 0 ? { op: parseOptionalInteger(cells[opCol] ?? "", "OP", i + 1), opProvided: true } : {}),
-      ...(oqCol >= 0 ? { oq: parseOptionalInteger(cells[oqCol] ?? "", "OQ", i + 1), oqProvided: true } : {}),
+      descriptionProvided: descCol >= 0,
+      binLocationsProvided: binCol >= 0 || primaryBinCol >= 0 || secondaryBinCol >= 0,
+      primaryBinProvided: primaryBinCol >= 0,
+      secondaryBinProvided: secondaryBinCol >= 0,
+      barcodesProvided: barcodeCol >= 0,
+      ...(opCol >= 0 ? {
+        op: parseOptionalInteger(opValue, "OP", i + 1),
+        opProvided: true,
+        opValueProvided: Boolean(opValue.trim()),
+      } : {}),
+      ...(oqCol >= 0 ? {
+        oq: parseOptionalInteger(oqValue, "OQ", i + 1),
+        oqProvided: true,
+        oqValueProvided: Boolean(oqValue.trim()),
+      } : {}),
     });
   }
   return rows;

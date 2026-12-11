@@ -26,6 +26,11 @@ export type PartOnShelf = {
   bin: ParsedBin;
 };
 
+export type ExactBinTarget = {
+  itemId: number;
+  binCode: string;
+};
+
 export type ShelfNode = {
   shelfHundreds: number;
   label: string;
@@ -157,6 +162,30 @@ export function buildAisleHierarchy(inventory: Array<InventoryItem>): AisleHiera
   aisles.sort((a, b) => a.aisleNum - b.aisleNum);
 
   return { aisles, unsorted: { parts: unsorted } };
+}
+
+/**
+ * Resolve an exact bin only when both its inventory item and normalized code
+ * still exist. Matching only the code could highlight another part that moved
+ * into the same location after the map was opened.
+ */
+export function findExactBinTarget(
+  hierarchy: AisleHierarchy,
+  target: ExactBinTarget,
+): PartOnShelf | null {
+  const normalizedCode = parseBin(target.binCode)?.raw;
+  if (!normalizedCode) return null;
+  for (const aisle of hierarchy.aisles) {
+    for (const section of aisle.sections) {
+      for (const shelf of section.shelves) {
+        const match = shelf.parts.find(
+          (part) => part.item.id === target.itemId && part.bin.raw === normalizedCode,
+        );
+        if (match) return match;
+      }
+    }
+  }
+  return null;
 }
 
 export function filterSections(

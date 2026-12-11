@@ -189,7 +189,7 @@ export function BarcodeAddPart({ scrollY = 0 }: BarcodeAddPartProps) {
   const [cameraBypass, setCameraBypass] = useState(false);
   const [cameraStarted, setCameraStarted] = useState(false);
   const cameraViewSizeRef = useRef<{ width: number; height: number }>({ width: 0, height: 0 });
-  const cameraWrapperRef = useRef<View>(null);
+  const cameraWrapperRef = useRef<React.ComponentRef<typeof View>>(null);
 
   useFocusEffect(
     useCallback(() => {
@@ -913,7 +913,7 @@ export function BarcodeAddPart({ scrollY = 0 }: BarcodeAddPartProps) {
           {!cameraStarted ? (
             <>
               <View style={[apStyles.camera, { backgroundColor: "#111" }]} />
-              <View style={[StyleSheet.absoluteFillObject, { alignItems: "center", justifyContent: "center" }]}>
+              <View style={[StyleSheet.absoluteFill, { alignItems: "center", justifyContent: "center" }]}>
                 <Pressable
                   onPress={() => setCameraStarted(true)}
                   style={[apStyles.cameraStartBtn, { backgroundColor: colors.primary }]}
@@ -1407,7 +1407,7 @@ const apStyles = StyleSheet.create({
   },
   camera: { flex: 1, width: "100%", height: "100%" },
   viewfinderOverlay: {
-    ...StyleSheet.absoluteFillObject,
+    ...StyleSheet.absoluteFill,
     alignItems: "center",
     justifyContent: "center",
   },

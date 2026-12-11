@@ -11,6 +11,7 @@ import {
   compareStructuralConfig,
   redactStructuralConfig,
 } from "../lib/replit-config-parity.mjs";
+import { assertPortContract, readArtifactManifests, readArtifactPackages } from "../dev-port-contract.mjs";
 import { getTierSteps, TIERS } from "../validation-steps.mjs";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
@@ -42,6 +43,27 @@ function parseToml(source, label) {
 
 const source = readFileSync(REPLIT_PATH, "utf8");
 const config = parseToml(source, ".replit must be valid TOML");
+assert.deepEqual(
+  assertPortContract({ replit: source }),
+  [],
+  "port contract must accept the registered validation workflow commands",
+);
+for (const enabled of ["true", "false"]) {
+  assert.match(assertPortContract({
+    replit: source.replace(/^isValidation = (?:true|false)$/gm, `isValidation = ${enabled}`),
+  }).join("\n"), /automatic completion must select exactly one canonical validation tier/,
+  "port contract must reject completion fan-out and an empty automatic selection");
+}
+assert.match(
+  assertPortContract({
+    replit: source.replace(
+      'args = "pnpm run test-standard:observed"',
+      'args = "pnpm run test-standard"',
+    ),
+  }).join("\n"),
+  /test-standard must invoke pnpm run test-standard:observed/,
+  "port contract must reject the obsolete standard workflow command",
+);
 const gateScript = resolve(ROOT, "scripts/check-gate-integrity.sh");
 
 function runGateFixture(fixture) {
@@ -75,16 +97,129 @@ assert.deepEqual(config.postMerge, {
 });
 assert.equal(config.nix?.channel, "stable-25_05");
 assert.equal(config.workflows?.runButton, "Project");
-assert.deepEqual(config.ports, [
-  { localPort: 3001, externalPort: 4200 },
-  { localPort: 8080, externalPort: 8080 },
-  { localPort: 8081, externalPort: 80 },
-  { localPort: 8082, externalPort: 3001 },
-  { localPort: 8083, externalPort: 3003 },
+const expectedPortBindings = [
+  // Other services use artifact path routing; do not restore retired aliases.
   { localPort: 19000, externalPort: 5000 },
-  { localPort: 22660, externalPort: 3000 },
-  { localPort: 22661, externalPort: 3002 },
-]);
+];
+
+// Replit's own environment setup may add plain service mappings beside the
+// Parts ID preview binding (owner decision 2026-12-05). Accept those only as
+// exact { localPort, externalPort } integer pairs that are unique, never touch
+// the 19000 / 5000 preview binding, and never restore the retired 8082 / 3001.
+function isPlatformServiceBinding(port) {
+  return Object.keys(port).sort().join(",") === "externalPort,localPort" &&
+    Number.isInteger(port.localPort) && Number.isInteger(port.externalPort) &&
+    port.localPort > 0 && port.localPort <= 65535 && port.externalPort > 0 && port.externalPort <= 65535 &&
+    port.localPort !== 19000 && port.externalPort !== 5000 &&
+    port.localPort !== 8082 && port.externalPort !== 3001;
+}
+
+function assertPortBindings(ports) {
+  const preview = [];
+  const platform = [];
+  for (const port of ports) {
+    // Managed Expo previews may expose their existing localhost binding.
+    // Accept only this optional flag, not additional properties.
+    if (port.localPort === 19000 && port.exposeLocalhost === true) {
+      const { exposeLocalhost, ...binding } = port;
+      preview.push(binding);
+    } else if (isPlatformServiceBinding(port)) {
+      platform.push(port);
+    } else {
+      preview.push(port);
+    }
+  }
+  assert.deepEqual(preview, expectedPortBindings);
+  assert.equal(new Set(platform.map((port) => port.localPort)).size, platform.length,
+    "platform service mappings must not repeat a local port");
+  assert.equal(new Set(platform.map((port) => port.externalPort)).size, platform.length,
+    "platform service mappings must not repeat a public port");
+}
+assertPortBindings(config.ports);
+assertPortBindings(expectedPortBindings);
+assertPortBindings(expectedPortBindings.map((port) =>
+  port.localPort === 19000 ? { ...port, exposeLocalhost: true } : port));
+assert.throws(() => assertPortBindings(expectedPortBindings.map((port) =>
+  port.localPort === 19000 ? { ...port, externalPort: 5001, exposeLocalhost: true } : port)),
+{ code: "ERR_ASSERTION" });
+assert.throws(() => assertPortBindings(expectedPortBindings.map((port) =>
+  ({ ...port, localPort: 3001, exposeLocalhost: true }))),
+{ code: "ERR_ASSERTION" });
+assert.throws(() => assertPortBindings(expectedPortBindings.map((port) =>
+  port.localPort === 19000 ? { ...port, exposeLocalhost: false } : port)),
+{ code: "ERR_ASSERTION" });
+assert.throws(() => assertPortBindings([
+  ...expectedPortBindings, { localPort: 8082, externalPort: 3001 },
+]), { code: "ERR_ASSERTION" }, "original stale mapping must not return");
+assert.throws(() => assertPortBindings(expectedPortBindings.filter((port) =>
+  port.localPort !== 19000)), { code: "ERR_ASSERTION" });
+assertPortBindings([...expectedPortBindings, { localPort: 8080, externalPort: 8080 },
+  { localPort: 22660, externalPort: 3000 }]);
+for (const extra of [
+  { localPort: 8080, externalPort: 8080, exposeLocalhost: true },
+  { localPort: 19001, externalPort: 5000 },
+  { localPort: 19000, externalPort: 5001 },
+  { localPort: 8083, externalPort: 3001 },
+  { localPort: 1.5, externalPort: 4000 },
+]) {
+  assert.throws(() => assertPortBindings([...expectedPortBindings, extra]),
+    { code: "ERR_ASSERTION" }, `unsafe extra mapping ${JSON.stringify(extra)}`);
+}
+assert.throws(() => assertPortBindings([...expectedPortBindings,
+  { localPort: 8080, externalPort: 8080 }, { localPort: 8080, externalPort: 8090 }]),
+{ code: "ERR_ASSERTION" }, "duplicate platform local ports");
+
+// Exercise the shared guard used by port-guard, not just this exact port list.
+const manifests = readArtifactManifests();
+const packages = readArtifactPackages();
+function rejectsPreview(overrides, diagnostic, label) {
+  assert.match(assertPortContract({
+    replit: source, artifactManifests: manifests, artifactPackages: packages, ...overrides,
+  }).join("\n"), diagnostic, label);
+}
+const expoExposure = /\[\[ports\]\]\nlocalPort = 19000\nexternalPort = 5000\n(?:exposeLocalhost = true\n)?/;
+assert.match(source, expoExposure);
+rejectsPreview({ replit: source + "\n[[ports]]\nlocalPort = 8082\nexternalPort = 3001\n" },
+  /retire obsolete local 8082 \/ public 3001/, "R1 original stale configuration");
+for (const replacement of ["", "[[ports]]\nlocalPort = 19000\nexternalPort = 5001\n",
+  "[[ports]]\nlocalPort = 8083\nexternalPort = 5000\n",
+  "[[ports]]\nlocalPort = 19000\nexternalPort = 5000\nexposeLocalhost = false\n"]) {
+  rejectsPreview({ replit: source.replace(expoExposure, replacement) },
+    /requires exactly one local 19000 \/ public 5000/, "R2 missing/wrong Expo exposure");
+}
+rejectsPreview({ replit: source + "\n[[ports]]\nlocalPort = 19000\nexternalPort = 5000\n" },
+  /requires exactly one/, "R2 duplicate Expo exposure");
+for (const [before, after] of [
+  ['previewPath = "/"', 'previewPath = "/wrong"'],
+  ['router = "expo-domain"', 'router = "application"'],
+  ['paths = [ "/" ]', 'paths = [ "/wrong" ]'],
+  ['localPort = 19000', 'localPort = 19001'],
+  ['BASE_PATH = "/"', 'BASE_PATH = "/wrong"'],
+  ['name = "expo"\npaths', 'name = "wrong"\npaths'],
+  ['ensurePreviewReachable = "/status"', 'ensurePreviewReachable = "/wrong"'],
+]) {
+  assert(manifests.expo.includes(before), `fixture must mutate ${before}`);
+  rejectsPreview({ artifactManifests: { ...manifests, expo: manifests.expo.replace(before, after) } },
+    /Parts ID preview|artifact manifest localPort drift/, `R2 artifact mismatch ${before}`);
+}
+for (const [before, after] of [
+  ['artifactId = "artifacts/parts-id"', 'artifactId = "wrong"'],
+  ['router = "expo-domain"', 'router = "application"'],
+  ['ensurePreviewReachable = "/status"', 'ensurePreviewReachable = "/wrong"'],
+  ['waitForPort = 19000', 'waitForPort = 19001'],
+  ['PORT = "19000"', 'PORT = "19001"'],
+  ['BASE_PATH = "/"', 'BASE_PATH = "/wrong"'],
+  ['args = "pnpm --filter @workspace/parts-id run dev"', 'args = "pnpm wrong"'],
+]) {
+  assert(source.includes(before), `fixture must mutate ${before}`);
+  rejectsPreview({ replit: source.replace(before, after) },
+    /Parts ID preview workflow|workflow port drift for expo/, `R2 workflow mismatch ${before}`);
+}
+for (const flag of ["--localhost", "--port $PORT"]) {
+  rejectsPreview({ artifactPackages: { ...packages, expo: {
+    ...packages.expo, scripts: { ...packages.expo.scripts, dev: packages.expo.scripts.dev.replace(flag, "") },
+  } } }, /preserve Expo --localhost --port/, `R2 transport mismatch ${flag}`);
+}
 
 const workflows = new Map(
   config.workflows.workflow.map((workflow) => [workflow.name, workflow]),
@@ -105,11 +240,35 @@ assert.equal(workflows.get("Project")?.tasks?.length, 1);
 assert.equal(workflows.get("Project")?.tasks?.[0]?.task, "workflow.run");
 assert.equal(workflows.get("Project")?.tasks?.[0]?.args, "test-fast");
 for (const name of validationWorkflowNames) {
-  assert.equal(workflows.get(name)?.metadata?.isValidation, true);
   assert.equal(workflows.get(name)?.tasks?.length, 1);
   assert.equal(workflows.get(name)?.tasks?.[0]?.task, "shell.exec");
-  assert.equal(workflows.get(name)?.tasks?.[0]?.args, `pnpm run ${name}`);
+  assert.equal(
+    workflows.get(name)?.tasks?.[0]?.args,
+    name === "test-standard" ? "pnpm run test-standard:observed" : `pnpm run ${name}`,
+  );
 }
+function assertSingleCompletionTarget(workflowList) {
+  const targets = workflowList.filter((workflow) => workflow.metadata?.isValidation === true);
+  assert.equal(targets.length, 1, "automatic completion must select exactly one validation tier");
+  assert(validationWorkflowNames.includes(targets[0].name),
+    "automatic completion target must be a canonical validation tier");
+  return targets[0].name;
+}
+assertSingleCompletionTarget(config.workflows.workflow);
+for (const active of [[], validationWorkflowNames, ["Project"]]) {
+  assert.throws(() => assertSingleCompletionTarget(config.workflows.workflow.map((workflow) => ({
+    ...workflow, metadata: { ...workflow.metadata, isValidation: active.includes(workflow.name) },
+  }))), { code: "ERR_ASSERTION" }, "empty, multi-tier and non-tier completion targets must reject");
+}
+for (const selected of validationWorkflowNames) {
+  assert.equal(assertSingleCompletionTarget(config.workflows.workflow.map((workflow) => ({
+    ...workflow, metadata: { ...workflow.metadata, isValidation: workflow.name === selected },
+  }))), selected, "every tier remains selectable without changing its workload");
+}
+assert(
+  getTierSteps("fast").some(([name]) => name === "protected-map-timeout-contract"),
+  "fast validation must run the protected-map timeout contract",
+);
 assert(
   getTierSteps("heavy").some(([name]) => name === "protected-map-concurrency"),
   "heavy validation must retain the protected-map concurrency smoke step",

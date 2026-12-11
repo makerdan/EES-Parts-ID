@@ -20,20 +20,27 @@ export function usePersistedCollapse(
   defaultValue: boolean = true,
 ): [boolean, () => void, (v: boolean) => void, boolean] {
   const [collapsed, setCollapsedState] = useState<boolean>(defaultValue);
-  const [isLoaded, setIsLoaded] = useState(false);
+  const [loadedKey, setLoadedKey] = useState<string | null>(null);
+  const [previousKey, setPreviousKey] = useState(key);
+  if (previousKey !== key) {
+    setPreviousKey(key);
+    setLoadedKey(null);
+  }
 
   useEffect(() => {
-    setIsLoaded(false);
+    let active = true;
     AsyncStorage.getItem(key)
       .then(stored => {
+        if (!active) return;
         if (stored !== null) {
           setCollapsedState(stored === "1");
         }
-        setIsLoaded(true);
+        setLoadedKey(key);
       })
       .catch(() => {
-        setIsLoaded(true);
+        if (active) setLoadedKey(key);
       });
+    return () => { active = false; };
   }, [key]);
 
   const setCollapsed = useCallback(
@@ -56,5 +63,5 @@ export function usePersistedCollapse(
     });
   }, [key]);
 
-  return [collapsed, toggleCollapsed, setCollapsed, isLoaded];
+  return [collapsed, toggleCollapsed, setCollapsed, loadedKey === key];
 }

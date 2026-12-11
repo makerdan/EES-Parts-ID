@@ -10,6 +10,7 @@ import aiRouter from "./ai";
 import authRouter from "./auth";
 import catalogPdfRouter from "./catalogPdf";
 import catalogPdfUploadRouter from "./catalogPdfUpload";
+import clerkWebhookRouter from "./clerkWebhook";
 import contactRouter from "./contact";
 import dictionariesRouter from "./dictionaries";
 import floorPlanRouter from "./floorPlan";
@@ -26,6 +27,7 @@ import warehouseZonesRouter from "./warehouseZones";
 const router: IRouter = Router();
 
 router.use(healthRouter);
+router.use("/webhooks", clerkWebhookRouter);
 router.use("/auth", authRouter);
 router.use("/inventory", inventoryRouter);
 router.use("/inventory", inventoryCategoriesRouter);

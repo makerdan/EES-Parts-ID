@@ -1,0 +1,233 @@
+diff --git a/artifacts/parts-id/__tests__/searchEditKeywordFlow.test.tsx b/artifacts/parts-id/__tests__/searchEditKeywordFlow.test.tsx
+index 250148af..97ad2121 100644
+--- a/artifacts/parts-id/__tests__/searchEditKeywordFlow.test.tsx
++++ b/artifacts/parts-id/__tests__/searchEditKeywordFlow.test.tsx
+@@ -498,6 +498,54 @@ afterEach(async () => {
+ });
+ 
+ describe("Search → Edit Part multi-field flow", () => {
++  it("replaces an existing bin and updates the selected result without another search", async () => {
++    searchTree = await render(
++      <QueryClientProvider client={queryClient}>
++        <SearchScreen />
++      </QueryClientProvider>,
++    );
++
++    const searchInput = findHost(searchTree.root!, "keyword-input");
++    await fireEvent.changeText(searchInput!, "old keyword");
++    await fireEvent.press(findPressable(searchTree.root!, "Search")!);
++    await waitFor(() => {
++      expect(cardText(searchTree!.root!, "PART-X")).toContain("A1-04");
++    });
++
++    await fireEvent.press(findPressable(searchTree.root!, "Edit Part")!);
++    editTree = await render(
++      <QueryClientProvider client={queryClient}>
++        <EditItemScreen />
++      </QueryClientProvider>,
++    );
++
++    const originalBin = findPressable(editTree.root!, "A1-04");
++    expect(originalBin).not.toBeNull();
++    await fireEvent.press(originalBin!);
++    expect(findPressable(editTree.root!, "A1-04")).toBeNull();
++
++    const binInput = findTextInput(editTree.root!, "e.g. A1-04");
++    await fireEvent.changeText(binInput!, "B2-07");
++    await fireEvent.press(findPressable(editTree.root!, "+ Add")!);
++    expect(findPressable(editTree.root!, "B2-07")).not.toBeNull();
++
++    await fireEvent.press(findPressable(editTree.root!, "Save Details")!);
++    await waitFor(() => {
++      expect(mockBinsMutateAsync).toHaveBeenCalledWith({
++        id: 42,
++        data: { binLocations: ["B2-07"] },
++      });
++      expect(cardText(searchTree!.root!, "PART-X")).toContain("B2-07");
++    });
++
++    const selectedCard = cardText(searchTree.root!, "PART-X");
++    expect(selectedCard).toContain("B2-07");
++    expect(selectedCard).not.toContain("A1-04");
++    expect(mockFetch.mock.calls.filter(([url]) =>
++      String(url).includes("/api/inventory/search"),
++    )).toHaveLength(1);
++  });
++
+   it("keeps the newest same-query search when older network, timeout, offline, AI, and cache work finishes last", async () => {
+     const storedValues: Record<string, string> = {};
+     let holdQueryCacheRead = true;
+diff --git a/artifacts/parts-id/__tests__/sharedPartSaveCoordinator.test.ts b/artifacts/parts-id/__tests__/sharedPartSaveCoordinator.test.ts
+index 5a3cac10..e28fcf23 100644
+--- a/artifacts/parts-id/__tests__/sharedPartSaveCoordinator.test.ts
++++ b/artifacts/parts-id/__tests__/sharedPartSaveCoordinator.test.ts
+@@ -18,7 +18,11 @@ import {
+   coordinateSharedPartSave,
+   normalizeSharedPartDraft,
+   type SharedPartSaveCacheContext,
++  type SharedPartSaveCapabilities,
++  type SharedPartSaveDraft,
++  type SharedPartSaveWriters,
+ } from "@/utils/sharedPartSaveCoordinator";
++import type { InventorySaveField } from "@/utils/inventoryWrite";
+ 
+ function makeItem(overrides: Partial<InventoryItem> = {}): InventoryItem {
+   return {
+@@ -114,6 +118,157 @@ describe("coordinateSharedPartSave", () => {
+     },
+   );
+ 
++  type WriterMappingCase = {
++    name: string;
++    field: InventorySaveField;
++    current: InventoryItem;
++    changes: Partial<SharedPartSaveDraft>;
++    capabilities?: SharedPartSaveCapabilities;
++    writerValue: unknown;
++    response: InventoryItem;
++    committed: Partial<InventoryItem>;
++  };
++
++  const dimensions = { length: 1, width: 2, height: 3, diameter: 4 };
++  const mappingCases: Array<WriterMappingCase> = [
++    {
++      name: "description",
++      field: "description",
++      current: makeItem(),
++      changes: { description: "  New description  " },
++      writerValue: "New description",
++      response: makeItem({ description: "SERVER description" }),
++      committed: { description: "SERVER description" },
++    },
++    {
++      name: "bins",
++      field: "bins",
++      current: makeItem(),
++      changes: { bins: ["B2-07"], pendingBin: "" },
++      writerValue: ["B2-07"],
++      response: makeItem({ binLocations: ["SERVER-BIN"] }),
++      committed: { binLocations: ["SERVER-BIN"] },
++    },
++    {
++      name: "barcodes",
++      field: "barcodes",
++      current: makeItem(),
++      changes: { barcodes: ["222"], pendingBarcode: "" },
++      capabilities: { barcodes: true },
++      writerValue: ["222"],
++      response: makeItem({ barcodes: ["SERVER-CODE"] }),
++      committed: { barcodes: ["SERVER-CODE"] },
++    },
++    {
++      name: "keywords",
++      field: "keywords",
++      current: makeItem(),
++      changes: { keywords: ["New Keyword"], pendingKeyword: "" },
++      writerValue: ["new keyword"],
++      response: makeItem({ aiKeywords: ["SERVER-KEYWORD"] }),
++      committed: { aiKeywords: ["SERVER-KEYWORD"] },
++    },
++    {
++      name: "OP/OQ",
++      field: "opoq",
++      current: makeItem(),
++      changes: { op: "4", oq: "5" },
++      writerValue: { orderPurchase: 4, orderQuantity: 5 },
++      response: makeItem({ orderPurchase: 40, orderQuantity: 50, totalOpOq: 90 }),
++      committed: { orderPurchase: 40, orderQuantity: 50, totalOpOq: 90 },
++    },
++    ...([
++      ["length", 8],
++      ["width", 9],
++      ["height", 10],
++      ["diameter", 11],
++    ] as const).map(([dimension, value]) => {
++      const submittedDimensions = { ...dimensions, [dimension]: value };
++      return {
++        name: `dimension ${dimension}`,
++        field: "dimensions" as const,
++        current: makeItem({ dimensions }),
++        changes: {
++          dimensions: {
++            length: String(submittedDimensions.length),
++            width: String(submittedDimensions.width),
++            height: String(submittedDimensions.height),
++            diameter: String(submittedDimensions.diameter),
++          },
++        },
++        writerValue: submittedDimensions,
++        response: makeItem({ dimensions: { ...submittedDimensions, [dimension]: value + 100 } }),
++        committed: {
++          dimensions: { ...submittedDimensions, [dimension]: value + 100 },
++        },
++      };
++    }),
++    ...([
++      ["photo", "imageUrl", "thumbnailUrl"],
++      ["photo2", "imageUrl2", "thumbnailUrl2"],
++      ["photo3", "imageUrl3", "thumbnailUrl3"],
++      ["photo4", "imageUrl4", "thumbnailUrl4"],
++      ["photo5", "imageUrl5", "thumbnailUrl5"],
++    ] as const).map(([field, imageKey, thumbnailKey], index) => {
++      const photo = { kind: "upload" as const, source: `file:///photo-${index + 1}.jpg` };
++      return {
++        name: `photo slot ${index + 1}`,
++        field,
++        current: makeItem(),
++        changes: { [field]: photo },
++        capabilities: { [field]: true },
++        writerValue: photo,
++        response: makeItem({
++          [imageKey]: `https://server.test/photo-${index + 1}.jpg`,
++          [thumbnailKey]: `https://server.test/photo-${index + 1}-thumb.jpg`,
++        }),
++        committed: {
++          [imageKey]: `https://server.test/photo-${index + 1}.jpg`,
++          [thumbnailKey]: `https://server.test/photo-${index + 1}-thumb.jpg`,
++        },
++      };
++    }),
++  ];
++
++  it.each(mappingCases)(
++    "maps the $name writer and commits its server value",
++    async ({ field, current, changes, capabilities, writerValue, response, committed }) => {
++      const unchangedDraft: SharedPartSaveDraft = {
++        description: current.description ?? "",
++        bins: current.binLocations ?? [],
++        pendingBin: "",
++        barcodes: current.barcodes ?? [],
++        pendingBarcode: "",
++        keywords: current.aiKeywords ?? [],
++        pendingKeyword: "",
++        op: String(current.orderPurchase),
++        oq: String(current.orderQuantity),
++        dimensions: {
++          length: current.dimensions?.length ?? null,
++          width: current.dimensions?.width ?? null,
++          height: current.dimensions?.height ?? null,
++          diameter: current.dimensions?.diameter ?? null,
++        },
++      };
++      const writer = jest.fn().mockResolvedValue(response);
++      const writers = { [field]: writer } as SharedPartSaveWriters;
++      const result = await coordinateSharedPartSave({
++        current,
++        draft: { ...unchangedDraft, ...changes },
++        ...(capabilities ? { capabilities } : {}),
++        writers,
++        cache: makeCache(),
++      });
++
++      expect(result.operations).toEqual([field]);
++      expect(writer).toHaveBeenCalledTimes(1);
++      expect(writer).toHaveBeenCalledWith(writerValue);
++      expect(result.succeededFields).toEqual(new Set([field]));
++      expect(result.failedFields.size).toBe(0);
++      expect(result.committedItem).toMatchObject(committed);
++    },
++  );
++
+   it("pairs out-of-order settlements by field and commits server-returned values", async () => {
+     const cache = makeCache();
+     let resolveDescription!: (item: InventoryItem) => void;

@@ -9,10 +9,11 @@
  */
 import { lstatSync, readFileSync, realpathSync, writeFileSync, readdirSync, statSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
+import { admissionId, isReservedPlan } from "./lib/task-admission.mjs";
 
 const TASKS_DIR = resolve(".local/tasks");
 const REQUIRED = ["**Covers:**", "**Test location:**", "**What it checks:**"];
-const PLACEHOLDER = /<[^>]+>|replace this|describe .* here/i;
+const PLACEHOLDER = /\b(?:TBD|TODO)\b|\bFILL(?:\s+|-)?IN\b|<[^>\n]+>|replace this|describe .* here/i;
 const args = process.argv.slice(2);
 const mode = args.includes("--fix-stub") ? "fix-stub" : args.includes("--stubs-only") ? "stubs-only" : "strict";
 const archive = args.includes("--archive");
@@ -28,21 +29,26 @@ const STUB = `
 
 function sections(content) {
   const result = new Map();
-  for (const part of content.split(/(?=^## |^# )/m)) {
-    const heading = part.match(/^#{1,2} (.+)/);
+  for (const part of content.split(/(?=^## )/m)) {
+    const heading = part.match(/^## ([^\n]+)$/m);
     if (heading) result.set(heading[1].trim(), part.slice(part.indexOf("\n") + 1));
   }
   return result;
 }
 function guardBody(content) {
-  for (const [heading, body] of sections(content)) {
-    if (heading === "Regression Guard" || heading.startsWith("Regression Guard ")) return body;
-  }
-  return null;
+  return sections(content).get("Regression Guard") ?? null;
 }
 function isSelfSatisfying(body) {
   const match = body.match(/^\s*\*\*Self-satisfying\*\*\s+[—-]\s+(.+?)\s*$/m);
   return Boolean(match && match[1].trim() && !PLACEHOLDER.test(match[1]));
+}
+function isValidNaDeclaration(body) {
+  const marker = /^\s*\*\*N\/A\*\*\s*(?:[—:-]\s*)?$/im.test(body);
+  const reason = body.match(/^\s*\*\*Why N\/A:\*\*\s*(.*?)\s*$/im)?.[1]?.trim() ?? "";
+  return marker && reason.length > 0 && !PLACEHOLDER.test(reason);
+}
+function hasNaDeclaration(body) {
+  return /^\s*\*\*N\/A\*\*/im.test(body) || /^\s*\*\*Why N\/A:\*\*/im.test(body);
 }
 function collect(dir) {
   let result = [];
@@ -76,8 +82,18 @@ function issuesFor(path) {
   const body = guardBody(readFileSync(path, "utf8"));
   if (!body) return ["missing ## Regression Guard section"];
   if (isSelfSatisfying(body)) return [];
-  return REQUIRED.filter((line) => !body.includes(line) || PLACEHOLDER.test(body))
-    .map((line) => line === "**Covers:**" ? "Regression Guard contains missing or placeholder metadata" : `Regression Guard missing ${line}`);
+  if (hasNaDeclaration(body)) {
+    return isValidNaDeclaration(body)
+      ? []
+      : ["Regression Guard N/A declaration requires **N/A** and a non-placeholder **Why N/A:** reason"];
+  }
+  // A value may continue on later lines, but another normal metadata field is
+  // never content for the preceding field (including an otherwise empty one).
+  const fields = body.split(/(?=^[ \t]*\*\*(?:Covers:|Test location:|What it checks:)\*\*)/m).map((part) => part.trim());
+  return REQUIRED.filter((label) => {
+    const field = fields.find((part) => part.startsWith(label));
+    return !field?.slice(label.length).trim() || PLACEHOLDER.test(body);
+  }).map((label) => `Regression Guard requires non-empty, non-placeholder ${label} metadata`);
 }
 
 const files = targets();
@@ -95,6 +111,7 @@ const failures = [];
 for (const path of files) {
   const original = readFileSync(path, "utf8");
   if (mode === "fix-stub") {
+    if (admissionId(original) || isReservedPlan(path)) continue;
     if (!guardBody(original)) {
       writeFileSync(path, original.trimEnd() + "\n" + STUB, "utf8");
       fixed++;

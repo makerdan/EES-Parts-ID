@@ -41,21 +41,50 @@ jest.mock("openai", () => {
 // ── Imports ───────────────────────────────────────────────────────────────────
 import supertest from "supertest";
 import { db } from "@workspace/db";
+import { resetPoeClient } from "@workspace/integrations-poe-server";
 import app from "../src/app";
+import { logger } from "../src/lib/logger";
 import { signAdminToken } from "./helpers/adminAuth";
-import { getAllPoeModelNames } from "../src/lib/aiProvider";
+import {
+  getAllPoeModelNames,
+  getPoeFallbackOverrides,
+  resetPoeFallbacks,
+  setPoeFallbacks,
+} from "../src/lib/aiProvider";
+import {
+  restoreAdminPreferences,
+  snapshotAdminPreferences,
+} from "./helpers/testDb";
 
 // ── Setup ─────────────────────────────────────────────────────────────────────
-const ADMIN_SECRET = "jest-admin-ai-status-secret";
 let adminToken: string;
+let originalPoeApiKey: string | undefined;
+let originalPreference: Awaited<ReturnType<typeof snapshotAdminPreferences>>;
+let originalFallbacks: ReturnType<typeof getPoeFallbackOverrides>;
 
-beforeAll(() => {
-  process.env.ADMIN_PASSWORD = ADMIN_SECRET;
-  adminToken = signAdminToken(Date.now(), ADMIN_SECRET);
+beforeAll(async () => {
+  originalPoeApiKey = process.env.POE_API_KEY2;
+  process.env.POE_API_KEY2 = "test-poe-key";
+  adminToken = signAdminToken();
+  originalPreference = await snapshotAdminPreferences();
+  originalFallbacks = getPoeFallbackOverrides();
 });
 
 beforeEach(() => {
-  mockCreate.mockClear();
+  resetPoeClient();
+  mockCreate.mockReset().mockResolvedValue({ choices: [] });
+});
+
+afterAll(async () => {
+  resetPoeClient();
+  resetPoeFallbacks();
+  for (const [feature, models] of Object.entries(originalFallbacks)) {
+    if (models) setPoeFallbacks(feature as Parameters<typeof setPoeFallbacks>[0], models);
+  }
+  await restoreAdminPreferences(originalPreference);
+  expect(await snapshotAdminPreferences()).toEqual(originalPreference);
+  if (originalPoeApiKey === undefined) delete process.env.POE_API_KEY2;
+  else process.env.POE_API_KEY2 = originalPoeApiKey;
 });
 
 
@@ -131,7 +160,6 @@ describe("POST /api/admin/ai-status/probe/:botName", () => {
   });
 
   it("returns 200 with a bots map for a known bot when probe succeeds", async () => {
-    mockCreate.mockResolvedValue({ choices: [] });
     const [firstBot] = getAllPoeModelNames();
 
     const res = await supertest(app)
@@ -173,7 +201,6 @@ describe("POST /api/admin/ai-status/probe/:botName", () => {
   });
 
   it("only calls the Poe API for the named bot (not all bots)", async () => {
-    mockCreate.mockResolvedValue({ choices: [] });
     const [firstBot] = getAllPoeModelNames();
 
     await supertest(app)
@@ -211,9 +238,15 @@ describe("Admin AI fallback mutation contracts", () => {
   });
 
   it("keeps fallback state unchanged when reset persistence is rejected", async () => {
-    const insertSpy = jest.spyOn(db, "insert").mockImplementationOnce(() => {
-      throw new Error("database unavailable");
+    const sentinel = Object.assign(new Error("SECRET_SQL_SENTINEL"), {
+      code: "23514",
+      stack: "SECRET_SQL_STACK",
     });
+    const insertSpy = jest.spyOn(db, "insert").mockImplementationOnce(() => {
+      throw sentinel;
+    });
+    const errorSpy = jest.spyOn(logger, "error").mockImplementation(() => logger);
+    const childSpy = jest.spyOn(logger, "child").mockReturnValue(logger as unknown as ReturnType<typeof logger.child>);
 
     try {
       const res = await supertest(app)
@@ -225,7 +258,14 @@ describe("Admin AI fallback mutation contracts", () => {
       expect(res.body).toEqual({
         error: "Fallback choices could not be reset; the previous routes remain active",
       });
+      expect(errorSpy.mock.calls).toContainEqual([
+        { errorName: "Error", errorCode: "23514" },
+        "adminAiStatus: fallback route reset failed",
+      ]);
+      expect(JSON.stringify(errorSpy.mock.calls)).not.toMatch(/SECRET_SQL_SENTINEL|SECRET_SQL_STACK/);
     } finally {
+      childSpy.mockRestore();
+      errorSpy.mockRestore();
       insertSpy.mockRestore();
     }
   });

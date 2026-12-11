@@ -3,7 +3,7 @@ import AsyncStorage from "@react-native-async-storage/async-storage";
 import { useQueryClient } from "@tanstack/react-query";
 import type { InventoryItem } from "@workspace/api-client-react";
 import { CameraView, useCameraPermissions } from "expo-camera";
-import * as FileSystem from "expo-file-system";
+import * as FileSystem from "expo-file-system/legacy";
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   ActivityIndicator,
@@ -25,6 +25,14 @@ import { invalidateInventoryList } from "@/utils/listEditorHandlers";
 
 const STEP_OPTIONS = [1, 2, 5, 10] as const;
 type Step = (typeof STEP_OPTIONS)[number];
+type PhotoSlot = 1 | 2 | 3 | 4 | 5;
+const PHOTO_SLOT_LABELS: Record<PhotoSlot, string> = {
+  1: "Box / Label",
+  2: "Detail / Wire Frame",
+  3: "Detail 2",
+  4: "Box / Label 2",
+  5: "Box / Label 3",
+};
 
 const STORAGE_PREFIX_KEY = "shelfEntry_prefix";
 const STORAGE_STEP_KEY = "shelfEntry_step";
@@ -42,8 +50,7 @@ interface CapturedPhoto {
 interface DuplicateState {
   item: InventoryItem;
   pendingBin: string;
-  pendingPhoto: CapturedPhoto | null;
-  pendingPhoto2: CapturedPhoto | null;
+  pendingPhotos: Array<{ photo: CapturedPhoto; slot: PhotoSlot }>;
   pendingMode: "next" | "done";
 }
 
@@ -60,14 +67,13 @@ export function ShelfCatalogEntry({ visible, adminToken, onClose }: ShelfCatalog
 
   const [catalog, setCatalog] = useState("");
   const [vendor, setVendor] = useState("");
-  const [photo, setPhoto] = useState<CapturedPhoto | null>(null);
-  const [photo2, setPhoto2] = useState<CapturedPhoto | null>(null);
+  const [photos, setPhotos] = useState<Array<CapturedPhoto | null>>([null, null, null, null, null]);
 
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [successCount, setSuccessCount] = useState(0);
   const [photoCount, setPhotoCount] = useState(0);
-  const [failedPhotoSlots, setFailedPhotoSlots] = useState<Array<{ itemId: number; photo: CapturedPhoto; slot: 1 | 2 }>>([]);
+  const [failedPhotoSlots, setFailedPhotoSlots] = useState<Array<{ itemId: number; photo: CapturedPhoto; slot: PhotoSlot }>>([]);
   const [retrying, setRetrying] = useState(false);
 
   const [duplicate, setDuplicate] = useState<DuplicateState | null>(null);
@@ -88,6 +94,7 @@ export function ShelfCatalogEntry({ visible, adminToken, onClose }: ShelfCatalog
     : "";
 
   const loadShelfPreferences = useCallback(async () => {
+    await Promise.resolve().then(async () => {
     if (adminToken) {
       try {
         const res = await fetch(`${API_BASE}/admin/shelf-preferences`, {
@@ -129,6 +136,7 @@ export function ShelfCatalogEntry({ visible, adminToken, onClose }: ShelfCatalog
     }).catch(() => {
       hydratedRef.current = true;
     });
+    });
   }, [adminToken]);
 
   const saveShelfPreferences = useCallback((prefix: string, stepVal: Step) => {
@@ -149,22 +157,27 @@ export function ShelfCatalogEntry({ visible, adminToken, onClose }: ShelfCatalog
     });
   }, [adminToken]);
 
-  useEffect(() => {
+  const [previousVisible, setPreviousVisible] = useState(true);
+  if (previousVisible !== visible) {
+    setPreviousVisible(visible);
     if (!visible) {
-      hydratedRef.current = false;
       setStartPosition("");
       setPosition("");
       setPositionEditing(false);
       setCatalog("");
       setVendor("");
-      setPhoto(null);
-      setPhoto2(null);
+      setPhotos([null, null, null, null, null]);
       setError(null);
       setSuccessCount(0);
       setPhotoCount(0);
       setDuplicate(null);
       setFailedPhotoSlots([]);
       setPrefixScannerOpen(false);
+    }
+  }
+  useEffect(() => {
+    if (!visible) {
+      hydratedRef.current = false;
       prefixScanLock.current = false;
     } else {
       loadShelfPreferences();
@@ -198,8 +211,7 @@ export function ShelfCatalogEntry({ visible, adminToken, onClose }: ShelfCatalog
   const resetItemFields = useCallback(() => {
     setCatalog("");
     setVendor("");
-    setPhoto(null);
-    setPhoto2(null);
+    setPhotos([null, null, null, null, null]);
     setError(null);
     setDuplicate(null);
     // Note: failedPhotoSlots is intentionally NOT cleared here — resetItemFields
@@ -229,7 +241,7 @@ export function ShelfCatalogEntry({ visible, adminToken, onClose }: ShelfCatalog
     return !isNaN(num) && num + step > 999;
   })();
 
-  const uploadPhoto = useCallback(async (itemId: number, capturedPhoto: CapturedPhoto, slot: 1 | 2 = 1) => {
+  const uploadPhoto = useCallback(async (itemId: number, capturedPhoto: CapturedPhoto, slot: PhotoSlot) => {
     try {
       const res = await fetch(`${API_BASE}/inventory/${itemId}/photo`, {
         method: "PATCH",
@@ -316,7 +328,12 @@ export function ShelfCatalogEntry({ visible, adminToken, onClose }: ShelfCatalog
         const data = await res.json() as { error?: string; existingItem?: InventoryItem };
         const existingItem = data.existingItem ?? null;
         if (existingItem) {
-          setDuplicate({ item: existingItem, pendingBin: binTrimmed, pendingPhoto: photo, pendingPhoto2: photo2, pendingMode: mode });
+          setDuplicate({
+            item: existingItem,
+            pendingBin: binTrimmed,
+            pendingPhotos: photos.flatMap((photo, index) => photo ? [{ photo, slot: (index + 1) as PhotoSlot }] : []),
+            pendingMode: mode,
+          });
         } else {
           setError(data.error ?? "Item already exists.");
         }
@@ -337,11 +354,9 @@ export function ShelfCatalogEntry({ visible, adminToken, onClose }: ShelfCatalog
       const data = await res.json() as { item: InventoryItem };
       const createdItem = data.item;
 
-      let failedUploads: Array<{ itemId: number; photo: CapturedPhoto; slot: 1 | 2 }> = [];
-      if (photo || photo2) {
-        const pendingSlots: Array<{ photo: CapturedPhoto; slot: 1 | 2 }> = [];
-        if (photo) pendingSlots.push({ photo, slot: 1 });
-        if (photo2) pendingSlots.push({ photo: photo2, slot: 2 });
+      let failedUploads: Array<{ itemId: number; photo: CapturedPhoto; slot: PhotoSlot }> = [];
+      const pendingSlots = photos.flatMap((photo, index) => photo ? [{ photo, slot: (index + 1) as PhotoSlot }] : []);
+      if (pendingSlots.length > 0) {
         const results = await Promise.allSettled(
           pendingSlots.map(({ photo: p, slot }) => uploadPhoto(createdItem.id, p, slot))
         );
@@ -363,7 +378,7 @@ export function ShelfCatalogEntry({ visible, adminToken, onClose }: ShelfCatalog
 
       await invalidateInventory();
       setSuccessCount(c => c + 1);
-      if (photo || photo2) setPhotoCount(c => c + 1);
+      if (pendingSlots.length > 0) setPhotoCount(c => c + 1);
 
       if (failedUploads.length === 0) {
         // All uploads succeeded — clear item fields and advance.
@@ -379,8 +394,7 @@ export function ShelfCatalogEntry({ visible, adminToken, onClose }: ShelfCatalog
         // stays accessible. For "done" mode, keep the sheet open until retry.
         setCatalog("");
         setVendor("");
-        setPhoto(null);
-        setPhoto2(null);
+        setPhotos([null, null, null, null, null]);
         setDuplicate(null);
         if (mode === "next") {
           advanceCounter();
@@ -392,7 +406,7 @@ export function ShelfCatalogEntry({ visible, adminToken, onClose }: ShelfCatalog
     } finally {
       setSubmitting(false);
     }
-  }, [submitting, catalog, vendor, currentBin, adminToken, photo, photo2, position, shelfPrefix, uploadPhoto, invalidateInventory, resetItemFields, advanceCounter, onClose]);
+  }, [submitting, catalog, vendor, currentBin, adminToken, photos, position, shelfPrefix, uploadPhoto, invalidateInventory, resetItemFields, advanceCounter, onClose]);
 
   const handleConfirmDuplicate = useCallback(async () => {
     if (!duplicate || !adminToken) return;
@@ -419,11 +433,9 @@ export function ShelfCatalogEntry({ visible, adminToken, onClose }: ShelfCatalog
         return;
       }
 
-      let failedUploads: Array<{ itemId: number; photo: CapturedPhoto; slot: 1 | 2 }> = [];
-      if (duplicate.pendingPhoto || duplicate.pendingPhoto2) {
-        const pendingSlots: Array<{ photo: CapturedPhoto; slot: 1 | 2 }> = [];
-        if (duplicate.pendingPhoto) pendingSlots.push({ photo: duplicate.pendingPhoto, slot: 1 });
-        if (duplicate.pendingPhoto2) pendingSlots.push({ photo: duplicate.pendingPhoto2, slot: 2 });
+      let failedUploads: Array<{ itemId: number; photo: CapturedPhoto; slot: PhotoSlot }> = [];
+      if (duplicate.pendingPhotos.length > 0) {
+        const pendingSlots = duplicate.pendingPhotos;
         const results = await Promise.allSettled(
           pendingSlots.map(({ photo: p, slot }) => uploadPhoto(duplicate.item.id, p, slot))
         );
@@ -443,7 +455,7 @@ export function ShelfCatalogEntry({ visible, adminToken, onClose }: ShelfCatalog
 
       await invalidateInventory();
       setSuccessCount(c => c + 1);
-      if (duplicate.pendingPhoto || duplicate.pendingPhoto2) setPhotoCount(c => c + 1);
+      if (duplicate.pendingPhotos.length > 0) setPhotoCount(c => c + 1);
       const resolvedMode = duplicate.pendingMode;
       setDuplicate(null);
 
@@ -459,8 +471,7 @@ export function ShelfCatalogEntry({ visible, adminToken, onClose }: ShelfCatalog
         // failedPhotoSlots so the Retry button stays accessible.
         setCatalog("");
         setVendor("");
-        setPhoto(null);
-        setPhoto2(null);
+        setPhotos([null, null, null, null, null]);
         if (resolvedMode === "next") {
           advanceCounter();
         }
@@ -690,18 +701,17 @@ export function ShelfCatalogEntry({ visible, adminToken, onClose }: ShelfCatalog
 
               {/* Photos (optional) */}
               <Text style={[styles.fieldLabel, { color: colors.foreground, marginTop: 14 }]}>Photos (optional)</Text>
-              <PartPhotoPicker
-                value={photo?.uri ?? null}
-                onChange={(uri) => setPhoto(uri ? { uri } : null)}
-                slot={1}
-                label="Box / Label"
-              />
-              <PartPhotoPicker
-                value={photo2?.uri ?? null}
-                onChange={(uri) => setPhoto2(uri ? { uri } : null)}
-                slot={2}
-                label="Detail / Wire Frame"
-              />
+              {([1, 2, 3, 4, 5] as const).map((slot) => (
+                <PartPhotoPicker
+                  key={slot}
+                  value={photos[slot - 1]?.uri ?? null}
+                  onChange={(uri) => setPhotos((current) => current.map((photo, index) =>
+                    index === slot - 1 ? (uri ? { uri } : null) : photo
+                  ))}
+                  slot={slot}
+                  label={PHOTO_SLOT_LABELS[slot]}
+                />
+              ))}
 
               {/* Duplicate detection prompt */}
               {duplicate ? (

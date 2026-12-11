@@ -19,7 +19,7 @@ import {
   setPoeFallbacks,
   validatePoeFallbacks,
 } from "../lib/aiProvider";
-import { logger } from "../lib/logger";
+import { boundedErrorDiagnostic, getLogger } from "../lib/logger";
 import { requireAdminAuth } from "../middlewares/requireAdminAuth";
 
 const router = Router();
@@ -44,10 +44,50 @@ function getFallbackOverridesCompat() {
   return typeof getPoeFallbackOverrides === "function" ? getPoeFallbackOverrides() : {};
 }
 
+function getBoundedRegistrySnapshot() {
+  const snapshot = getRegistrySnapshotCompat();
+  return {
+    source: snapshot.source,
+    version: snapshot.version.slice(0, 64),
+    models: snapshot.models
+      .filter((model) =>
+        model.enabled === true &&
+        model.failClosed === true &&
+        model.verification?.source === "configured_registry",
+      )
+      .map((model) => ({
+        id: model.id.slice(0, 128),
+        name: model.name.slice(0, 128),
+        modalities: model.modalities.slice(0, 8).map((modality) => modality.slice(0, 32)),
+        capabilities: {
+          text: model.capabilities.text,
+          vision: model.capabilities.vision,
+          structuredOutput: model.capabilities.structuredOutput,
+        },
+        approvedRoutes: model.approvedRoutes.slice(0, 4),
+        capabilityConfidence: model.capabilityConfidence,
+        verification: {
+          source: "configured_registry" as const,
+          verifiedAt: model.verification.verifiedAt,
+          reviewTrigger: model.verification.reviewTrigger.slice(0, 128),
+        },
+        privacyClass: model.privacyClass,
+        budgetClass: model.budgetClass,
+        limits: {
+          maxOutputTokens: model.limits.maxOutputTokens,
+          maxImages: model.limits.maxImages,
+          maxImageBytes: model.limits.maxImageBytes,
+          maxRequestBytes: model.limits.maxRequestBytes,
+          maxResponseBytes: model.limits.maxResponseBytes,
+        },
+      })),
+  };
+}
+
 function statusPayload() {
   return {
     provider: getProvider(),
-    registry: getRegistrySnapshotCompat(),
+    registry: getBoundedRegistrySnapshot(),
     bots: getProbeSummary(),
     verification: {
       models: getProbeVerificationSummary(),
@@ -91,7 +131,7 @@ router.post("/ai-status/probe", requireAdminAuth, async (_req, res, next) => {
     await probeActivePoeModels();
     return res.json(GetAdminAiStatusResponse.parse(statusPayload()));
   } catch (err) {
-    logger.error({ err }, "adminAiStatus: on-demand probe encountered an unexpected error");
+    getLogger(res).error(boundedErrorDiagnostic(err), "adminAiStatus: on-demand probe encountered an unexpected error");
     return void next(err);
   }
 });
@@ -109,7 +149,7 @@ router.post("/ai-status/probe/:botName", requireAdminAuth, async (req, res, next
     await probeSinglePoeBot(botName);
     return res.json(GetAdminAiStatusResponse.parse(statusPayload()));
   } catch (err) {
-    logger.error({ err }, "adminAiStatus: single-bot on-demand probe encountered an unexpected error");
+    getLogger(res).error(boundedErrorDiagnostic(err), "adminAiStatus: single-bot on-demand probe encountered an unexpected error");
     return void next(err);
   }
 });
@@ -154,7 +194,7 @@ async function saveRoutes(req: Request, res: Response) {
     }
     return res.json(GetAdminAiStatusResponse.parse(statusPayload()));
   } catch (err) {
-    logger.error({ err }, "adminAiStatus: fallback route save failed");
+    getLogger(res).error(boundedErrorDiagnostic(err), "adminAiStatus: fallback route save failed");
     return res.status(503).json({ error: "Fallback choices could not be saved; the previous routes remain active" });
   }
 }
@@ -182,7 +222,7 @@ async function resetRoutes(req: Request, res: Response) {
     resetPoeFallbacks(feature);
     return res.json(GetAdminAiStatusResponse.parse(statusPayload()));
   } catch (err) {
-    logger.error({ err }, "adminAiStatus: fallback route reset failed");
+    getLogger(res).error(boundedErrorDiagnostic(err), "adminAiStatus: fallback route reset failed");
     return res.status(503).json({ error: "Fallback choices could not be reset; the previous routes remain active" });
   }
 }

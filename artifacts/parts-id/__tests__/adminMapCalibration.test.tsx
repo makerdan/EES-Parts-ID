@@ -3,13 +3,13 @@
  *
  * Scenarios:
  *   (a) No server writes fire before Confirm
- *   (b) All three writes fire on Confirm (in slot order)
+ *   (b) Confirm sends the reviewed three-anchor set in one request
  *   (c) Degenerate anchor input blocks Confirm and shows a warning
- *   (d) Mid-confirm failure shows a retry message without invalidating the cache
+ *   (d) Failed set confirmation shows a retry message without invalidating cache
  *   (e) Cache (AsyncStorage) is invalidated after a successful confirm
  *   (f) Preview/live parity — computeAnchorTransform + matrixToSvgString produce
  *       the same SVG transform string regardless of which code path calls them
- *   (g) Double-tap guard — rapid Confirm taps issue only one batch of PUT calls
+ *   (g) Double-tap guard — rapid Confirm taps issue only one set request
  */
 
 // Required for act() in the node test environment.
@@ -20,6 +20,7 @@ import React from "react";
 import { act, fireEvent, render } from "@testing-library/react-native";
 import type { RenderResult } from "@testing-library/react-native";
 import { makeAppMock, flushPromises as rawFlush } from "./helpers/appMocks";
+import type { ReplaceAnchorSetPayload } from "../hooks/useMapAnchors";
 
 // ─── expo-router ──────────────────────────────────────────────────────────────
 
@@ -97,6 +98,7 @@ jest.mock("@/utils/nearestZoneCorner", () => ({
 // Stable function refs so useEffect deps never cycle.
 type AnchorMutResult = { ok: boolean };
 const mockUpsertAnchor   = jest.fn<Promise<AnchorMutResult>, [number, unknown]>().mockResolvedValue({ ok: true });
+const mockReplaceAnchorSet = jest.fn<Promise<AnchorMutResult>, [ReplaceAnchorSetPayload]>().mockResolvedValue({ ok: true });
 const mockDeleteAnchor   = jest.fn<Promise<AnchorMutResult>, [number]>().mockResolvedValue({ ok: true });
 const mockAnchorsRefetch = jest.fn<Promise<void>, []>().mockResolvedValue(undefined);
 
@@ -109,6 +111,7 @@ jest.mock("@/hooks/useMapAnchors", () => ({
     error:        false,
     refetch:      mockAnchorsRefetch,
     upsertAnchor: mockUpsertAnchor,
+    replaceAnchorSet: mockReplaceAnchorSet,
     deleteAnchor: mockDeleteAnchor,
   })),
 }));
@@ -147,6 +150,7 @@ import {
   matrixToSvgString,
   type AnchorPoint,
 } from "@/utils/mapAnchorTransform";
+import { resolveZonePlacement } from "@workspace/zone-validation";
 
 // ─── Test fixtures ─────────────────────────────────────────────────────────────
 
@@ -156,6 +160,17 @@ const VALID_ANCHORS = [
   { id: 2, name: "A2", svgX: 300, svgY: 100, worldX: 30, worldY: 10, updatedAt: "" },
   { id: 3, name: "A3", svgX: 200, svgY: 400, worldX: 20, worldY: 40, updatedAt: "" },
 ] as const;
+
+const REVIEWED_ANCHOR_SET: ReplaceAnchorSetPayload = {
+  anchors: VALID_ANCHORS.map(({ id, name, svgX, svgY, worldX, worldY }) => ({
+    id,
+    name,
+    svgX,
+    svgY,
+    worldX,
+    worldY,
+  })),
+};
 
 /** Three collinear anchors — world points on a straight line → degenerate. */
 const COLLINEAR_ANCHORS = [
@@ -209,6 +224,7 @@ afterEach(async () => {
   // Restore defaults (clearAllMocks only clears call history + once-queues,
   // not default implementations/return values — these are explicit restores.)
   mockUpsertAnchor.mockResolvedValue({ ok: true });
+  mockReplaceAnchorSet.mockResolvedValue({ ok: true });
   mockDeleteAnchor.mockResolvedValue({ ok: true });
   mockAnchorsRefetch.mockResolvedValue(undefined);
   // Restore never-resolving promise so the .finally() in prefetchSvgAsset
@@ -274,6 +290,7 @@ describe("No server writes before Confirm", () => {
     activeTree = await renderScreen([...VALID_ANCHORS]);
     // render() already flushes all effects — no extra flush needed.
     expect(mockUpsertAnchor).not.toHaveBeenCalled();
+    expect(mockReplaceAnchorSet).not.toHaveBeenCalled();
   });
 
   it("Review Alignment button appears when all 3 anchors are ready", async () => {
@@ -285,33 +302,62 @@ describe("No server writes before Confirm", () => {
     activeTree = await renderScreen([...VALID_ANCHORS]);
     await goToReview(activeTree);
     expect(mockUpsertAnchor).not.toHaveBeenCalled();
+    expect(mockReplaceAnchorSet).not.toHaveBeenCalled();
+  });
+});
+
+describe("Coordinate text validation", () => {
+  it("shows malformed coordinates and blocks slot saves and review while any field is malformed", async () => {
+    activeTree = await renderScreen([...VALID_ANCHORS]);
+
+    await fireEvent.changeText(activeTree.getByTestId("anchor-1-world-x"), "-12.75");
+    await fireEvent.changeText(activeTree.getByTestId("anchor-2-world-x"), "12abc");
+
+    expect(activeTree.getByTestId("anchor-2-world-x-error")).not.toBeNull();
+    expect(activeTree.queryByText("Review Alignment →")).toBeNull();
+    expect(activeTree.queryByTestId("anchor-2-world-y-error")).toBeNull();
+
+    const saveAnchor1 = activeTree.getByLabelText("Save anchor 1");
+    expect(saveAnchor1.props.disabled).toBe(true);
+    expect(activeTree.queryByLabelText("Save anchor 2")).toBeNull();
+
+    // Exercise the handler guard as well as the disabled UI state.
+    await act(async () => {
+      await saveAnchor1.props.onPress();
+    });
+    expect(mockUpsertAnchor).not.toHaveBeenCalled();
+  });
+
+  it("saves a complete signed decimal coordinate", async () => {
+    activeTree = await renderScreen([...VALID_ANCHORS]);
+
+    await fireEvent.changeText(activeTree.getByTestId("anchor-1-world-x"), "-12.75");
+    const saveAnchor1 = activeTree.getByLabelText("Save anchor 1");
+    expect(saveAnchor1.props.disabled).toBe(false);
+
+    await fireEvent.press(saveAnchor1);
+
+    expect(mockUpsertAnchor).toHaveBeenCalledTimes(1);
+    expect(mockUpsertAnchor).toHaveBeenCalledWith(1, expect.objectContaining({
+      worldX: -12.75,
+      worldY: 20,
+    }));
   });
 });
 
 // =============================================================================
-// (b) All three writes fire on Confirm
+// (b) Confirm commits the complete reviewed set in one request
 // =============================================================================
 
-describe("All three writes fire on Confirm", () => {
-  it("calls upsertAnchor 3 times with the correct slot numbers", async () => {
+describe("Atomic reviewed-set confirmation", () => {
+  it("sends one complete set request and keeps per-slot writes separate", async () => {
     activeTree = await renderScreen([...VALID_ANCHORS]);
     await goToReview(activeTree);
     await pressConfirm(activeTree);
 
-    expect(mockUpsertAnchor).toHaveBeenCalledTimes(3);
-    // Slots must be 1, 2, 3 in order
-    expect(mockUpsertAnchor).toHaveBeenNthCalledWith(1, 1, expect.objectContaining({
-      svgX: VALID_ANCHORS[0].svgX, svgY: VALID_ANCHORS[0].svgY,
-      worldX: VALID_ANCHORS[0].worldX, worldY: VALID_ANCHORS[0].worldY,
-    }));
-    expect(mockUpsertAnchor).toHaveBeenNthCalledWith(2, 2, expect.objectContaining({
-      svgX: VALID_ANCHORS[1].svgX, svgY: VALID_ANCHORS[1].svgY,
-      worldX: VALID_ANCHORS[1].worldX, worldY: VALID_ANCHORS[1].worldY,
-    }));
-    expect(mockUpsertAnchor).toHaveBeenNthCalledWith(3, 3, expect.objectContaining({
-      svgX: VALID_ANCHORS[2].svgX, svgY: VALID_ANCHORS[2].svgY,
-      worldX: VALID_ANCHORS[2].worldX, worldY: VALID_ANCHORS[2].worldY,
-    }));
+    expect(mockReplaceAnchorSet).toHaveBeenCalledTimes(1);
+    expect(mockReplaceAnchorSet).toHaveBeenCalledWith(REVIEWED_ANCHOR_SET);
+    expect(mockUpsertAnchor).not.toHaveBeenCalled();
   });
 });
 
@@ -343,16 +389,12 @@ describe("Degenerate input", () => {
 });
 
 // =============================================================================
-// (d) Mid-confirm failure — retry-able error, no cache invalidation
+// (d) Set-confirm failure — retryable error, no cache invalidation
 // =============================================================================
 
-describe("Mid-confirm network failure", () => {
-  it("shows retry-able error and does NOT invalidate AsyncStorage when slot 2 fails", async () => {
-    // Slot 1 succeeds, slot 2 fails, slot 3 never reached.
-    mockUpsertAnchor
-      .mockResolvedValueOnce({ ok: true })   // slot 1 ✓
-      .mockResolvedValueOnce({ ok: false })  // slot 2 ✗
-      .mockResolvedValue({ ok: true });      // (slot 3 would succeed but never called)
+describe("Set-confirm network failure", () => {
+  it("shows a retryable error without invalidating cache or changing per-slot writes", async () => {
+    mockReplaceAnchorSet.mockResolvedValueOnce({ ok: false });
 
     activeTree = await renderScreen([...VALID_ANCHORS]);
     await goToReview(activeTree);
@@ -362,12 +404,14 @@ describe("Mid-confirm network failure", () => {
     expect(activeTree.queryByText(/Could not save all anchors/i)).not.toBeNull();
     // Cache NOT invalidated
     expect(mockRemoveItem).not.toHaveBeenCalled();
-    // Only 2 calls attempted (stops on first failure)
-    expect(mockUpsertAnchor).toHaveBeenCalledTimes(2);
+    expect(mockRefetchZones).not.toHaveBeenCalled();
+    expect(mockReplaceAnchorSet).toHaveBeenCalledTimes(1);
+    expect(mockReplaceAnchorSet).toHaveBeenCalledWith(REVIEWED_ANCHOR_SET);
+    expect(mockUpsertAnchor).not.toHaveBeenCalled();
   });
 
   it("Confirm button is re-enabled after failure (retry is possible)", async () => {
-    mockUpsertAnchor.mockResolvedValueOnce({ ok: false });
+    mockReplaceAnchorSet.mockResolvedValueOnce({ ok: false });
 
     activeTree = await renderScreen([...VALID_ANCHORS]);
     await goToReview(activeTree);
@@ -377,24 +421,21 @@ describe("Mid-confirm network failure", () => {
     expect(activeTree.queryByText(/Confirm & Apply/i)).not.toBeNull();
   });
 
-  it("retrying after failure calls all 3 slots again", async () => {
-    // First attempt: slot 1 succeeds, slot 2 fails
-    mockUpsertAnchor
-      .mockResolvedValueOnce({ ok: true })
+  it("retrying sends the same complete reviewed set and invalidates cache only on success", async () => {
+    mockReplaceAnchorSet
       .mockResolvedValueOnce({ ok: false })
-      // Second attempt (retry): all succeed
-      .mockResolvedValue({ ok: true });
+      .mockResolvedValueOnce({ ok: true });
 
     activeTree = await renderScreen([...VALID_ANCHORS]);
     await goToReview(activeTree);
-    await pressConfirm(activeTree);          // first attempt: 2 calls
+    await pressConfirm(activeTree);
+    expect(mockRemoveItem).not.toHaveBeenCalled();
+    await pressConfirm(activeTree);
 
-    // Retry
-    await pressConfirm(activeTree);          // second attempt: 3 more calls
-
-    // First attempt: 2 calls, retry: 3 calls = 5 total
-    expect(mockUpsertAnchor).toHaveBeenCalledTimes(5);
-    // Cache invalidated on successful retry
+    expect(mockReplaceAnchorSet).toHaveBeenCalledTimes(2);
+    expect(mockReplaceAnchorSet.mock.calls[0]?.[0]).toEqual(REVIEWED_ANCHOR_SET);
+    expect(mockReplaceAnchorSet.mock.calls[1]?.[0]).toEqual(REVIEWED_ANCHOR_SET);
+    expect(mockUpsertAnchor).not.toHaveBeenCalled();
     expect(mockRemoveItem).toHaveBeenCalledWith("parts_id_warehouse_zones_v1");
   });
 });
@@ -402,11 +443,9 @@ describe("Mid-confirm network failure", () => {
 // =============================================================================
 // Snapshot preservation — regression guard for refetch-driven state corruption
 // =============================================================================
-// Each successful upsertAnchor inside useMapAnchors triggers refetch(), which
-// runs the anchor-sync useEffect and overwrites forms/svgCoords with server
-// values.  confirmedSnapshotRef captures the reviewed draft on first Confirm
-// press so retries always send the original reviewed values, not stale server
-// round-tripped ones.
+// A successful set update inside useMapAnchors triggers one refetch. The reviewed
+// snapshot must survive a failed request and a later refresh so retry sends the
+// original reviewed values rather than stale server values.
 
 describe("Snapshot preservation during mid-confirm refetch", () => {
   it("retry sends original reviewed values even when refetch rewrites forms before retry", async () => {
@@ -418,15 +457,13 @@ describe("Snapshot preservation during mid-confirm refetch", () => {
       { id: 3, name: "A3-OLD", svgX: 888, svgY: 888, worldX: 88, worldY: 88, updatedAt: "" },
     ];
 
-    // Slot 1 succeeds, slot 2 fails on first attempt; all 3 succeed on retry.
-    mockUpsertAnchor
-      .mockResolvedValueOnce({ ok: true })   // slot 1, first attempt ✓
-      .mockResolvedValueOnce({ ok: false })  // slot 2, first attempt ✗
-      .mockResolvedValue({ ok: true });      // slots 1-3 on retry ✓
+    mockReplaceAnchorSet
+      .mockResolvedValueOnce({ ok: false })
+      .mockResolvedValueOnce({ ok: true });
 
     activeTree = await renderScreen([...VALID_ANCHORS]);
     await goToReview(activeTree);
-    await pressConfirm(activeTree);   // first attempt: 2 calls, fails on slot 2
+    await pressConfirm(activeTree);
 
     // Simulate the refetch side-effect: slots 2 and 3 are rehydrated with
     // stale server values (different svgX/worldX from the reviewed draft).
@@ -437,22 +474,13 @@ describe("Snapshot preservation during mid-confirm refetch", () => {
       await rawFlush();
     });
 
-    // Retry the confirm — snapshot must be reused
-    await pressConfirm(activeTree);   // 3 more calls (slots 1, 2, 3)
+    // Retry the confirm — snapshot must be reused.
+    await pressConfirm(activeTree);
 
-    // Total: 2 from first attempt + 3 from retry = 5
-    expect(mockUpsertAnchor).toHaveBeenCalledTimes(5);
-
-    // The retry's slot 2 call must use the ORIGINAL REVIEWED values, not stale.
-    expect(mockUpsertAnchor).toHaveBeenNthCalledWith(4, 2, expect.objectContaining({
-      svgX: VALID_ANCHORS[1].svgX,    // 300, NOT the stale 999
-      worldX: VALID_ANCHORS[1].worldX, // 30, NOT the stale 99
-    }));
-    // Same for slot 3
-    expect(mockUpsertAnchor).toHaveBeenNthCalledWith(5, 3, expect.objectContaining({
-      svgX: VALID_ANCHORS[2].svgX,    // 200, NOT the stale 888
-      worldX: VALID_ANCHORS[2].worldX, // 20, NOT the stale 88
-    }));
+    expect(mockReplaceAnchorSet).toHaveBeenCalledTimes(2);
+    expect(mockReplaceAnchorSet.mock.calls[0]?.[0]).toEqual(REVIEWED_ANCHOR_SET);
+    expect(mockReplaceAnchorSet.mock.calls[1]?.[0]).toEqual(REVIEWED_ANCHOR_SET);
+    expect(mockUpsertAnchor).not.toHaveBeenCalled();
 
     // Cache was invalidated on successful retry
     expect(mockRemoveItem).toHaveBeenCalledWith("parts_id_warehouse_zones_v1");
@@ -481,7 +509,7 @@ describe("Cache invalidation after confirm", () => {
     expect(mockRefetchZones).toHaveBeenCalled();
   });
 
-  it("does NOT call AsyncStorage.removeItem when all upserts succeed but navigating back without confirming", async () => {
+  it("does NOT invalidate the cache when navigating back without confirming", async () => {
     activeTree = await renderScreen([...VALID_ANCHORS]);
     await goToReview(activeTree);
     // Go back without confirming
@@ -498,17 +526,15 @@ describe("Cache invalidation after confirm", () => {
 // =============================================================================
 
 describe("Double-tap guard", () => {
-  it("issues only one batch of 3 PUT calls when Confirm is tapped rapidly twice", async () => {
-    // Make the first slot's upsertAnchor return a never-resolving promise so
-    // isConfirming stays true long enough to block the second tap.  Slot 1 is
-    // resolved with { ok: false } inside the same act() so that handleConfirm
-    // returns immediately (avoids continuing to slots 2 and 3) and all async
-    // work completes before the test ends — preventing "overlapping act() calls"
+  it("issues only one set request when Confirm is tapped rapidly twice", async () => {
+    // Keep the set request pending long enough to block a second tap. Resolve it
+    // with failure in the same act() so all async work drains before teardown.
+    // This avoids "overlapping act() calls"
     // warnings from leaking pending state updates into the next test.
-    let resolveSlot1!: (v: AnchorMutResult) => void;
-    const pendingSlot1 = new Promise<AnchorMutResult>((resolve) => { resolveSlot1 = resolve; });
+    let resolveSet!: (v: AnchorMutResult) => void;
+    const pendingSet = new Promise<AnchorMutResult>((resolve) => { resolveSet = resolve; });
 
-    mockUpsertAnchor.mockReturnValueOnce(pendingSlot1);
+    mockReplaceAnchorSet.mockReturnValueOnce(pendingSet);
 
     activeTree = await renderScreen([...VALID_ANCHORS]);
     await goToReview(activeTree);
@@ -543,16 +569,14 @@ describe("Double-tap guard", () => {
     await act(async () => {
       onPress();   // First tap: sets confirmingRef.current = true
       onPress();   // Second tap: blocked by confirmingRef guard
-      // Resolve slot 1 with failure so handleConfirm exits without continuing to
-      // slots 2 and 3.  This drains all async work in the same act() scope.
-      resolveSlot1({ ok: false });
+      // Resolve the set request with failure to drain all async work.
+      resolveSet({ ok: false });
       await rawFlush();
     });
 
-    // Should have been called at most 3 times (one batch), not 6 (two batches).
-    expect(mockUpsertAnchor.mock.calls.length).toBeLessThanOrEqual(3);
-    // And at least 1 call happened
-    expect(mockUpsertAnchor).toHaveBeenCalled();
+    expect(mockReplaceAnchorSet).toHaveBeenCalledTimes(1);
+    expect(mockReplaceAnchorSet).toHaveBeenCalledWith(REVIEWED_ANCHOR_SET);
+    expect(mockUpsertAnchor).not.toHaveBeenCalled();
   });
 });
 
@@ -976,5 +1000,186 @@ describe("Edit-mode faint zone overlay", () => {
 
     const rects = activeTree.queryAllByTestId("edit-zone-overlay-rect");
     expect(rects).toHaveLength(0);
+  });
+});
+
+// =============================================================================
+// Edit-mode placement parity with the live Map
+// =============================================================================
+
+describe("Edit-mode placement parity with the live Map", () => {
+  const { useWarehouseZones: mockUseWarehouseZones } = require("@/hooks/useWarehouseZones") as {
+    useWarehouseZones: jest.Mock;
+  };
+  const { findNearestZoneCorner: mockFindNearest } = require("@/utils/nearestZoneCorner") as {
+    findNearestZoneCorner: jest.Mock;
+  };
+
+  // This is the served corrected-SVG signature consumed by the shared
+  // resolver: legacy zone records can still be in the source drawing frame.
+  const CORRECTED_SERVED_SVG =
+    '<svg id="svg1" viewBox="0 0 3592.55 2457.41"><g transform="scale(0.49014270 0.49174953)"></g></svg>';
+  const PLACEMENT_ZONES = [
+    { id: 101, aisleId: "A", sectionNum: 1, isInventory: true, svgX: 4000, svgY: 3000, svgWidth: 300, svgHeight: 200, sortOrder: 0 },
+    { id: 102, aisleId: "B", sectionNum: 2, isInventory: true, svgX: 5200, svgY: 3500, svgWidth: 300, svgHeight: 200, sortOrder: 1 },
+    { id: 103, aisleId: "C", sectionNum: 3, isInventory: true, svgX: 6500, svgY: 4400, svgWidth: 300, svgHeight: 200, sortOrder: 2 },
+  ];
+  const PLACEMENT_ALIGNMENT = { translateX: 0, translateY: 0, scale: 1 };
+  const PLACEMENT_ANCHORS: AnchorPoint[] = VALID_ANCHORS.map((anchor) => ({
+    id: anchor.id,
+    name: anchor.name,
+    svgX: anchor.svgX,
+    svgY: anchor.svgY,
+    worldX: anchor.worldX,
+    worldY: anchor.worldY,
+  }));
+
+  function setCachedSvg(xml: string): void {
+    const floorPlanCache = require("@/utils/floorPlanCache") as {
+      getCachedData: jest.Mock;
+      hasCachedData: jest.Mock;
+    };
+    floorPlanCache.getCachedData.mockReturnValue({ xml, contentViewBox: null, hash: "placement-fixture" });
+    floorPlanCache.hasCachedData.mockReturnValue(true);
+  }
+
+  function setZones(zones: unknown[]): void {
+    mockUseWarehouseZones.mockReturnValue({
+      zones,
+      alignment: PLACEMENT_ALIGNMENT,
+      alignmentStale: false,
+      anchors: PLACEMENT_ANCHORS,
+      loading: false,
+      error: false,
+      refetch: mockRefetchZones,
+    });
+  }
+
+  beforeEach(() => {
+    setCachedSvg(CORRECTED_SERVED_SVG);
+    setZones(PLACEMENT_ZONES);
+    require("react-native-gesture-handler").__resetTap();
+  });
+
+  afterEach(() => {
+    const floorPlanCache = require("@/utils/floorPlanCache") as {
+      getCachedData: jest.Mock;
+      hasCachedData: jest.Mock;
+    };
+    floorPlanCache.getCachedData.mockReturnValue(null);
+    floorPlanCache.hasCachedData.mockReturnValue(false);
+    mockUseWarehouseZones.mockReturnValue({
+      zones: [],
+      alignment: PLACEMENT_ALIGNMENT,
+      alignmentStale: false,
+      anchors: [],
+      loading: false,
+      error: false,
+      refetch: mockRefetchZones,
+    });
+    require("react-native-gesture-handler").__resetTap();
+  });
+
+  it("uses the live resolver's corrected-SVG matrix and places saved zone centers inside the visible viewBox", async () => {
+    const livePlacement = resolveZonePlacement({
+      svg: CORRECTED_SERVED_SVG,
+      zones: PLACEMENT_ZONES,
+      anchors: PLACEMENT_ANCHORS,
+      alignment: PLACEMENT_ALIGNMENT,
+    });
+    expect(livePlacement.unsafe).toBe(false);
+    expect(livePlacement.warning).toMatch(/original drawing frame/i);
+
+    activeTree = await renderScreen([...VALID_ANCHORS]);
+
+    const overlay = activeTree.getByTestId("edit-zone-overlay-transform");
+    expect(overlay.props.transform).toBe(matrixToSvgString(livePlacement.matrix));
+    expect(activeTree.queryAllByTestId("edit-zone-overlay-rect")).toHaveLength(PLACEMENT_ZONES.length);
+    for (const zone of PLACEMENT_ZONES) {
+      const center = {
+        x: zone.svgX + zone.svgWidth / 2,
+        y: zone.svgY + zone.svgHeight / 2,
+      };
+      const projected = {
+        x: livePlacement.matrix.a * center.x + livePlacement.matrix.c * center.y + livePlacement.matrix.e,
+        y: livePlacement.matrix.b * center.x + livePlacement.matrix.d * center.y + livePlacement.matrix.f,
+      };
+      expect(projected.x).toBeGreaterThanOrEqual(0);
+      expect(projected.x).toBeLessThanOrEqual(3592.55);
+      expect(projected.y).toBeGreaterThanOrEqual(0);
+      expect(projected.y).toBeLessThanOrEqual(2457.41);
+    }
+    expect(activeTree.queryByText(/Saved anchors do not match this floor plan/i)).not.toBeNull();
+  });
+
+  it("identifies unsafe placement and does not draw it as a verified edit overlay", async () => {
+    const unsafeSvg = '<svg viewBox="0 0 3592.55 2457.41"><g /></svg>';
+    setCachedSvg(unsafeSvg);
+    const unsafePlacement = resolveZonePlacement({
+      svg: unsafeSvg,
+      zones: PLACEMENT_ZONES,
+      anchors: PLACEMENT_ANCHORS,
+      alignment: PLACEMENT_ALIGNMENT,
+    });
+    expect(unsafePlacement.unsafe).toBe(true);
+
+    activeTree = await renderScreen([...VALID_ANCHORS]);
+
+    expect(activeTree.queryByTestId("edit-zone-overlay-transform")).toBeNull();
+    expect(activeTree.queryByText(/Zone placement cannot be verified/i)).not.toBeNull();
+  });
+
+  it("warns and omits zones when floor-plan input is empty", async () => {
+    setCachedSvg("");
+    activeTree = await renderScreen([...VALID_ANCHORS]);
+
+    expect(activeTree.queryByTestId("edit-zone-overlay-transform")).toBeNull();
+    expect(activeTree.queryByText(/floor plan is unavailable/i)).not.toBeNull();
+  });
+
+  it("keeps draft review separate from the live saved-zone placement", async () => {
+    const draftMatrix = computeAnchorTransform(PLACEMENT_ANCHORS);
+    expect(draftMatrix).not.toBeNull();
+    activeTree = await renderScreen([...VALID_ANCHORS]);
+    await goToReview(activeTree);
+
+    expect(activeTree.getByTestId("draft-zone-overlay-transform").props.transform)
+      .toBe(matrixToSvgString(draftMatrix!));
+    expect(activeTree.queryByTestId("edit-zone-overlay-transform")).toBeNull();
+  });
+
+  it("passes the displayed placement to corner snapping without converting saved world values", async () => {
+    const livePlacement = resolveZonePlacement({
+      svg: CORRECTED_SERVED_SVG,
+      zones: PLACEMENT_ZONES,
+      anchors: PLACEMENT_ANCHORS,
+      alignment: PLACEMENT_ALIGNMENT,
+    });
+    mockFindNearest.mockReturnValueOnce({
+      worldX: PLACEMENT_ZONES[0]!.svgX,
+      worldY: PLACEMENT_ZONES[0]!.svgY,
+      distance: 0,
+      zone: PLACEMENT_ZONES[0],
+    });
+    activeTree = await renderScreen([...VALID_ANCHORS]);
+
+    await act(async () => {
+      fireEvent.press(activeTree!.getAllByText("Re-place")[0]!);
+      await rawFlush();
+    });
+    await act(async () => {
+      require("react-native-gesture-handler").__simulateTap({ x: 50, y: 50 });
+      await rawFlush();
+    });
+
+    expect(mockFindNearest).toHaveBeenCalledWith(
+      { x: 0, y: 0 },
+      PLACEMENT_ZONES,
+      PLACEMENT_ALIGNMENT,
+      undefined,
+      livePlacement.matrix,
+    );
+    expect(activeTree.getByTestId("anchor-1-world-x").props.value).toBe(String(PLACEMENT_ZONES[0]!.svgX));
+    expect(activeTree.getByTestId("anchor-1-world-y").props.value).toBe(String(PLACEMENT_ZONES[0]!.svgY));
   });
 });

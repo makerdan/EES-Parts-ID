@@ -15,6 +15,8 @@ global.IS_REACT_ACT_ENVIRONMENT = true;
 
 import { renderHook, act } from "@testing-library/react";
 import { useMapAnchors, type UpsertAnchorPayload } from "../hooks/useMapAnchors";
+import { setOnUnauthorized } from "../utils/appAuth";
+import { TimeoutError } from "@workspace/api-client-react";
 
 // ── apiBase mock ──────────────────────────────────────────────────────────────
 jest.mock("@/utils/apiBase", () => ({ API_BASE: "http://localhost:3001" }));
@@ -64,6 +66,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  setOnUnauthorized(null);
   jest.clearAllMocks();
 });
 
@@ -72,6 +75,66 @@ afterEach(() => {
 // =============================================================================
 
 describe("upsertAnchor — return values", () => {
+  it("ends a timed-out map read, permits retry, and does not expire access", async () => {
+    const expired = jest.fn();
+    setOnUnauthorized(expired);
+    mockFetch.mockRejectedValueOnce(new TimeoutError(30_000))
+      .mockResolvedValueOnce(makeJsonResponse(200, { anchors: [] }));
+    const { result } = renderHook(() => useMapAnchors(ADMIN_TOKEN));
+    await flushPromises();
+    expect(result.current.loading).toBe(false);
+    expect(result.current.error).toBe(true);
+    await act(async () => { await result.current.refetch(); });
+    expect(result.current.error).toBe(false);
+    expect(expired).not.toHaveBeenCalled();
+  });
+  it("expires on a 401 map read and does not retry with the expired token", async () => {
+    const expired = jest.fn();
+    setOnUnauthorized(expired);
+    mockFetch.mockResolvedValue(makeJsonResponse(401, {}));
+    const { result } = renderHook(() => useMapAnchors(ADMIN_TOKEN));
+    await flushPromises();
+    expect(expired).toHaveBeenCalledTimes(1);
+    expect(result.current.loading).toBe(false);
+    await act(async () => { await result.current.refetch(); });
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([403, 503])("keeps HTTP %i as a non-expiry map write error", async status => {
+    const expired = jest.fn();
+    setOnUnauthorized(expired);
+    mockFetch.mockImplementation((_url: string, init?: RequestInit) =>
+      makeJsonResponse(init?.method === "PUT" ? status : 200, init?.method === "PUT" ? {} : { anchors: [] }));
+    const { result } = renderHook(() => useMapAnchors(ADMIN_TOKEN));
+    await flushPromises();
+    await act(async () => {
+      expect(await result.current.upsertAnchor(1, VALID_PAYLOAD)).toEqual({ ok: false });
+    });
+    expect(expired).not.toHaveBeenCalled();
+    // Unlike an expired token, this token can still retry the mutation.
+    await act(async () => {
+      expect(await result.current.upsertAnchor(1, VALID_PAYLOAD)).toEqual({ ok: false });
+    });
+    expect(mockFetch).toHaveBeenCalledTimes(3);
+  });
+  it.each(["PUT", "DELETE"])("expires on %s 401 and stops refreshing", async method => {
+    const expired = jest.fn();
+    setOnUnauthorized(expired);
+    mockFetch.mockImplementation((_url: string, init?: RequestInit) =>
+      makeJsonResponse(init?.method === method ? 401 : 200, init?.method === method ? {} : { anchors: [] }));
+    const { result } = renderHook(() => useMapAnchors(ADMIN_TOKEN));
+    await flushPromises();
+    let outcome: { ok: boolean } | undefined;
+    await act(async () => {
+      outcome = method === "PUT"
+        ? await result.current.upsertAnchor(1, VALID_PAYLOAD)
+        : await result.current.deleteAnchor(1);
+    });
+    expect(outcome).toEqual({ ok: false });
+    expect(expired).toHaveBeenCalledTimes(1);
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+    expect(result.current.loading).toBe(false);
+  });
   it("returns { ok: true } when the server responds with 200", async () => {
     // Override PUT to return 200
     mockFetch.mockImplementation((_url: string, init?: RequestInit) => {

@@ -9,4 +9,4 @@
 /**
  * Per-bot Poe reachability results from the startup probe
  */
-export type HealthStatusBots = {[key: string]: 'ok' | 'timeout' | '404' | 'error'};
+export type HealthStatusBots = {[key: string]: 'ok' | 'timeout' | '404' | 'error' | 'budget_limited'};

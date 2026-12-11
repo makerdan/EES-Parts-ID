@@ -132,7 +132,7 @@ export async function generateKeywords(
     enriched.cause = err;
     throw enriched;
   }
-  const keywords = parseAiResponse(
+  const keywords = parseAiResponse<Array<string>>(
     text,
     AiKeywordsResponseSchema,
     "keyword enrichment",

@@ -1,10 +1,35 @@
 ---
-name: Completion validation tier drift
-description: Completion callbacks may execute broader validation tiers than the assigned task plan declares.
+name: Completion validation boundaries
+description: Distinguish selected-tier evidence, completion dispatch and observer limits.
 ---
 
-The completion callback can launch all registered validation tiers even when the task plan explicitly requires one lighter tier. If the declared tier passes but broader tiers fail in unrelated suites, preserve the task scope and report the broader failures with an audited validation-skip reason rather than changing unrelated code.
+A successful manually selected tier does not constrain the later completion
+callback's dispatch. Keep scoped workload evidence distinct from completion.
+Consult current project instructions for registration and selection; do not
+silently run extra tiers or use a failed check as passing evidence.
 
-**Why:** A provider-contract task passed its declared fast validation, while automatic completion also ran standard and heavy suites that failed in an unrelated parts-id test process.
+**Why:** Completion has historically launched broader registered workloads than
+the task requested, adding contention and unrelated failures.
 
-**How to apply:** Compare the callback logs with the task plan, confirm the declared command passed, identify the unrelated failing suite and unchanged files, and include the exact scope mismatch and failure evidence when completing.
+**How to apply:** Confirm the live selected command before completion and retain
+each run's actual terminal result. A scope mismatch is a blocker to reconcile
+through supported controls, not permission to skip the assigned checks.
+
+Observer lifetime and workload lifetime are different. A service observation
+timeout does not prove that the supervised workload stopped or failed.
+
+**Why:** A normal tier can outlast a host service's polling window; forced
+termination can also leave unresolved process and lease ownership.
+
+**How to apply:** Inspect terminal evidence and exact worker ownership before a
+retry. Reattach to live work, use supported recovery for proven-dead ownership,
+and never label an interrupted or unobserved run as passed.
+
+Read the first explicit error, not only the final summary label.
+
+**Why:** Older runner exception handlers mislabeled input-fingerprint changes
+after successful compiler execution as database setup failures.
+
+**How to apply:** Separate command success from overall input-integrity rejection.
+Use retained per-path drift evidence when available; a Git-clean tree does not
+establish unchanged filesystem permissions.

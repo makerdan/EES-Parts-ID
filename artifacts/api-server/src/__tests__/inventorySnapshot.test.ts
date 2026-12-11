@@ -1,9 +1,12 @@
+import { createHash } from "node:crypto";
+
 import { inventorySnapshotHealth } from "../lib/inventorySnapshotHealth";
 import { snapshotsToRetain } from "../lib/inventorySnapshotRetention";
 import {
   schemaFingerprint,
   serializeInventoryRow,
   stableInventoryRow,
+  assertValidManifest,
 } from "../lib/inventorySnapshotTypes";
 
 describe("inventory snapshot contracts", () => {
@@ -25,6 +28,12 @@ describe("inventory snapshot contracts", () => {
       thumbnailUrl: null,
       imageUrl2: null,
       thumbnailUrl2: null,
+      imageUrl3: null,
+      thumbnailUrl3: null,
+      imageUrl4: null,
+      thumbnailUrl4: null,
+      imageUrl5: null,
+      thumbnailUrl5: null,
       imageSource: null,
       imageConfidence: null,
       previousDescription: null,
@@ -38,6 +47,37 @@ describe("inventory snapshot contracts", () => {
     expect(serializeInventoryRow(row)).toBe(serializeInventoryRow(row));
     expect(stableInventoryRow(row).createdAt).toBe("2026-01-01T00:00:00.000Z");
     expect(schemaFingerprint()).toHaveLength(64);
+  });
+
+  it("continues to accept verified snapshots written before additional photo slots existed", () => {
+    const legacyFields = [
+      "id", "vendor", "catalog", "orderPurchase", "orderQuantity", "totalOpOq",
+      "description", "binLocations", "aiKeywords", "pinnedKeywords", "barcodes",
+      "enrichedAt", "imageUrl", "thumbnailUrl", "imageUrl2", "thumbnailUrl2",
+      "imageSource", "imageConfidence", "previousDescription", "catalogPdfJobId",
+      "expandedDescription", "size", "dimensions", "createdAt", "updatedAt",
+    ];
+    const snapshotId = "00000000-0000-4000-8000-000000000001";
+    const manifest = {
+      formatVersion: 1,
+      snapshotId,
+      createdAt: "2026-01-01T00:00:00.000Z",
+      reason: "scheduled",
+      sourceEnvironment: "production",
+      rowCount: 1,
+      contentSha256: "a".repeat(64),
+      compressedSize: 1,
+      dataGeneration: "1",
+      dataPath: `/objects/private/inventory-backups/${snapshotId}.jsonl.gz`,
+      manifestPath: `/objects/private/inventory-backups/${snapshotId}.json`,
+      schemaFingerprint: createHash("sha256").update(legacyFields.join("\n")).digest("hex"),
+      exportedFields: legacyFields,
+      previousValidSnapshotId: null,
+      lastKnownGood: true,
+      verificationStatus: "verified",
+      anomaly: null,
+    };
+    expect(() => assertValidManifest(manifest)).not.toThrow();
   });
 
   it("preserves the newest 90 and last-known-good snapshots", () => {

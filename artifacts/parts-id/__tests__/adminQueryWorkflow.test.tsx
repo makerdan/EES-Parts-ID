@@ -16,6 +16,7 @@ global.IS_REACT_ACT_ENVIRONMENT = true;
 import React from "react";
 import { act, fireEvent, render } from "@testing-library/react-native";
 import type { TestInstance } from "test-renderer";
+import { setOnUnauthorized } from "../utils/appAuth";
 
 // ── Clerk ─────────────────────────────────────────────────────────────────────
 
@@ -34,15 +35,33 @@ const mockAdminClerk = {
   signOut: mockSignOut,
 };
 
-jest.mock("@clerk/expo", () => ({
-  useAuth: () => mockAdminAuth,
-  useClerk: () => mockAdminClerk,
-}));
+let mockUploadRouteParams: { adminAction?: string } = {};
+const mockSetRouteParams = jest.fn((params: { adminAction?: string }) => {
+  mockUploadRouteParams = { ...mockUploadRouteParams, ...params };
+});
+
+jest.mock("@clerk/expo", () => {
+  const { createClerkExpoMock } = jest.requireActual("../__mocks__/clerk-expo");
+  return createClerkExpoMock({
+    useAuth: () => mockAdminAuth,
+    useClerk: () => mockAdminClerk,
+  });
+});
+
+const { assertUploadScreenClerkMock } = jest.requireActual("../__mocks__/clerk-expo");
+assertUploadScreenClerkMock(jest.requireMock("@clerk/expo"), "adminQueryWorkflow");
 
 // ── Navigation and platform boundary mocks ────────────────────────────────────
 
 jest.mock("expo-router", () => ({
-  useRouter: () => ({ push: jest.fn(), replace: jest.fn(), navigate: jest.fn() }),
+  useNavigation: () => ({ addListener: jest.fn(() => jest.fn()) }),
+  useRouter: () => ({
+    push: jest.fn(),
+    replace: jest.fn(),
+    navigate: jest.fn(),
+    setParams: mockSetRouteParams,
+  }),
+  useLocalSearchParams: () => mockUploadRouteParams,
   useFocusEffect: jest.fn(),
 }));
 
@@ -100,6 +119,7 @@ jest.mock("read-excel-file/universal", () => ({
 // ── Screen dependencies ───────────────────────────────────────────────────────
 
 jest.mock("@workspace/api-client-react", () => ({
+  ...jest.requireActual("@workspace/api-client-react"),
   useListInventory: jest.fn(() => ({
     data: null,
     isLoading: false,
@@ -230,7 +250,12 @@ jest.mock("@/styles/shared", () => ({
 // Keep the screen focused on the query tool. The real UploadScreen still owns
 // the section navigation, query input, query request, result table, and export
 // handlers.
-jest.mock("@/components/AddPartForm", () => ({ AddPartForm: () => null }));
+jest.mock("@/components/AddPartForm", () => ({
+  AddPartForm: () => {
+    const React = require("react") as typeof import("react");
+    return React.createElement("manual-add-form-stub");
+  },
+}));
 jest.mock("@/components/BarcodeAddPart", () => ({ BarcodeAddPart: () => null }));
 jest.mock("@/components/BinEditor", () => ({ BinEditor: () => null }));
 jest.mock("@/components/BulkShelfAssign", () => ({ BulkShelfAssign: () => null }));
@@ -284,8 +309,6 @@ function makeAppMock() {
     setPendingInventorySearch: jest.fn(),
     textFontScale: 1,
     pinnedParts: [],
-    pendingLidarDims: null,
-    setPendingLidarDims: jest.fn(),
     approvalStatus: "approved" as const,
   };
 }
@@ -440,7 +463,7 @@ const flushPromises = () =>
 
 let activeTree: Awaited<ReturnType<typeof render>> | null = null;
 
-async function renderAdminWarehouse() {
+async function renderAdminWarehouse(query = true) {
   useApp.mockReturnValue(makeAppMock());
   activeTree = await render(React.createElement(
     // eslint-disable-next-line @typescript-eslint/no-require-imports
@@ -448,10 +471,14 @@ async function renderAdminWarehouse() {
   ));
   await flushPromises();
 
-  const warehouseCard = findPressable(activeTree.root!, "Warehouse");
+  const warehouseCard = findPressable(activeTree.root!, query ? "People & System" : "Warehouse");
   if (!warehouseCard) throw new Error("The admin Warehouse section card did not render");
   await act(async () => { fireEvent.press(warehouseCard); });
   await flushPromises();
+  if (query) {
+    await act(async () => { await fireEvent.press(findPressable(activeTree!.root!, "Operations & Logs")!); });
+    await flushPromises();
+  }
 
   return activeTree;
 }
@@ -474,6 +501,7 @@ async function renderAdminImport() {
 
 beforeEach(() => {
   jest.clearAllMocks();
+  mockUploadRouteParams = {};
   expect(mockAdminAuth).toMatchObject({
     isLoaded: true,
     isSignedIn: true,
@@ -513,6 +541,7 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
+  setOnUnauthorized(null);
   if (activeTree) {
     await activeTree.unmount();
     activeTree = null;
@@ -522,6 +551,25 @@ afterEach(async () => {
 // ── Rendered workflow ──────────────────────────────────────────────────────────
 
 describe("UploadScreen — rendered admin query workflow", () => {
+  it("opens Warehouse and renders the Manual Add form for the search shortcut route", async () => {
+    mockUploadRouteParams = { adminAction: "add-part" };
+    useApp.mockReturnValue(makeAppMock());
+    activeTree = await render(React.createElement(
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      require("../app/(tabs)/upload").default as React.ComponentType,
+    ));
+    await flushPromises();
+
+    expect(instText(activeTree.root!)).toContain("Warehouse");
+    expect(
+      activeTree.root!.queryAll(
+        (node: Inst) => (node.type as string) === "manual-add-form-stub",
+        { includeSelf: true },
+      ),
+    ).toHaveLength(1);
+    expect(mockSetRouteParams).toHaveBeenCalledWith({ adminAction: undefined });
+  });
+
   it("executes a query and renders only sanitized columns and rows", async () => {
     const tree = await renderAdminWarehouse();
     const input = findQueryInput(tree.root!);
@@ -681,7 +729,7 @@ describe("UploadScreen — rendered admin query workflow", () => {
   });
 
   it("keeps loaded inventory visible and retries only the failed page", async () => {
-    const tree = await renderAdminWarehouse();
+    const tree = await renderAdminWarehouse(false);
     expect(instText(tree.root!)).toContain("FIRST-PART");
 
     const loadMore = findPressable(tree.root!, "Load More");
@@ -781,5 +829,53 @@ describe("UploadScreen — rendered admin query workflow", () => {
     expect(instText(tree.root!)).toContain("does not contain a complete SVG document");
     expect(findPressable(tree.root!, "Upload Floor Plan")).not.toBeNull();
     expect(mockFetch.mock.calls.some(([url]) => String(url).includes("/admin/floor-plan"))).toBe(false);
+  });
+
+  it.each([401, 403, 503])("handles floor-plan HTTP %i without losing the selected file", async status => {
+    const expired = jest.fn();
+    setOnUnauthorized(expired);
+    mockDocumentPicker.getDocumentAsync.mockResolvedValue({
+      canceled: false,
+      assets: [{ name: "warehouse.svg", uri: "file://warehouse.svg", mimeType: "image/svg+xml", size: 100 }],
+    });
+    const original = mockFetch.getMockImplementation()!;
+    mockFetch.mockImplementation((url: string, init?: RequestInit) =>
+      String(url).includes("/admin/floor-plan")
+        ? Promise.resolve(responseForJson({}, false, status))
+        : original(url, init));
+    const tree = await renderAdminImport();
+    await act(async () => { fireEvent.press(findPressable(tree.root!, "Choose SVG File")!); });
+    await flushPromises();
+    await act(async () => { fireEvent.press(findPressable(tree.root!, "Upload Floor Plan")!); });
+    await flushPromises();
+    expect(expired).toHaveBeenCalledTimes(status === 401 ? 1 : 0);
+    expect(instText(tree.root!)).toContain(status === 401 ? "Session expired" : `HTTP ${status}`);
+    expect(instText(tree.root!)).toContain("warehouse.svg");
+    if (status === 401) {
+      await act(async () => { fireEvent.press(findPressable(tree.root!, "Upload Floor Plan")!); });
+      expect(mockFetch.mock.calls.filter(([url]) => String(url).includes("/admin/floor-plan"))).toHaveLength(1);
+    }
+  });
+
+  it("keeps the SVG available to retry when its bounded POST times out", async () => {
+    mockDocumentPicker.getDocumentAsync.mockResolvedValue({
+      canceled: false,
+      assets: [{ name: "warehouse.svg", uri: "file://warehouse.svg", mimeType: "image/svg+xml", size: 100 }],
+    });
+    const original = mockFetch.getMockImplementation()!;
+    mockFetch.mockImplementation((url: string, init?: RequestInit) =>
+      String(url).includes("/admin/floor-plan")
+        ? Promise.reject(Object.assign(new Error("Timed out"), { name: "TimeoutError" }))
+        : original(url, init));
+    const tree = await renderAdminImport();
+    await act(async () => { fireEvent.press(findPressable(tree.root!, "Choose SVG File")!); });
+    await flushPromises();
+    await act(async () => {
+      await fireEvent.press(findPressable(tree.root!, "Upload Floor Plan")!);
+    });
+    await flushPromises();
+    expect(instText(tree.root!)).toContain("Upload timed out");
+    expect(findPressable(tree.root!, "Upload Floor Plan")?.props.disabled).toBe(false);
+    expect(instText(tree.root!)).toContain("warehouse.svg");
   });
 });

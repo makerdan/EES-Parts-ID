@@ -1,6 +1,6 @@
 import { Feather } from "@expo/vector-icons";
 import * as ImagePicker from "expo-image-picker";
-import React, { useCallback, useState } from "react";
+import React, { useCallback, useLayoutEffect, useRef, useState } from "react";
 import {
   Alert,
   Image,
@@ -17,20 +17,26 @@ import { useColors } from "@/hooks/useColors";
 export interface PartPhotoPickerProps {
   value: string | null;
   onChange: (uri: string | null) => void;
-  slot?: 1 | 2;
+  slot?: 1 | 2 | 3 | 4 | 5;
   label?: string;
   isAiSourced?: boolean;
   onPressPhoto?: () => void;
+  disabled?: boolean;
 }
 
-export function PartPhotoPicker({ value, onChange, label, isAiSourced, onPressPhoto }: PartPhotoPickerProps) {
+export function PartPhotoPicker({ value, onChange, label, isAiSourced, onPressPhoto, slot, disabled = false }: PartPhotoPickerProps) {
   const colors = useColors();
   const { showToast } = useApp();
   const [pickerOpen, setPickerOpen] = useState(false);
+  const disabledRef = useRef(disabled);
+  useLayoutEffect(() => {
+    disabledRef.current = disabled;
+  }, [disabled]);
 
   const openCamera = useCallback(async () => {
-    if (pickerOpen) return;
+    if (pickerOpen || disabledRef.current) return;
     const { status } = await ImagePicker.requestCameraPermissionsAsync();
+    if (disabledRef.current) return;
     if (status !== "granted") {
       Alert.alert(
         "Camera access needed",
@@ -47,7 +53,7 @@ export function PartPhotoPicker({ value, onChange, label, isAiSourced, onPressPh
         allowsEditing: false,
       });
       const asset = result.canceled ? undefined : result.assets[0];
-      if (asset) {
+      if (asset && !disabledRef.current) {
         onChange(asset.uri);
       }
     } catch {
@@ -58,9 +64,10 @@ export function PartPhotoPicker({ value, onChange, label, isAiSourced, onPressPh
   }, [onChange, pickerOpen, showToast]);
 
   const openLibrary = useCallback(async () => {
-    if (pickerOpen) return;
+    if (pickerOpen || disabledRef.current) return;
     if (Platform.OS !== "web") {
       const { status } = await ImagePicker.requestMediaLibraryPermissionsAsync();
+      if (disabledRef.current) return;
       if (status !== "granted") {
         Alert.alert(
           "Photo library access needed",
@@ -78,7 +85,7 @@ export function PartPhotoPicker({ value, onChange, label, isAiSourced, onPressPh
         allowsEditing: false,
       });
       const asset = result.canceled ? undefined : result.assets[0];
-      if (asset) {
+      if (asset && !disabledRef.current) {
         onChange(asset.uri);
       }
     } catch {
@@ -101,6 +108,7 @@ export function PartPhotoPicker({ value, onChange, label, isAiSourced, onPressPh
         </Pressable>
         <Pressable
           onPress={() => onChange(null)}
+          disabled={disabled}
           style={[ppStyles.removeBtn, { backgroundColor: colors.destructive }]}
           accessibilityLabel="Remove photo"
         >
@@ -114,10 +122,17 @@ export function PartPhotoPicker({ value, onChange, label, isAiSourced, onPressPh
       ) : null}
     </View>
   ) : (
-    <View style={[ppStyles.placeholder, { backgroundColor: colors.muted, borderColor: colors.border }]}>
+    <Pressable
+      onPress={openLibrary}
+      disabled={disabled || pickerOpen}
+      style={[ppStyles.placeholder, { backgroundColor: colors.muted, borderColor: colors.border, opacity: disabled || pickerOpen ? 0.5 : 1 }]}
+      accessibilityLabel={label ? `Choose ${label} photo` : "Choose photo"}
+      accessibilityRole="button"
+      testID={slot ? `photo-slot-${slot}-placeholder` : "photo-placeholder"}
+    >
       <Feather name="image" size={22} color={colors.mutedForeground} />
       <Text style={[ppStyles.placeholderText, { color: colors.mutedForeground }]}>No photo</Text>
-    </View>
+    </Pressable>
   );
 
   return (
@@ -130,7 +145,7 @@ export function PartPhotoPicker({ value, onChange, label, isAiSourced, onPressPh
           {thumbnail}
           <Pressable
             onPress={openLibrary}
-            disabled={pickerOpen}
+            disabled={disabled || pickerOpen}
             style={[ppStyles.actionBtn, { borderColor: colors.border, backgroundColor: colors.muted, opacity: pickerOpen ? 0.5 : 1 }]}
             accessibilityLabel={value ? "Replace photo" : "Upload photo"}
           >
@@ -145,7 +160,7 @@ export function PartPhotoPicker({ value, onChange, label, isAiSourced, onPressPh
           {thumbnail}
           <Pressable
             onPress={openCamera}
-            disabled={pickerOpen}
+            disabled={disabled || pickerOpen}
             style={[ppStyles.actionBtn, { borderColor: colors.border, backgroundColor: colors.muted, opacity: pickerOpen ? 0.5 : 1 }]}
             accessibilityLabel={value ? "Retake photo" : "Take photo"}
           >
@@ -156,12 +171,12 @@ export function PartPhotoPicker({ value, onChange, label, isAiSourced, onPressPh
           </Pressable>
           <Pressable
             onPress={openLibrary}
-            disabled={pickerOpen}
+            disabled={disabled || pickerOpen}
             style={[ppStyles.actionBtn, { borderColor: colors.border, backgroundColor: colors.muted, opacity: pickerOpen ? 0.5 : 1 }]}
-            accessibilityLabel="Upload from library"
+            accessibilityLabel={value ? "Replace photo" : "Upload from library"}
           >
             <Feather name="upload" size={16} color={colors.foreground} />
-            <Text style={[ppStyles.actionBtnText, { color: colors.foreground }]}>Upload</Text>
+            <Text style={[ppStyles.actionBtnText, { color: colors.foreground }]}>{value ? "Replace" : "Upload"}</Text>
           </Pressable>
         </View>
       )}

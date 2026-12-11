@@ -5,7 +5,7 @@
  * route's sensitivity is a contract that should be reviewed when a route is
  * added or changed:
  *
- *   public        — no Clerk session; only health and warehouse layout reads
+ *   public        — no Clerk session; health/layout reads and exact Clerk webhook ingress
  *   approved-user — valid Clerk session mapped to an approved application user
  *   approved-admin — approved admin role (requireApprovedAdminAuth)
  *   admin-only     — approved admin role (requireAdminAuth)
@@ -32,6 +32,7 @@ export type RouteAccessEntry = {
 
 export const ROUTE_ACCESS_MATRIX: ReadonlyArray<RouteAccessEntry> = [
   // Health and intentional public warehouse layout reads.
+  { method: "POST", path: "/api/webhooks/clerk", access: "public" },
   { method: "GET", path: "/api/livez", access: "public" },
   { method: "GET", path: "/api/healthz", access: "public" },
   { method: "GET", path: "/api/floor-plan/meta", access: "public" },
@@ -59,7 +60,10 @@ export const ROUTE_ACCESS_MATRIX: ReadonlyArray<RouteAccessEntry> = [
   { method: "GET", path: "/api/reference/quick-lookups/:label", access: "approved-user" },
   { method: "POST", path: "/api/track/screen-view", access: "approved-user" },
   { method: "DELETE", path: "/api/user/me", access: "approved-user" },
+  { method: "GET", path: "/api/user/history", access: "approved-user" },
+  { method: "PATCH", path: "/api/user/history", access: "approved-user" },
   { method: "GET", path: "/api/warehouse-zones", access: "public" },
+  { method: "GET", path: "/api/warehouse-zones/editor", access: "admin-only" },
   { method: "GET", path: "/api/warehouse-zones/anchors", access: "public" },
   { method: "GET", path: "/api/warehouse-zones/coverage", access: "approved-user" },
   { method: "GET", path: "/api/warehouse-zones/alignment", access: "public" },
@@ -87,6 +91,8 @@ export const ROUTE_ACCESS_MATRIX: ReadonlyArray<RouteAccessEntry> = [
   { method: "POST", path: "/api/admin/upload/orders/preview", access: "approved-admin" },
   { method: "POST", path: "/api/admin/upload/orders", access: "approved-admin" },
   { method: "GET", path: "/api/admin/snapshots", access: "approved-admin" },
+  { method: "GET", path: "/api/admin/snapshots/status", access: "approved-admin" },
+  { method: "GET", path: "/api/admin/snapshots/history", access: "approved-admin" },
   { method: "GET", path: "/api/admin/snapshots/health", access: "approved-admin" },
   { method: "POST", path: "/api/admin/snapshots", access: "approved-admin" },
   { method: "POST", path: "/api/admin/snapshots/dry-run", access: "approved-admin" },
@@ -117,6 +123,7 @@ export const ROUTE_ACCESS_MATRIX: ReadonlyArray<RouteAccessEntry> = [
   { method: "POST", path: "/api/admin/ai-status/fallbacks", access: "admin-only" },
   { method: "POST", path: "/api/admin/ai-status/routes/reset", access: "admin-only" },
   { method: "GET", path: "/api/admin/map-anchors", access: "admin-only" },
+  { method: "PUT", path: "/api/admin/map-anchors", access: "admin-only" },
   { method: "PUT", path: "/api/admin/map-anchors/:slot", access: "admin-only" },
   { method: "DELETE", path: "/api/admin/map-anchors/:slot", access: "admin-only" },
   { method: "POST", path: "/api/admin/floor-plan", access: "admin-only" },
@@ -128,6 +135,9 @@ export const ROUTE_ACCESS_MATRIX: ReadonlyArray<RouteAccessEntry> = [
   { method: "POST", path: "/api/inventory/expand-descriptions", access: "admin-only" },
   { method: "POST", path: "/api/inventory/:id/expand-description", access: "admin-only" },
   { method: "PATCH", path: "/api/inventory/:id/expanded-description", access: "admin-only" },
+  { method: "POST", path: "/api/inventory/description-expansion", access: "admin-only" },
+  { method: "GET", path: "/api/inventory/description-expansion/status", access: "admin-only" },
+  { method: "DELETE", path: "/api/inventory/description-expansion", access: "admin-only" },
   { method: "POST", path: "/api/inventory/bulk-enrich", access: "admin-only" },
   { method: "GET", path: "/api/inventory/bulk-enrich/status", access: "admin-only" },
   { method: "DELETE", path: "/api/inventory/bulk-enrich", access: "admin-only" },
@@ -152,6 +162,9 @@ export const ROUTE_ACCESS_MATRIX: ReadonlyArray<RouteAccessEntry> = [
   { method: "POST", path: "/api/reference/quick-lookups/:label", access: "admin-only" },
   { method: "GET", path: "/api/reference/ask-log", access: "admin-only" },
   { method: "GET", path: "/api/help/admin", access: "admin-only" },
+  { method: "GET", path: "/api/reference/help", access: "approved-user" },
+  { method: "POST", path: "/api/reference/help/ask", access: "approved-user" },
+  { method: "GET", path: "/api/reference/help/admin", access: "admin-only" },
 ];
 
 function normalizePath(path: string): string {
@@ -178,6 +191,11 @@ export function isPublicRoute(method: string, path: string): boolean {
   // public by default.
   if (typeof method !== "string") return false;
   const normalizedMethod = method.toUpperCase() === "HEAD" ? "GET" : method.toUpperCase();
+  // This public ingress is deliberately exact. In particular, a trailing
+  // slash, nested path, or other method must not bypass app-session auth.
+  if (path === "/api/webhooks/clerk" || path === "/webhooks/clerk") {
+    return normalizedMethod === "POST";
+  }
   // Keep malformed tile coordinates public as well as valid ones so the tile
   // route can return its deterministic 400 contract without requiring a
   // session. This is deliberately shape-limited and method-aware; it does not
@@ -191,6 +209,7 @@ export function isPublicRoute(method: string, path: string): boolean {
   return ROUTE_ACCESS_MATRIX.some(
     (entry) =>
       entry.access === "public" &&
+      entry.path !== "/api/webhooks/clerk" &&
       entry.method === normalizedMethod &&
       matchesTemplate(entry.path, path),
   );

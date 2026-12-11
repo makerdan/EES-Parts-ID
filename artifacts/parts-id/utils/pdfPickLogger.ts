@@ -82,6 +82,7 @@ if (_log.length > 0 && _log[0]?.msg !== "--- page reloaded; log restored from se
 }
 
 // ── Public API ─────────────────────────────────────────────────────────────────
+let version = 0;
 
 export function logPdfPick(msg: string, data?: unknown): void {
   const now = typeof performance !== "undefined" ? performance.now() : Date.now();
@@ -93,6 +94,7 @@ export function logPdfPick(msg: string, data?: unknown): void {
     ...(data !== undefined ? { data } : {}),
   };
   _log.push(entry);
+  version += 1;
   _ssSave(_log);
   if (data !== undefined) {
     console.log(`[PDF-PICK +${entry.relMs}ms #${entry.seq}]`, msg, data);
@@ -106,8 +108,13 @@ export function getPdfPickLogs(): ReadonlyArray<LogEntry> {
   return _log;
 }
 
+export function getPdfPickLogVersion(): number {
+  return version;
+}
+
 export function clearPdfPickLogs(): void {
   _log.length = 0;
+  version += 1;
   _seq = 0;
   _originMs = null;
   _ssClear();

@@ -21,3 +21,27 @@ make an otherwise isolated test read another suite's plan.
 **How to apply:** seed and clean up by the current suite's hashes, use direct
 artifact assertions for pre-upload state, and promote only the suite-owned
 replacement row when exercising a latest-row API.
+
+Global background jobs that scan all eligible inventory rows need coordination
+with other suites' fixture inserts, not just careful teardown. A snapshot of
+eligible rows can become invalid while a parallel worker inserts more rows.
+
+**Why:** Full parallel runs made an expansion job count unrelated rows and a
+bulk-enrichment job process dozens of unrelated fixtures, although each suite
+passed alone.
+
+**How to apply:** Coordinate eligibility-changing fixture writes and global
+scan tests in the test database only. Keep production behavior unchanged;
+restore temporarily marked rows only if they still carry this test's marker,
+so concurrent writes are never undone by teardown.
+
+Object-storage paths in reference-aware cleanup tests must also be unique per
+run, not just their inventory rows.
+
+**Why:** Catalog-photo cleanup checks whether any inventory row still refers to
+an object before deleting it. Reusing a fixed URL across runs let a stale shared
+database row correctly block deletion and look like a cleanup regression.
+
+**How to apply:** Scope each test's old and new object paths with the same
+fixture key used for its seeded row, then assert cleanup against those scoped
+paths. Never remove another fixture's reference to force deletion.

@@ -1,10 +1,11 @@
-import { useClerk } from "@clerk/expo";
+import { useAuth, useClerk } from "@clerk/expo";
 import { useRouter } from "expo-router";
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   ActivityIndicator,
   Platform,
   Pressable,
+  ScrollView,
   StyleSheet,
   Text,
   View,
@@ -62,12 +63,9 @@ function getSsoErrorMessage(error: unknown): {
 /**
  * Dedicated OAuth callback page for web.
  *
- * After the full-page Google/Apple redirect flow (signIn.authenticateWithRedirect
- * in OAuthButtons), Clerk redirects the browser back to this route with the OAuth
- * token params in the URL. We call clerk.handleRedirectCallback() to read those
- * params and finalize the session (it also transfers a first-time OAuth user into
- * a sign-up automatically). While that runs we show the "Completing sign-in…"
- * spinner.
+ * Clerk completes Google/Apple returns from its loaded resources, including
+ * queryless returns and automatic first-time transfers to sign-up. Raw URL
+ * code/state parameters are not a prerequisite.
  *
  * AuthGate in _layout.tsx exempts this route from the redirect-to-login guard, so
  * the redirect-to-login logic doesn't fire before Clerk has finished processing
@@ -79,19 +77,20 @@ function getSsoErrorMessage(error: unknown): {
  * On native this route is never reached: the native useSSO flow resolves the
  * session in-place, so the effect is a no-op there.
  *
- * F-047: Detects missing/invalid OAuth params on mount and shows an immediate
- * error rather than an infinite spinner. Also arms a 30s timeout that replaces
- * the spinner with a recoverable error if handleRedirectCallback never resolves.
+ * The 30s deadline includes SDK initialization. Timeout, unmount and recovery
+ * invalidate navigation from a late callback.
  */
 export default function SsoCallback() {
   const colors = useColors();
   const clerk = useClerk();
+  const { isLoaded } = useAuth();
   const router = useRouter();
+  const stopped = useRef(false);
+  const deadline = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // "timedOut" = callback never resolved within SSO_TIMEOUT_MS
-  // "missingParams" = URL arrived without the required OAuth params (F-047)
   const [errorKind, setErrorKind] = useState<
-    "timedOut" | "missingParams" | "callbackError" | null
+    "timedOut" | "callbackError" | null
   >(null);
   const [callbackError, setCallbackError] = useState<{
     title: string;
@@ -101,58 +100,68 @@ export default function SsoCallback() {
   useEffect(() => {
     if (Platform.OS !== "web") return;
 
-    // F-047: Check for required OAuth params before attempting the callback.
-    // A URL with no `code` or `state` query param (e.g. a direct navigation to
-    // /sso-callback) would cause handleRedirectCallback to spin forever.
-    if (typeof window !== "undefined") {
-      const params = new URLSearchParams(window.location.search);
-      const hasCode = params.has("code") || params.has("state");
-      if (!hasCode) {
-        setErrorKind("missingParams");
+    stopped.current = false;
+    deadline.current = setTimeout(() => {
+      stopped.current = true;
+      setErrorKind("timedOut");
+    }, SSO_TIMEOUT_MS);
+    return () => {
+      stopped.current = true;
+      if (deadline.current) clearTimeout(deadline.current);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (Platform.OS !== "web" || !isLoaded || stopped.current) return;
+    let cancelled = false;
+    const navigate = async (to: string) => {
+      if (cancelled || stopped.current) return;
+      if (deadline.current) clearTimeout(deadline.current);
+      // @ts-ignore — Clerk supplies strings, whereas Expo uses typed routes.
+      router.replace(to);
+    };
+    // Use an async boundary to also catch synchronous SDK errors.
+    void (async () => {
+      if (clerk.session?.status === "active" && !clerk.session.currentTask) {
+        await navigate("/");
         return;
       }
-    }
-
-    let cancelled = false;
-
-    // F-047: 30s timeout — show a recoverable error state if the flow hangs.
-    const timeoutId = setTimeout(() => {
-      if (!cancelled) setErrorKind("timedOut");
-    }, SSO_TIMEOUT_MS);
-
-    clerk
-      .handleRedirectCallback(
+      await clerk.handleRedirectCallback(
         {
-          // Fallbacks if Clerk cannot infer where to go; AuthGate takes over
-          // from here and routes based on approval status.
+          signInUrl: "/login",
+          signUpUrl: "/sign-up",
+          continueSignUpUrl: "/sign-up",
+          signInForceRedirectUrl: "/",
+          signUpForceRedirectUrl: "/",
           signInFallbackRedirectUrl: "/",
           signUpFallbackRedirectUrl: "/",
+          // Clerk 6.23 uses this hook for completed sessions; customNavigate
+          // alone handles only intermediate/recovery destinations.
+          __internal_navigateOnSetActive: async ({ session }) => {
+            if (session?.currentTask) {
+              throw new Error("Additional authentication requirements");
+            }
+            await navigate("/");
+          },
         },
-        // Keep navigation inside the expo-router SPA rather than doing a hard
-        // page load, then let AuthGate correct the destination.
-        (to: string) => {
-          // @ts-ignore — Clerk passes arbitrary strings; expo-router typed routes
-          // require a const literal, but the runtime behaviour is identical.
-          if (!cancelled) router.replace(to);
-          return Promise.resolve();
-        },
-      )
+        navigate,
+      );
+      // Do not clear the deadline on a no-op resolution: it must not leave an
+      // indefinite spinner if the SDK has not navigated.
+    })()
       .catch((error: unknown) => {
-        // Keep callback failures visible instead of silently redirecting away.
-        if (!cancelled) {
+        if (!cancelled && !stopped.current) {
+          stopped.current = true;
+          if (deadline.current) clearTimeout(deadline.current);
           setCallbackError(getSsoErrorMessage(error));
           setErrorKind("callbackError");
         }
-      })
-      .finally(() => {
-        clearTimeout(timeoutId);
       });
 
     return () => {
       cancelled = true;
-      clearTimeout(timeoutId);
     };
-  }, [clerk, router]);
+  }, [clerk, isLoaded, router]);
 
   const s = StyleSheet.create({
     container: {
@@ -197,26 +206,33 @@ export default function SsoCallback() {
       callbackErrorContent?.title ??
       (errorKind === "timedOut"
         ? "Sign-in taking too long"
-        : "Sign-in link invalid");
+        : "Unable to complete sign-in");
     const body =
       callbackErrorContent?.body ??
       (errorKind === "timedOut"
         ? "The sign-in process didn't complete in time. Please go back and try again."
-        : "This link doesn't contain valid sign-in parameters. Please go back and try again.");
+         : "We couldn't complete sign-in. Please go back and try again.");
 
+    const ErrorSurface = Platform.OS === "web" ? ScrollView : View;
+    const errorSurfaceProps = Platform.OS === "web"
+      ? { testID: "callback-error-scroll", style: { flex: 1, backgroundColor: colors.background }, contentContainerStyle: [s.container, { flex: undefined, flexGrow: 1 }] }
+      : { style: [s.container, { backgroundColor: colors.background }] };
     return (
-      <View style={[s.container, { backgroundColor: colors.background }]}>
+      <ErrorSurface {...errorSurfaceProps}>
         <Text style={[s.errorTitle, { color: colors.foreground }]}>{title}</Text>
         <Text style={[s.errorBody, { color: colors.mutedForeground }]}>{body}</Text>
         <Pressable
           style={[s.button, { backgroundColor: colors.primary }]}
-          onPress={() => router.replace({ pathname: "/login" })}
+          onPress={() => {
+            stopped.current = true;
+            router.replace({ pathname: "/login" });
+          }}
         >
           <Text style={[s.buttonText, { color: colors.primaryForeground }]}>
             Go back to sign-in
           </Text>
         </Pressable>
-      </View>
+      </ErrorSurface>
     );
   }
 

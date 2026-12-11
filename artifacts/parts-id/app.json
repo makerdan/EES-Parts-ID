@@ -7,12 +7,6 @@
     "icon": "./assets/images/icon.png",
     "scheme": "eespartsid",
     "userInterfaceStyle": "light",
-    "newArchEnabled": true,
-    "splash": {
-      "image": "./assets/images/icon.png",
-      "resizeMode": "contain",
-      "backgroundColor": "#ffffff"
-    },
     "ios": {
       "supportsTablet": false,
       "bundleIdentifier": "com.eespartsid.app"
@@ -25,6 +19,7 @@
       }
     },
     "web": {
+      "output": "single",
       "favicon": "./assets/images/icon.png",
       "name": "EES Parts ID",
       "shortName": "EES Parts ID",
@@ -42,12 +37,19 @@
         }
       ],
       "expo-font",
+      [
+        "expo-splash-screen",
+        {
+          "image": "./assets/images/icon.png",
+          "resizeMode": "contain",
+          "backgroundColor": "#ffffff"
+        }
+      ],
       "expo-web-browser",
       "expo-asset",
       "expo-screen-orientation",
       "expo-audio",
-      "@clerk/expo",
-      "./modules/lidar-measure/app.plugin.js"
+      "@clerk/expo"
     ],
     "experiments": {
       "typedRoutes": true,

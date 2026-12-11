@@ -32,13 +32,25 @@ jest.mock("@react-native-async-storage/async-storage", () => ({
 
 // ─── expo-router ───────────────────────────────────────────────────────────────
 
-jest.mock("expo-router", () => ({
-  router: { navigate: jest.fn(), push: jest.fn(), replace: jest.fn() },
-  useFocusEffect: (cb: () => (() => void) | void) => {
-    const cleanup = cb();
-    return cleanup ?? undefined;
-  },
-}));
+const mockSearchFocusCallbacks: Array<() => void> = [];
+
+jest.mock("expo-router", () => {
+  const React = jest.requireActual<typeof import("react")>("react");
+  return {
+    router: { navigate: jest.fn(), push: jest.fn(), replace: jest.fn() },
+    useFocusEffect: (cb: () => (() => void) | void) => {
+      React.useEffect(() => {
+        mockSearchFocusCallbacks.push(cb);
+        const cleanup = cb();
+        return () => {
+          const index = mockSearchFocusCallbacks.indexOf(cb);
+          if (index !== -1) mockSearchFocusCallbacks.splice(index, 1);
+          cleanup?.();
+        };
+      }, [cb]);
+    },
+  };
+});
 
 // ─── fuse.js ───────────────────────────────────────────────────────────────────
 
@@ -51,9 +63,14 @@ jest.mock("fuse.js", () => {
 
 // ─── @workspace/api-client-react ──────────────────────────────────────────────
 
+const mockSearchMutation = jest.fn();
+
 jest.mock("@workspace/api-client-react", () => ({
+  ...jest.requireActual("@workspace/api-client-react"),
   useSearchInventory: jest.fn(() => ({
     isPending: false,
+    mutate: mockSearchMutation,
+    reset: jest.fn(),
     mutateAsync: jest.fn().mockResolvedValue({ results: [], total: 0 }),
   })),
 }));
@@ -107,7 +124,12 @@ jest.mock("@/hooks/useColors", () => require("./helpers/mapMocks").createUseColo
 jest.mock("@/components/KeyboardDoneInput", () => ({
   KeyboardDoneInput: function KDI(props: Record<string, unknown>) {
     const React = require("react");
-    return React.createElement("rn-text-input", { placeholder: props.placeholder });
+    return React.createElement("rn-text-input", {
+      placeholder: props.placeholder,
+      value: props.value,
+      onChangeText: props.onChangeText,
+      onSubmitEditing: props.onSubmitEditing,
+    });
   },
 }));
 
@@ -132,12 +154,13 @@ jest.mock("@/components/BrowseByCategory", () => ({
 }));
 
 jest.mock("@/components/AISearchFallback", () => ({
+  ...jest.requireActual("@/components/AISearchFallback"),
   AIZeroResultsCard: () => null,
-  SearchedAsRow: () => null,
 }));
 
 jest.mock("@/components/FilterPanel", () => ({
-  FilterPanel: () => null,
+  FilterPanel: ({ children }: { children?: React.ReactNode }) =>
+    require("react").createElement("filter-panel-stub", null, children),
   ConfidenceSlider: () => null,
 }));
 
@@ -197,25 +220,31 @@ jest.mock("@/utils/retryAsync", () => ({
 
 jest.mock("@/utils/searchHelpers", () => ({
   buildQueryKey: jest.fn(() => "key"),
-  buildSearchBody: jest.fn(() => ({})),
+  buildSearchBody: jest.fn((filters: unknown, categorySlug: unknown) => ({ filters, categorySlug })),
   fetchInventoryPages: jest.fn().mockResolvedValue([]),
   formatRelativeAge: jest.fn(() => "just now"),
   formatStaleCacheWarning: jest.fn(() => ""),
   pruneExpired: jest.fn((c: unknown) => c),
   QUERY_CACHE_KEY: "parts_id_query_cache_v1",
-  resolveOfflineFallback: jest.fn().mockResolvedValue({ results: [], total: 0 }),
+  resolveOfflineFallback: jest.fn().mockReturnValue({ cacheType: "fuse", results: [] }),
 }));
 
-jest.mock("@/utils/searchHistory", () => ({
-  appendQueryHistory:  jest.fn().mockResolvedValue(undefined),
-  appendViewedHistory: jest.fn().mockResolvedValue(undefined),
-  clearQueryHistory:   jest.fn().mockResolvedValue(undefined),
-  clearViewedHistory:  jest.fn().mockResolvedValue(undefined),
-  loadQueryHistory:    jest.fn().mockResolvedValue([]),
-  loadViewedHistory:   jest.fn().mockResolvedValue([]),
-}));
+jest.mock("@/contexts/UserHistoryContext", () => {
+  const value = {
+    history: { queryHistory: [], viewedHistory: [], scanHistory: [] },
+    status: "ready",
+    recordQuery: jest.fn().mockResolvedValue(undefined),
+    clearQueries: jest.fn().mockResolvedValue(undefined),
+    recordViewed: jest.fn().mockResolvedValue(undefined),
+    clearViewed: jest.fn().mockResolvedValue(undefined),
+    recordScan: jest.fn().mockResolvedValue(undefined),
+    clearScans: jest.fn().mockResolvedValue(undefined),
+  };
+  return { useUserHistory: () => value };
+});
 
 jest.mock("@/utils/searchResetEvent", () => ({
+  ...jest.requireActual("../utils/searchResetEvent"),
   searchResetEvent: {
     subscribe: jest.fn(() => jest.fn()),
     emit: jest.fn(),
@@ -241,6 +270,16 @@ import { render, act, RenderResult } from "@testing-library/react-native";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { TestInstance } from "test-renderer";
 import SearchScreen from "../app/(tabs)/index";
+
+const useAppMock = jest.requireMock("@/contexts/AppContext").useApp as jest.Mock;
+const runTranslateQueryMock = jest.requireMock("@/utils/translateQuery").runTranslateQuery as jest.Mock;
+const routerNavigateMock = jest.requireMock("expo-router").router.navigate as jest.Mock;
+const buildSearchBodyMock = jest.requireMock("@/utils/searchHelpers").buildSearchBody as jest.Mock;
+const searchRefreshEvent = jest.requireActual("../utils/searchResetEvent").searchRefreshEvent;
+const alertMock = (jest.requireMock("react-native") as {
+  Alert: { alert: jest.Mock };
+}).Alert.alert;
+const fetchWithAuthMock = jest.requireMock("@/utils/appAuth").fetchWithAuth as jest.Mock;
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -289,9 +328,35 @@ function findPressableByLabel(root: NonNullable<RenderResult["root"]>, label: st
   return found;
 }
 
+function findPressableByAccessibilityLabel(
+  root: NonNullable<RenderResult["root"]>,
+  label: string,
+): Inst | null {
+  return root.queryAll(
+    (node) =>
+      (node.type as string) === "rn-pressable" &&
+      (node.props as { accessibilityLabel?: string }).accessibilityLabel === label,
+    { includeSelf: true },
+  )[0] ?? null;
+}
+
+function treeText(node: Inst | string): string {
+  if (typeof node === "string") return node;
+  return node.children
+    .map((child: Inst | string) => treeText(child))
+    .join("");
+}
+
+function normalizedTreeText(node: Inst): string {
+  return treeText(node).replace(/\s+/g, " ");
+}
+
 // ─── Tests ────────────────────────────────────────────────────────────────────
 
 async function renderSearchScreen() {
+  mockSearchFocusCallbacks.length = 0;
+  mockSearchMutation.mockClear();
+  buildSearchBodyMock.mockClear();
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
   });
@@ -300,6 +365,65 @@ async function renderSearchScreen() {
       <SearchScreen />
     </QueryClientProvider>,
   );
+  return { queryClient, result };
+}
+
+function configureSearchTranslation(isAdmin: boolean) {
+  useAppMock.mockReturnValue({
+    settings: { ...DEFAULT_SETTINGS },
+    updateSetting: jest.fn(),
+    logout: jest.fn(),
+    clearCache: jest.fn(),
+    textFontScale: 1,
+    isLoading: false,
+    isAdmin,
+    adminToken: isAdmin ? "search-admin-token" : null,
+    registerLogoutHandler: jest.fn(() => jest.fn()),
+    setPendingMapFocus: jest.fn(),
+    showToast: jest.fn(),
+    setPinnedParts: jest.fn(),
+    pendingMeasureSearch: null,
+    setPendingMeasureSearch: jest.fn(),
+    pendingInventorySearch: null,
+    setPendingInventorySearch: jest.fn(),
+  });
+  runTranslateQueryMock.mockImplementation((
+    _query: string,
+    _zeroResults: boolean,
+    _generation: number,
+    callbacks: {
+      setAITranslation: (translation: { terms: Array<string>; interpretation: string }) => void;
+    },
+  ) => {
+    callbacks.setAITranslation({
+      terms: ["breaker coil"],
+      interpretation: "A control relay coil",
+    });
+    return Promise.resolve(undefined);
+  });
+  routerNavigateMock.mockClear();
+}
+
+async function renderSearchWithTranslation(isAdmin: boolean) {
+  configureSearchTranslation(isAdmin);
+  const { queryClient, result } = await renderSearchScreen();
+  const input = result.root!.queryAll(
+    (node) =>
+      (node.type as string) === "rn-text-input" &&
+      (node.props as { placeholder?: string }).placeholder === SEARCH_PLACEHOLDER,
+    { includeSelf: true },
+  )[0];
+  expect(input).toBeDefined();
+  await act(async () => {
+    (input!.props as { onChangeText?: (value: string) => void }).onChangeText?.("relay coil");
+  });
+
+  const searchButton = findPressableByLabel(result.root!, "Search");
+  expect(searchButton).not.toBeNull();
+  await act(async () => {
+    (searchButton!.props as { onPress?: () => void }).onPress?.();
+  });
+  await act(async () => { await Promise.resolve(); });
   return { queryClient, result };
 }
 
@@ -323,6 +447,9 @@ describe("SearchScreen — search bar visibility by mode", () => {
     // Press the "By Aisle" mode toggle button.
     const aisleBtn = findPressableByLabel(result.root!, "By Aisle");
     expect(aisleBtn).not.toBeNull();
+    expect(aisleBtn!.props.accessibilityLabel).toBe("Browse by aisle");
+    expect(aisleBtn!.props.accessibilityRole).toBe("button");
+    expect(aisleBtn!.props.accessibilityState).toEqual({ selected: false });
 
     await act(async () => {
       (aisleBtn!.props as { onPress?: () => void }).onPress?.();
@@ -330,6 +457,31 @@ describe("SearchScreen — search bar visibility by mode", () => {
 
     // Search bar must be gone in aisle mode.
     expect(hasSearchBar(result.root!)).toBe(false);
+
+    await result.unmount();
+  });
+
+  it("announces current Settings choices and preserves the setting callback", async () => {
+    const { result } = await renderSearchScreen();
+    const settingsButton = findPressableByAccessibilityLabel(result.root!, "Settings");
+    expect(settingsButton).not.toBeNull();
+    await act(async () => { settingsButton!.props.onPress(); });
+
+    const textSize = findPressableByAccessibilityLabel(result.root!, "Text size: Normal");
+    const theme = findPressableByAccessibilityLabel(result.root!, "Theme: System");
+    const unit = findPressableByAccessibilityLabel(result.root!, "Measure unit: mm");
+    expect(textSize!.props.accessibilityRole).toBe("radio");
+    expect(textSize!.props.accessibilityState).toEqual({ checked: true });
+    expect(theme!.props.accessibilityRole).toBe("radio");
+    expect(theme!.props.accessibilityState).toEqual({ checked: true });
+    expect(unit!.props.accessibilityRole).toBe("radio");
+    expect(unit!.props.accessibilityState).toEqual({ checked: true });
+
+    const latestSettings = useAppMock.mock.results.at(-1)!.value as {
+      updateSetting: jest.Mock;
+    };
+    await act(async () => { theme!.props.onPress(); });
+    expect(latestSettings.updateSetting).toHaveBeenCalledWith("themeMode", "system");
 
     await result.unmount();
   });
@@ -410,6 +562,200 @@ describe("SearchScreen — search bar visibility by mode", () => {
 
     // Search bar must be back in the tree now that mode is "search" again.
     expect(hasSearchBar(result.root!)).toBe(true);
+
+    await result.unmount();
+  });
+});
+
+describe("SearchScreen — Settings modal dismissal", () => {
+  it.each(["Done", "backdrop", "platform close request"])(
+    "closes through %s without changing preferences or invoking account actions",
+    async (dismissalPath) => {
+      const savedSettings = {
+        ...DEFAULT_SETTINGS,
+        dimensionUnit: "in",
+        shelfViewEnabled: false,
+        scanSound: false,
+        themeMode: "dark",
+        textSize: "large",
+        defaultConfidenceThreshold: 72,
+      };
+      const updateSetting = jest.fn();
+      const logout = jest.fn();
+      const clearCache = jest.fn();
+      useAppMock.mockReturnValue({
+        settings: savedSettings,
+        updateSetting,
+        logout,
+        clearCache,
+        textFontScale: 1,
+        isLoading: false,
+        isAdmin: false,
+        adminToken: null,
+        registerLogoutHandler: jest.fn(() => jest.fn()),
+        setPendingMapFocus: jest.fn(),
+        showToast: jest.fn(),
+        setPinnedParts: jest.fn(),
+        pendingMeasureSearch: null,
+        setPendingMeasureSearch: jest.fn(),
+        pendingInventorySearch: null,
+        setPendingInventorySearch: jest.fn(),
+      });
+      alertMock.mockClear();
+      fetchWithAuthMock.mockClear();
+
+      const { result } = await renderSearchScreen();
+      const settingsButton = findPressableByAccessibilityLabel(result.root!, "Settings");
+      expect(settingsButton).not.toBeNull();
+      await act(async () => {
+        (settingsButton!.props as { onPress?: () => void }).onPress?.();
+      });
+
+      const modal = result.root!.queryAll(
+        (node) => (node.type as string) === "rn-modal",
+        { includeSelf: true },
+      )[0];
+      expect(modal).toBeDefined();
+
+      await act(async () => {
+        if (dismissalPath === "Done") {
+          const doneButton = findPressableByLabel(result.root!, "Done");
+          expect(doneButton).not.toBeNull();
+          (doneButton!.props as { onPress?: () => void }).onPress?.();
+        } else if (dismissalPath === "backdrop") {
+          const backdrop = findPressableByAccessibilityLabel(result.root!, "Dismiss Settings");
+          expect(backdrop).not.toBeNull();
+          (backdrop!.props as { onPress?: () => void }).onPress?.();
+        } else {
+          const requestClose = (modal!.props as { onRequestClose?: () => void }).onRequestClose;
+          expect(requestClose).toEqual(expect.any(Function));
+          requestClose!();
+        }
+      });
+
+      expect(result.root!.queryAll(
+        (node) => (node.type as string) === "rn-modal",
+        { includeSelf: true },
+      )).toHaveLength(0);
+      expect(savedSettings).toEqual({
+        ...DEFAULT_SETTINGS,
+        dimensionUnit: "in",
+        shelfViewEnabled: false,
+        scanSound: false,
+        themeMode: "dark",
+        textSize: "large",
+        defaultConfidenceThreshold: 72,
+      });
+      expect(updateSetting).not.toHaveBeenCalled();
+      expect(clearCache).not.toHaveBeenCalled();
+      expect(logout).not.toHaveBeenCalled();
+      expect(alertMock).not.toHaveBeenCalled();
+      expect(fetchWithAuthMock).not.toHaveBeenCalledWith(
+        expect.any(String),
+        expect.objectContaining({ method: "DELETE" }),
+      );
+
+      await result.unmount();
+    },
+  );
+});
+
+describe("SearchScreen — Add New Part from translated search", () => {
+  it("refreshes results on return focus with the same query and filters", async () => {
+    const { queryClient, result } = await renderSearchWithTranslation(true);
+    const priorRequestBody = buildSearchBodyMock.mock.results.at(-1)?.value;
+    const priorSearchCount = mockSearchMutation.mock.calls.length;
+    expect(priorRequestBody).toMatchObject({
+      filters: { keywords: "RELAY COIL" },
+      categorySlug: null,
+    });
+
+    await act(async () => {
+      queryClient.setQueryData(["searchInventory", "active"], {
+        results: [{
+          item: { id: 41, vendor: "ACME", catalog: "RELAY-41" },
+          confidence: 1,
+          matchReason: "catalog",
+          seriesLabel: null,
+          variants: [],
+        }],
+        sizeUnknownResults: [],
+        total: 1,
+      });
+      searchRefreshEvent.emit();
+    });
+
+    await act(async () => {
+      mockSearchFocusCallbacks[0]?.();
+    });
+
+    expect(mockSearchMutation).toHaveBeenCalledTimes(priorSearchCount + 1);
+    expect(buildSearchBodyMock.mock.results.at(-1)?.value).toEqual(priorRequestBody);
+    expect(normalizedTreeText(result.root!)).toContain("1 match found");
+
+    await result.unmount();
+  });
+
+  it("shows the action only to admins, opens Warehouse directly, and retains search results", async () => {
+    const { queryClient, result } = await renderSearchWithTranslation(true);
+    expect(treeText(result.root!)).toContain("breaker coil");
+    expect(treeText(result.root!)).toContain("A control relay coil");
+
+    await act(async () => {
+      queryClient.setQueryData(["searchInventory", "active"], {
+        results: [{
+          item: { id: 41, vendor: "ACME", catalog: "RELAY-41" },
+          confidence: 1,
+          matchReason: "catalog",
+          seriesLabel: null,
+          variants: [],
+        }],
+        sizeUnknownResults: [],
+        total: 1,
+      });
+    });
+    expect(normalizedTreeText(result.root!)).toContain("1 match found");
+
+    expect(findPressableByAccessibilityLabel(result.root!, "Add New Part")).toBeNull();
+    const advancedButton = findPressableByAccessibilityLabel(result.root!, "Advanced filters");
+    expect(advancedButton).not.toBeNull();
+    await act(async () => {
+      (advancedButton!.props as { onPress?: () => void }).onPress?.();
+    });
+    const addButton = findPressableByAccessibilityLabel(result.root!, "Add New Part");
+    expect(addButton).not.toBeNull();
+    await act(async () => {
+      (addButton!.props as { onPress?: () => void }).onPress?.();
+    });
+
+    expect(routerNavigateMock).toHaveBeenCalledWith({
+      pathname: "/(tabs)/upload",
+      params: { adminAction: "add-part" },
+    });
+    expect(normalizedTreeText(result.root!)).toContain("1 match found");
+    expect(findPressableByAccessibilityLabel(result.root!, "Dismiss translation hint")).not.toBeNull();
+
+    const dismissButton = findPressableByAccessibilityLabel(result.root!, "Dismiss translation hint");
+    await act(async () => {
+      (dismissButton!.props as { onPress?: () => void }).onPress?.();
+    });
+    expect(treeText(result.root!)).not.toContain("Searched as:");
+    expect(normalizedTreeText(result.root!)).toContain("1 match found");
+
+    await result.unmount();
+  });
+
+  it("keeps translated terms and dismiss behavior for non-admin users without showing the action", async () => {
+    const { result } = await renderSearchWithTranslation(false);
+    expect(treeText(result.root!)).toContain("breaker coil");
+    expect(findPressableByAccessibilityLabel(result.root!, "Add New Part")).toBeNull();
+
+    const dismissButton = findPressableByAccessibilityLabel(result.root!, "Dismiss translation hint");
+    expect(dismissButton).not.toBeNull();
+    await act(async () => {
+      (dismissButton!.props as { onPress?: () => void }).onPress?.();
+    });
+    expect(treeText(result.root!)).not.toContain("Searched as:");
 
     await result.unmount();
   });

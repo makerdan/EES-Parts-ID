@@ -1,0 +1,235 @@
+{
+  "sourceArchive": {
+    "path": "attached_assets/[All_Replit_Skill_Zips_(11.26.2026)]_1795722727719.zip",
+    "sha256": "5a2176a93970d2b816e03780f604875fee848d4fd1ba92c0cb2885753cae76b9"
+  },
+  "sources": [
+    {
+      "archive": "app-support-ops-skill (10.24.2026).zip",
+      "destination": "app-support-ops",
+      "sourcePrefix": "main",
+      "sha256": "e2845ae3465cf850f0e72ae5311154c5baa41870a89894b6c6a18bc83989b9a2"
+    },
+    {
+      "archive": "bug-audit (10.04.2026).zip",
+      "destination": "bug-audit",
+      "sourcePrefix": "bug-audit",
+      "sha256": "f65473da5d47d83770eabc632d196873746d39b88695503741a6b1b3e74a4219"
+    },
+    {
+      "archive": "chunk-it-skill (08.27.2026).zip",
+      "destination": "chunk-it",
+      "sourcePrefix": "chunk-it",
+      "sha256": "e34c7dd219f8cd686e5f415d71169d9258bd55e5bc5083f4167a95474a1a34c4"
+    },
+    {
+      "archive": "ci-validation-parity (08.27.2026).zip",
+      "destination": "ci-validation-parity",
+      "sourcePrefix": "ci-validation-parity",
+      "sha256": "afd85017d0001d5830db6614aee6af8114d28bc04908958415b4f0d5c358aa1b"
+    },
+    {
+      "archive": "clerk-for-dan-unified-light (11.26.2026).zip",
+      "destination": "clerk-for-dan",
+      "sourcePrefix": "",
+      "sha256": "9c120794b8116b41bf206fbe8df711581291413964215d83a86c70f483af3fec"
+    },
+    {
+      "archive": "edit-part-save-flow (09.21.2026).zip",
+      "destination": "edit-part-save-flow",
+      "sourcePrefix": "",
+      "sha256": "6c005bedad256797f88b44e1a761dcaa0006c1c574ffa597ae36f1b8d79b1952"
+    },
+    {
+      "archive": "failure-gate-unified_(observed-long-runs)_(12.05.2026)_1796538690409.zip",
+      "destination": "failure-gate-unified",
+      "sourcePrefix": "main",
+      "sha256": "75b289593871efffa150023d087973f9a6f43d1fe631cfc9066b9d7493ed92ce"
+    },
+    {
+      "archive": "follow-up-discovery (10.26.2026).zip",
+      "destination": "follow-up-discovery",
+      "sourcePrefix": "",
+      "sha256": "7c6d222eb2bc2c992dc5623b29ce2bf035dc483063b2b29dcac51aa4e5de136e"
+    },
+    {
+      "archive": "install-github-actions-skill (09.04.2026).zip",
+      "destination": "install-github-actions",
+      "sourcePrefix": "install-github-actions",
+      "sha256": "61f3bcdf135c73d55093a9adcb10603e1e57480ddaba6a8f0039ad1f47776758"
+    },
+    {
+      "archive": "list-skills-unified-light (10.31.2026).zip",
+      "destination": "list-skills",
+      "sourcePrefix": "",
+      "sha256": "46436e0cb55e64da908acd6e58a9eb106d05ad9b9d2e604fe1c6fd6ab8e148ef"
+    },
+    {
+      "archive": "poe-setup-skill (09.21.2026).md.zip",
+      "destination": "poe-setup",
+      "sourcePrefix": "poe-setup",
+      "sha256": "70b5ccc9bd1f8923ca0eb3a11ac05fc29d570e290222dd05bef03daf964f9811"
+    },
+    {
+      "archive": "port-authority-standing-quiescent-recovery_(11.26.2026)_1795750627834.zip",
+      "destination": "port-authority",
+      "sourcePrefix": "",
+      "sha256": "7ef226b44d5fff295f4beeb107eaa878d06829933dac195e1bda4ab9a5effe25"
+    },
+    {
+      "archive": "react-render-audit (08.28.2026).zip",
+      "destination": "react-render-audit",
+      "sourcePrefix": ".agents/skills/react-render-audit",
+      "sha256": "132074f0e90a226cae120fea72b6bc14c7db53c5c66cd389d1aad9d33337d0b7"
+    },
+    {
+      "archive": "regression-guard-main(10.24.2026).zip",
+      "destination": "regression-guard",
+      "sourcePrefix": "main",
+      "sha256": "716d0ed99fde4cef958d8cf0d355fcff397680513ed00cab758673cdb7f5f0da"
+    },
+    {
+      "archive": "Skill Application Router (10.19.2026).zip",
+      "destination": "skill-application-router",
+      "sourcePrefix": "",
+      "sha256": "6f6e0278ea0ce6e36606a590239c8608182f4bcc0cace939088365766e8325c6"
+    },
+    {
+      "archive": "skill-compression (09.21.2026).zip",
+      "destination": "skill-compression",
+      "sourcePrefix": "skill-compression",
+      "sha256": "ebe70f251312f14461ce2b0ebc45c83628e1856a1c806d01c711e91a0e102886"
+    },
+    {
+      "archive": "skill-mirror-sync-workspace (09.05.2026).zip",
+      "destination": "skill-mirror-sync",
+      "sourcePrefix": "skill-mirror-sync",
+      "sha256": "735dd3554ac81bad34e2e0520ff170ab579b6e48b196ae8b79d1ad6f6231a0d4"
+    },
+    {
+      "archive": "task-triage-skill (09.21.2026).zip",
+      "destination": "task-triage",
+      "sourcePrefix": "task-triage",
+      "sha256": "21a78e875b6ab6cca2eda0f89c475e2d8a68e0d87815744aa40c9daa685eaef2"
+    },
+    {
+      "archive": "UX E2E (10.04.2026).zip",
+      "destination": "ux-e2e",
+      "sourcePrefix": "ux-confirmation-audit",
+      "sha256": "0f00047de8e3240273e43446faae1d9795da43e69f3fb0e6ea880a698451701c"
+    }
+  ],
+  "retainedPackages": [
+    "follow-up-tasks"
+  ],
+  "packages": {
+    "app-support-ops": {
+      "PACKAGE-MANIFEST.json": "d8e622865d227a732d47efd7d9ab455f0e830d830db662a1dc6ad8f431933d2e",
+      "README.md": "fa3b737cbd07c221247283bb989000e7b2af84a0b109a5164dbb9053571f039c",
+      "REVISION-NOTES.md": "983e82e9c6638d10038f561168557dcad54986ec567b8c986e57b24e6a5b2c5e",
+      "SKILL.md": "6e2b4ff9d08005b2415a81deeb663f67efd87d117eb191246c4875cfea1639cd",
+      "application-prompt.txt": "187f402bbce9e3ed699e071b4bd208b2924a8247146a28a75a45ce460ff7439b",
+      "evals/evals.json": "58fe410b0d225e02b6d5bf7ee8f2852f8e7fa0b0a4b1e7cdfcaac78dd0b503d2",
+      "reference/integration-contract.md": "816413745514a4c004d02f2eca8b14204c7938f88f95de3db37c4ed800bae9d9"
+    },
+    "bug-audit": {
+      "SKILL.md": "b98dfeb2b6d7b557f9f04b7f9675ebcaf42c18f3475dccc82939d5047d43e0b3"
+    },
+    "chunk-it": {
+      "SKILL.md": "9a5c6f0d69ddf854318cb7a65bef1dca925027616490f5f464f9c3eeddece29a",
+      "evals/evals.json": "8bf89555b6d4ce9d2fa18bbd94f7790fcf4b98354c19a481a4f01409d1768036"
+    },
+    "ci-validation-parity": {
+      "SKILL.md": "0032fdb9a316a2912d0bc6b6a2d6d8a1fc4147df2df27a82878be0bb35dacecd"
+    },
+    "clerk-for-dan": {
+      "SKILL.md": "9210c00704d957379e09c6e871879ef731100b6991d0baf300a796c0299378b9"
+    },
+    "edit-part-save-flow": {
+      "SKILL.md": "9e4cb9981e7826baadc6fe87653f4c64f0ec37fffdde5cef5e329c4638e5874b"
+    },
+    "failure-gate-unified": {
+      "PACKAGE-MANIFEST.json": "aa285d0736dd4f2a507cd7c63e539aae7fed79e1356918d421e5d4f573689804",
+      "README.md": "8cb6b10169e09121cf8abe595e5d698c593d387415bef5a07c65bff164e30428",
+      "references/gate-maintenance.md": "2a4bbeabf8405739d4102fcb916da1b9e5f2b3af7a748fdc6005087f703a840e",
+      "references/planning-and-publication.md": "526f42b25b952f44a72c20145b605a61f21058d77a20e0a124e29c6ab0adade2",
+      "references/resumable-validation.md": "9df7ece9ee93dffd3b0ed03e69ce4e32ba6c410ad86462424a5e985bb3c268ff",
+      "REVISION-NOTES.md": "dece117ed65bf763c233d1d39df211faa8ab51ab3a7b6270535c6dadb6bb2d48",
+      "SKILL.md": "f77cf79f6ed62b3c82ce05396f0f46042f7bbea4f50c428f796bb99abf9b0cd0"
+    },
+    "follow-up-discovery": {
+      "SKILL.md": "13de46a43e6c357f55018867d69d9eac87fb9e651810260d73be9793cbe562e3"
+    },
+    "follow-up-tasks": {
+      "PACKAGE-MANIFEST.json": "0fd9b0aacefcb25805ee70743a11be54562fee9c7caacfcf188d926022a0f10f",
+      "README.md": "972cb16124fed78c682eb631c50165f5b16a11619c55c2df0a935a4a67a21780",
+      "REVISION-NOTES.md": "c0391ec7d855a6e7d38bc34e0f33e9cbb0377969e63ca6f7927f33f66bfb98a7",
+      "SKILL.md": "514f3af715d7d9253d1efdbfb1226a056f73a1b4cc05e76540042da56a72550e",
+      "reference/installation-contract.md": "5d0d86ae14799c9e47a42d1ecadb6c9276c90df826587cded85ae7057b476d5d",
+      "tests/policy.test.mjs": "86537d5f80cc5abfc4f348abfe5c08eccddba2c64c48c1d18b0dd01b9ddd1125"
+    },
+    "install-github-actions": {
+      "SKILL.md": "d34cd47ccb669f562a110285c2f34a0edb576c956ff8b262e25a59d37da3ccf5"
+    },
+    "list-skills": {
+      "README.md": "8412556576d583649e02c58029d7704c2f3d7358d957de59c85d53cdd5808fa3",
+      "SKILL.md": "2fcbd24ae55350c2f13b20a7e7346e600ebde9a728736c7e7407eee86f7a8828"
+    },
+    "poe-setup": {
+      "SKILL.md": "b33352c78df386b45f09439df6146f160ef717f0f596eb2e5c239462837e83f4"
+    },
+    "port-authority": {
+      "PACKAGE-MANIFEST.json": "43a26b1fa310eb8ac55db09545730f733e6932f7d4f6df701fcf78c9d7732073",
+      "README.md": "9dc85bbc007458c807ba3c24708a7983aea96edacf501713408d0d078d5bf1f6",
+      "REVISION-NOTES.md": "3f084558b29652ec62f2aa3466d35484d514070887b282ea2739ff4331483a07",
+      "SKILL.md": "c2744df060ff1d814b8276cdd0cfaa4631dc31fecf049d1c3aa883ada82ddbc0",
+      "reference/advanced-controls.md": "80f1375158de7731bf7400df04bcd8d7cfd8ab6d7dc3e0d675f0ad1f7e4b469f",
+      "reference/runtime-contract.md": "95d0fc265dc72807b296a2e0ff013dfb57da49d1fea95114d32f5209f506b9b8",
+      "reference/symptom-guidance.md": "04dcc93e8c09904a2a90b53d27e85248bc7d18e20cc906b165ed16591906a3c4",
+      "scripts/free-ports.mjs": "ab8a9d4fa64023e1b7a99c66d814af51ad3636de0733b049f6d21a6aed8fef6d",
+      "scripts/host-capabilities.mjs": "60882b93afce05f2a353121e234392c53c5a06fdce517fa7ab3d6db7acedf24f",
+      "scripts/recover-lock.mjs": "495ca42f80ed62fce822da6564a3d084486237cd113433e209f127eea1428769",
+      "scripts/runtime-environment.mjs": "8034560b408952106f394bc2d8bd23829f73e84d225182e9e95c261eb02851e4",
+      "scripts/validation-lock.mjs": "b84acef317e3ee1d4561a25f9dcf6a071dc844410900462cd7a01e9292a3d863",
+      "tests/core.test.mjs": "062d66a8761480c329686319c5c168df9160189c5c96fb216f8b8dcc72fee959",
+      "tests/hardening.test.mjs": "b44f2e0b21fac18638f287faba4811e7628e962d4e72d30f6e359b2b679b0b8c",
+      "tests/recovery.test.mjs": "3dcb1cdd18e57b28f9fe4717c3adadce24307befafe93e66a8616776294e3a5c",
+      "usage-prompt.txt": "2b5aaf40b53431176b4227c963d108832254f156f5f0a031727da538b5e18958"
+    },
+    "react-render-audit": {
+      "SKILL.md": "88afa0883b5f63b8973fcc716b38a2cbda7a550c7cca3db696c4fec7fbcace23"
+    },
+    "regression-guard": {
+      "PACKAGE-MANIFEST.json": "402724b9c1f4de9739d2b510dde2aa269a32d38fe21fe7ace8c7da410d5a9d95",
+      "README.md": "ec05838101ed00f72b748e0eb37bf38076042de40e9c71f4d045c453f299af5c",
+      "REVISION-NOTES.md": "f20dfb938a89468aebe29353bb01cc16fc382af7b4af1ccf8eac90eb49428037",
+      "SKILL.md": "0382048c3369db9b169aa5d9c8ba1b65794c1e25f93f41491706fb061c617611",
+      "reference/delivery-handoff.md": "2df6f93305e3757989bff36be1ab1bc7cc9deb3229ad703cec83e3ef1a4c9910",
+      "reference/enforcement-contract.md": "b98440311cf220d0536e7c234a78f4c5ca9a287bf2a5b99caed8ba44191d914d"
+    },
+    "skill-application-router": {
+      "CHANGELOG.md": "c18b0df673565a4f52f2c6890d42d3d932653468cb668609716498422994385d",
+      "PACKAGE-MANIFEST.json": "67aaa25dc95ae1ae1e8189edb1de57c09a9c6f118e6fa266ed1cf9ec932ec6c4",
+      "README.md": "8e60eb49135b10655b864d709043fab0b25e12ef00d11719b9d40f849220201c",
+      "SKILL.md": "4af94adff1cbe8b86034b6c3696c89e8471079d8fac7ba9af407ad0f8749e4ca",
+      "references/custom-skill-command-manifest.json": "bb08b4f3e5ab6e6329698fa90369364acb1879ab9b7685c5b5ddf3f1849fdcdf",
+      "references/custom-skill-commands.md": "d8053c910a98127445fe8d3ffac4a694469f4e0c8dbd6b2a2a38cc8567e3e63f",
+      "references/delivery-reconciliation.md": "fd908bd54a3d2db4d25cc6a3f2e6fbdfece0e9276a28e02db48d5dcfdfa3f3ca",
+      "references/handoff-binding-and-recovery.md": "7e95d74645e0c1184b2ae24488ffd5936237fb6fc1d9596734a3e57bb1fe0ff5",
+      "references/installation-verification-plan.md": "b5fc2c0745a981ca3e4cb448034a6bb4f8416698119b786209a0f61be8bf71de",
+      "references/router-task-handoff-acceptance.md": "811bc5201d5067a4dc09d74c73880c4798f3407d7955182a923c95b3b897c849"
+    },
+    "skill-compression": {
+      "SKILL.md": "0cfe4dfff5c8210bd5ebaf5de805350fac4fe623969a8bb77bdf896c9485bcf3"
+    },
+    "skill-mirror-sync": {
+      "SKILL.md": "fe85daf4e4cbcb5784d09cd5f5ad940054121c21685a954293ee8db58fc471dc"
+    },
+    "task-triage": {
+      "SKILL.md": "4cfb4b1255545083da2b8ca9f06de6c2b4ba5d637f5d8ba2d38c593e7855aae3"
+    },
+    "ux-e2e": {
+      "SKILL.md": "9798bd5e3e47eab047214efb44becd7352851348b56af312bc101ef57bdcef06"
+    }
+  }
+}

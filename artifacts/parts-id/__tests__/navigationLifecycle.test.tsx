@@ -51,6 +51,7 @@ const mockFetchWithAuth = jest.fn();
 const mockAsyncGet = jest.fn();
 
 jest.mock("@workspace/api-client-react", () => ({
+  ...jest.requireActual("@workspace/api-client-react"),
   useSearchInventory: (...args: unknown[]) => mockUseSearchInventory(...args),
   useAiIdentifyPart: jest.fn(() => ({
     mutateAsync: jest.fn(),
@@ -183,6 +184,12 @@ jest.mock("@/utils/searchHelpers", () => ({
   resolveOfflineFallback: jest.fn().mockResolvedValue({ results: [], cacheType: null }),
   fetchInventoryPages: (...args: unknown[]) => mockFetchInventoryPages(...args),
 }));
+jest.mock("@/utils/offlineInventory", () => ({
+  offlineSnapshotInfo: jest.fn().mockResolvedValue(null),
+  syncOfflineInventory: (...args: unknown[]) => mockFetchInventoryPages(...args),
+  hasOfflineItem: jest.fn().mockResolvedValue(false),
+  searchOfflineInventory: jest.fn().mockResolvedValue([]),
+}));
 jest.mock("@/utils/apiBase", () => ({
   API_BASE: "http://localhost:8080/api",
   API_ORIGIN: "http://localhost:8080",
@@ -190,16 +197,22 @@ jest.mock("@/utils/apiBase", () => ({
 jest.mock("@/utils/appAuth", () => ({
   fetchWithAuth: (...args: unknown[]) => mockFetchWithAuth(...args),
 }));
-jest.mock("@/utils/searchHistory", () => ({
-  appendQueryHistory: jest.fn().mockResolvedValue(undefined),
-  appendViewedHistory: jest.fn().mockResolvedValue(undefined),
-  clearQueryHistory: jest.fn().mockResolvedValue(undefined),
-  clearViewedHistory: jest.fn().mockResolvedValue(undefined),
-  loadQueryHistory: jest.fn().mockResolvedValue([]),
-  loadViewedHistory: jest.fn().mockResolvedValue([]),
-}));
+jest.mock("@/contexts/UserHistoryContext", () => {
+  const value = {
+    history: { queryHistory: [], viewedHistory: [], scanHistory: [] },
+    status: "ready",
+    recordQuery: jest.fn().mockResolvedValue(undefined),
+    clearQueries: jest.fn().mockResolvedValue(undefined),
+    recordViewed: jest.fn().mockResolvedValue(undefined),
+    clearViewed: jest.fn().mockResolvedValue(undefined),
+    recordScan: jest.fn().mockResolvedValue(undefined),
+    clearScans: jest.fn().mockResolvedValue(undefined),
+  };
+  return { useUserHistory: () => value };
+});
 jest.mock("@/utils/searchResetEvent", () => ({
   searchResetEvent: { subscribe: jest.fn(() => jest.fn()), emit: jest.fn() },
+  searchRefreshEvent: { subscribe: jest.fn(() => jest.fn()), emit: jest.fn() },
 }));
 jest.mock("@/utils/translateQuery", () => ({
   runTranslateQuery: jest.fn().mockResolvedValue(null),
@@ -278,6 +291,7 @@ jest.mock("@/utils/mapViewport", () => ({
   makeTileViewBox: jest.fn(),
   tileGridSize: jest.fn().mockReturnValue(1),
   zoomStopForScale: jest.fn().mockReturnValue(0),
+  tileLevelForScale: jest.fn().mockReturnValue(0),
 }));
 jest.mock("@/hooks/useScanHistory", () => ({
   useScanHistory: jest.fn(() => ({ history: [], addEntry: jest.fn() })),
@@ -350,8 +364,6 @@ function makeAppContext() {
     setPendingMeasureSearch: jest.fn(),
     pendingInventorySearch: null,
     setPendingInventorySearch: jest.fn(),
-    pendingLidarDims: null,
-    setPendingLidarDims: jest.fn(),
     textFontScale: 1,
     pinnedParts: [],
     resumeProgress: {},

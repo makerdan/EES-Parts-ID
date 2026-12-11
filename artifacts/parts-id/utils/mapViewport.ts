@@ -5,6 +5,11 @@
  * importing any React Native or Reanimated dependencies.
  */
 
+import {
+  type ContentViewBox,
+  parseContentViewBox,
+} from "@workspace/zone-validation";
+
 // Must match the viewBox attribute of the floor-plan SVG served by
 // /api/floor-plan/svg.  Verify with:
 //   curl .../api/floor-plan/svg | grep -oP 'viewBox="[^"]+"' | head -1
@@ -16,25 +21,8 @@ export const MIN_SCALE = 0.8;
 export const MAX_SCALE = 50;
 export const FIT_PADDING = 16;
 
-export interface ContentViewBox {
-  x: number;
-  y: number;
-  w: number;
-  h: number;
-}
-
-/**
- * Parse the `viewBox="x y w h"` attribute from an SVG XML string.
- * Returns null when the attribute is absent or malformed.
- */
-export function parseContentViewBox(xml: string): ContentViewBox | null {
-  const match = xml.match(/viewBox=(["'])([^"']+)\1/i);
-  if (!match || match[2] === undefined) return null;
-  const parts = match[2].trim().split(/[\s,]+/).map(Number);
-  if (parts.length !== 4 || parts.some((n) => !isFinite(n))) return null;
-  // Length checked to be exactly 4 above.
-  return { x: parts[0]!, y: parts[1]!, w: parts[2]!, h: parts[3]! };
-}
+export { parseContentViewBox };
+export type { ContentViewBox };
 
 /**
  * Compute a "fit to content" viewport that centres the content rect inside
@@ -234,12 +222,17 @@ export function panBounds(
 }
 
 // ── Discrete zoom-stop pyramid ────────────────────────────────────────────────
-// Five preset zoom levels map to z-levels 0–4.  At each level the tile grid
-// is 2^z × 2^z (1×1 at z0 through 16×16 at z4).  The client springs to the
-// nearest stop when a pinch gesture ends; buttons step one stop at a time.
+// Ten preset zoom stops, evenly spaced on a logarithmic scale from overview
+// (1.5×) to bin (45×).  The client springs to the nearest stop when a pinch
+// gesture ends; the +/− buttons step one stop at a time (9 presses to cross
+// the full range in either direction).
+//
+// Zoom stops are deliberately decoupled from the server's tile pyramid: the
+// server only renders tile levels 0–4 (see TILE_LEVEL_SCALES /
+// tileLevelForScale).  Never pass a stop index where a tile level is expected.
 
 export interface ZoomStop {
-  /** Zoom level index 0–4 (z0 = overview, z4 = bin). */
+  /** Zoom-stop index 0–9 (0 = overview, 9 = bin).  NOT a tile level. */
   z: number;
   /** Target scale value for this stop. */
   scale: number;
@@ -248,24 +241,52 @@ export interface ZoomStop {
 }
 
 /**
- * Five preset zoom stops covering overview → aisle → section → shelf → bin.
- * Scale values are chosen so each stop feels meaningfully different and the
- * overview stop (z0) is close to the default fit-to-content scale (~1.5×).
+ * Ten preset zoom stops.  Each step multiplies the scale by ≈1.46× (30^(1/9)),
+ * rounded to one decimal place, so every +/− press feels similar.
+ * The overview stop (index 0) is the scale used by Fit to screen and by the
+ * initial map fit.
  */
 export const ZOOM_STOPS: ReadonlyArray<ZoomStop> = [
-  { z: 0, scale: 1.5,  label: "overview" },
-  { z: 1, scale: 4,    label: "aisle"    },
-  { z: 2, scale: 10,   label: "section"  },
-  { z: 3, scale: 22,   label: "shelf"    },
-  { z: 4, scale: 45,   label: "bin"      },
+  { z: 0, scale: 1.5,  label: "overview"      },
+  { z: 1, scale: 2.2,  label: "wide"          },
+  { z: 2, scale: 3.2,  label: "zone"          },
+  { z: 3, scale: 4.7,  label: "aisle"         },
+  { z: 4, scale: 6.8,  label: "aisle-close"   },
+  { z: 5, scale: 9.9,  label: "section"       },
+  { z: 6, scale: 14.5, label: "section-close" },
+  { z: 7, scale: 21.1, label: "shelf"         },
+  { z: 8, scale: 30.8, label: "shelf-close"   },
+  { z: 9, scale: 45,   label: "bin"           },
 ];
 
 /**
- * Tile grid dimension for zoom level z: 2^z.
+ * Reference scale for each server tile level (z0–z4).  The server's tile
+ * pyramid has exactly five levels; the client must never request z ≥ 5.
+ * tileLevelForScale picks the nearest of these by log-distance, which keeps
+ * tile sharpness identical to the original five-stop model.
+ */
+export const TILE_LEVEL_SCALES: ReadonlyArray<number> = [1.5, 4, 10, 22, 45];
+
+/** Highest tile level the server accepts (z4). */
+export const MAX_TILE_LEVEL = TILE_LEVEL_SCALES.length - 1;
+
+/**
+ * Tile grid dimension for tile level z: 2^z.
  * z0 → 1×1, z1 → 2×2, z2 → 4×4, z3 → 8×8, z4 → 16×16.
  */
 export function tileGridSize(z: number): number {
   return Math.pow(2, z);
+}
+
+function nearestByLog(scale: number, scales: ReadonlyArray<number>): number {
+  const logS = Math.log(Math.max(0.001, scale));
+  let best = 0;
+  let bestDist = Infinity;
+  for (let i = 0; i < scales.length; i++) {
+    const d = Math.abs(logS - Math.log(scales[i]!));
+    if (d < bestDist) { bestDist = d; best = i; }
+  }
+  return best;
 }
 
 /**
@@ -274,28 +295,53 @@ export function tileGridSize(z: number): number {
  * Always returns a value in [0, ZOOM_STOPS.length − 1].
  */
 export function zoomStopForScale(scale: number): number {
-  const logS = Math.log(Math.max(0.001, scale));
-  let best = 0;
-  let bestDist = Infinity;
-  for (let i = 0; i < ZOOM_STOPS.length; i++) {
-    const d = Math.abs(logS - Math.log(ZOOM_STOPS[i]!.scale));
-    if (d < bestDist) { bestDist = d; best = i; }
-  }
-  return best;
+  return nearestByLog(scale, ZOOM_STOPS.map((s) => s.scale));
 }
 
 /**
- * Compute the snapped fit-to-content viewport target shared by `applyFit`
- * (animated) and `applyFitIfReady` (immediate) in WarehouseMapView.
+ * Return the server tile level (0–MAX_TILE_LEVEL) to render at `scale`.
+ * Use this — never a zoom-stop index — wherever a tile grid size, render
+ * tier, tile URL z, or prefetch level is derived.
+ */
+export function tileLevelForScale(scale: number): number {
+  return nearestByLog(scale, TILE_LEVEL_SCALES);
+}
+
+/**
+ * Pick the ZOOM_STOPS index a pinch should settle on when it ends.
  *
- * Both callbacks call `fitContentViewport` to derive the raw geometry, then
- * (by default) override the scale to `ZOOM_STOPS[0].scale` (z0 overview) so
- * the fit button always snaps to the same discrete zoom level regardless of
- * container size. The tx/ty are re-proportioned to match the snapped scale.
+ * Starts from the nearest stop by log-distance, then clamps it so the map
+ * never jumps against the gesture direction: the nearest stop can lie behind
+ * the gesture (e.g. a slight zoom-in from 3.2× to 3.5× finds 3.2× as nearest).
+ * Zooming in picks the lowest stop at or above the current scale; zooming out
+ * picks the highest stop at or below it.
+ */
+export function pinchSnapStop(currentScale: number, gestureStartScale: number): number {
+  const zoomingIn = currentScale >= gestureStartScale;
+  let stopIdx = zoomStopForScale(currentScale);
+  if (zoomingIn && ZOOM_STOPS[stopIdx]!.scale < currentScale) {
+    const idx = ZOOM_STOPS.findIndex((s) => s.scale >= currentScale);
+    stopIdx = idx === -1 ? ZOOM_STOPS.length - 1 : idx;
+  } else if (!zoomingIn && ZOOM_STOPS[stopIdx]!.scale > currentScale) {
+    let idx = -1;
+    for (let i = ZOOM_STOPS.length - 1; i >= 0; i--) {
+      if (ZOOM_STOPS[i]!.scale <= currentScale) { idx = i; break; }
+    }
+    stopIdx = idx === -1 ? 0 : idx;
+  }
+  return stopIdx;
+}
+
+/**
+ * Compute the fit-to-content viewport target shared by `applyFit`
+ * (animated: Fit to screen button, double-tap reset) and `applyFitIfReady`
+ * (immediate: initial fit on mount) in WarehouseMapView.
  *
- * Pass `{ snapToOverview: false }` to skip the snap and return the raw
- * `fitContentViewport` result directly. Use this for the initial/mount fit so
- * the entire floor plan is visible even when the natural fit scale is below 1.5.
+ * Both callbacks call this with the same arguments so a fresh open of the map
+ * lands exactly where pressing Fit to screen would.  The raw geometry from
+ * `fitContentViewport` is re-scaled to `ZOOM_STOPS[0].scale` (overview) so
+ * the fit always lands on the same discrete zoom stop regardless of container
+ * size.  The tx/ty are re-proportioned to match the snapped scale.
  *
  * Extracting this as a pure function lets tests exercise the real path without
  * mounting WarehouseMapView or mocking Reanimated.
@@ -304,15 +350,10 @@ export function computeFitTarget(
   vb: ContentViewBox,
   containerW: number,
   containerH: number,
-  options?: { snapToOverview?: boolean },
 ): { scale: number; tx: number; ty: number } {
   const { scale: rawS, tx: rawTX, ty: rawTY } = fitContentViewport(
     vb, containerW, containerH, SVG_VIEWBOX_W, SVG_VIEWBOX_H,
   );
-  const snapToOverview = options?.snapToOverview ?? true;
-  if (!snapToOverview) {
-    return { scale: rawS, tx: rawTX, ty: rawTY };
-  }
   const s = ZOOM_STOPS[0]!.scale;
   const ratio = rawS > 0 ? s / rawS : 1;
   return { scale: s, tx: rawTX * ratio, ty: rawTY * ratio };

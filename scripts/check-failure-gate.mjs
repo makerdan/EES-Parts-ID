@@ -13,12 +13,17 @@ import {
   baselineErrorsForPlan,
   readCatalog,
 } from "./lib/failure-baseline.mjs";
+import { admissionId, isReservedPlan } from "./lib/task-admission.mjs";
+import { parsePlanTier } from "./lib/tier-lock-check.mjs";
 
 const TASKS_DIR = resolve(".local/tasks");
 const VALID_TIERS = new Set(["test-fast", "test-standard", "test-standard-plus", "test-heavy"]);
 const TIER_ORDER = ["test-fast", "test-standard", "test-standard-plus", "test-heavy"];
-const REQUIRED_INNER = ["**Command:**", "**Why:**", "**Do not escalate:**"];
+const REQUIRED_INNER = ["**Command:**", "**Why:**"];
 const PLACEHOLDER_PATTERNS = [
+  /\b(?:TBD|TODO)\b/i,
+  /\bFILL(?:\s+|-)?IN\b/i,
+  /<[^>\n]+>/i,
   /<replace with one-line justification>/i,
   /<exact command to run>/i,
   /<one-line justification/i,
@@ -34,7 +39,7 @@ const STUB_VALIDATION = `
 ## Validation
 **Command:** \`test-standard\`
 **Why:** <replace with one-line justification>
-**Do not escalate:** Run exactly this command. Pre-existing failures are not a reason to run a heavier tier.
+**Do not switch tiers:** Intended tier only until admission; afterwards changes require a supported amendment.
 `;
 
 const args = process.argv.slice(2);
@@ -52,9 +57,9 @@ if (DECLARED_TIER && !VALID_TIERS.has(DECLARED_TIER)) {
 
 function parseSections(content) {
   const sections = new Map();
-  const parts = content.split(/(?=^## |^# )/m);
+  const parts = content.split(/(?=^## )/m);
   for (const part of parts) {
-    const heading = part.match(/^#{1,2} (.+)/);
+    const heading = part.match(/^## ([^\n]+)$/m);
     if (!heading) continue;
     sections.set(heading[1].trim(), part.slice(part.indexOf("\n") + 1));
   }
@@ -62,18 +67,28 @@ function parseSections(content) {
 }
 
 function validationBody(sections) {
-  for (const [heading, body] of sections) {
-    if (heading === "Validation" || heading.startsWith("Validation ")) return body;
-  }
-  return null;
+  return sections.get("Validation") ?? null;
 }
 
 function analyseValidation(body) {
   const missingLines = REQUIRED_INNER.filter((line) => !body.includes(line));
+  // Do not borrow the next metadata label as the value of an empty field.
+  // Continuation text is allowed, as it is for Regression Guard declarations.
+  const fields = body.split(/(?=^\*\*[^*\r\n]+:\*\*)/m).map((part) => part.trim());
+  const requiredValues = ["**Why:**", "**Do not switch tiers:**", "**Do not escalate:**"];
+  const emptyFields = requiredValues.filter((label) => {
+    const field = fields.find((part) => part.startsWith(label));
+    return field !== undefined && !field.slice(label.length).trim();
+  });
+  // Preserve the historical spelling for unmigrated consumers and sealed plans.
+  if (!body.includes("**Do not switch tiers:**") && !body.includes("**Do not escalate:**")) {
+    missingLines.push("**Do not switch tiers:**");
+  }
   const match = body.match(/\*\*Command:\*\*\s*`?([^`\n]+)`?/);
   const tier = match?.[1]?.trim() ?? null;
   return {
     missingLines,
+    emptyFields,
     invalidTier: !tier || !VALID_TIERS.has(tier),
     tier,
     hasPlaceholder: PLACEHOLDER_PATTERNS.some((pattern) => pattern.test(body)),
@@ -135,7 +150,7 @@ function targetFiles() {
 
 function ensurePreexisting(content) {
   const sections = parseSections(content);
-  if ([...sections.keys()].some((key) => key.startsWith("Pre-existing failures to ignore"))) return content;
+  if (sections.has("Pre-existing failures to ignore")) return content;
   return content.trimEnd() + "\n" + STUB_PREEXISTING;
 }
 
@@ -148,8 +163,8 @@ function ensureValidation(content) {
   const lines = [];
   if (analysis.missingLines.includes("**Command:**")) lines.push("**Command:** `test-standard`");
   if (analysis.missingLines.includes("**Why:**")) lines.push("**Why:** <replace with one-line justification>");
-  if (analysis.missingLines.includes("**Do not escalate:**")) lines.push("**Do not escalate:** Run exactly this command. Pre-existing failures are not a reason to run a heavier tier.");
-  return content.replace(/^(## Validation\b[^\n]*\n)/m, `$1${lines.join("\n")}\n`);
+  if (analysis.missingLines.includes("**Do not switch tiers:**")) lines.push("**Do not switch tiers:** Intended tier only until admission; afterwards changes require a supported amendment.");
+  return content.replace(/^(## Validation\n)/m, `$1${lines.join("\n")}\n`);
 }
 
 function analyseFile(filePath, mode) {
@@ -161,7 +176,7 @@ function analyseFile(filePath, mode) {
   }
   const sections = parseSections(content);
   const issues = [];
-  const hasPreexisting = [...sections.keys()].some((key) => key.startsWith("Pre-existing failures to ignore"));
+  const hasPreexisting = sections.has("Pre-existing failures to ignore");
   const body = validationBody(sections);
 
   if (mode === "strict") {
@@ -169,6 +184,9 @@ function analyseFile(filePath, mode) {
     if (!body) return [...issues, "missing ## Validation section"];
     const result = analyseValidation(body);
     for (const line of result.missingLines) issues.push(`## Validation missing required inner line: ${line}`);
+    for (const label of result.emptyFields) issues.push(`## Validation requires non-empty, non-placeholder ${label} metadata`);
+    const parsed = parsePlanTier(content);
+    if (!parsed.ok) issues.push(parsed.error);
     if (result.invalidTier) issues.push(`## Validation has invalid tier value "${result.tier ?? "(not found)"}" — must be one of: ${TIER_ORDER.join(", ")}`);
     if (result.hasPlaceholder) issues.push("## Validation contains unfilled placeholder text — requires human intervention");
     if (DECLARED_TIER && !result.invalidTier && TIER_ORDER.indexOf(result.tier) < TIER_ORDER.indexOf(DECLARED_TIER)) {
@@ -216,6 +234,7 @@ const failures = [];
 for (const file of files) {
   if (MODE === "fix-stub") {
     const original = readFileSync(file, "utf8");
+    if (admissionId(original) || isReservedPlan(file)) continue;
     const fixed = ensureValidation(ensurePreexisting(original));
     if (fixed !== original) {
       writeFileSync(file, fixed, "utf8");

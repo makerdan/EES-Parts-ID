@@ -14,6 +14,8 @@ global.IS_REACT_ACT_ENVIRONMENT = true;
 import React from "react";
 import { act, fireEvent, render } from "@testing-library/react-native";
 import type { TestInstance } from "test-renderer";
+import { setOnUnauthorized } from "../utils/appAuth";
+import { TimeoutError } from "@workspace/api-client-react";
 
 // ── expo-router ─────────────────────────────────────────────────────────────
 
@@ -221,6 +223,7 @@ async function renderScreen(adminToken = "admin-token-abc") {
 }
 
 afterEach(async () => {
+  setOnUnauthorized(null);
   mockFetch.mockReset();
   useApp.mockReset();
   useApiHealth.mockReset();
@@ -230,6 +233,41 @@ afterEach(async () => {
 
 
 describe("AdminAuditLogScreen — authenticated pagination workflow", () => {
+  it.each([403, 503])("keeps HTTP %i retryable without expiring the session", async status => {
+    const expired = jest.fn();
+    setOnUnauthorized(expired);
+    mockFetch.mockResolvedValueOnce(jsonResponse(firstPage, false, status));
+    const screen = await renderScreen();
+    expect(instText(screen.root!)).toContain(`Server error ${status}`);
+    expect(expired).not.toHaveBeenCalled();
+    await screen.unmount();
+  });
+
+  it("ends a timed-out audit read and offers a retry without expiring access", async () => {
+    const expired = jest.fn();
+    setOnUnauthorized(expired);
+    mockFetch.mockRejectedValueOnce(new TimeoutError(30_000));
+    const screen = await renderScreen();
+    expect(instText(screen.root!)).toContain("Retry");
+    expect(expired).not.toHaveBeenCalled();
+    await screen.unmount();
+  });
+
+  it("stops pagination on 401 and ignores a stale response", async () => {
+    const expired = jest.fn();
+    setOnUnauthorized(expired);
+    mockFetch.mockResolvedValueOnce(jsonResponse(firstPage)).mockResolvedValueOnce(jsonResponse(secondPage, false, 401));
+    const screen = await renderScreen();
+    await act(async () => {
+      await fireEvent.press(findPressableByAccessibilityLabel(screen.root!, "Load more audit log entries")!);
+      await Promise.resolve();
+    });
+    await flushPromises();
+    expect(expired).toHaveBeenCalledTimes(1);
+    expect(renderedTargets(screen.root!)).toEqual(["target-newest", "target-next"]);
+    expect(instText(screen.root!)).not.toContain("Loading more audit log entries");
+    await screen.unmount();
+  });
   it("loads the first page, sends the cursor, and appends the next page once", async () => {
     mockFetch
       .mockResolvedValueOnce(jsonResponse(firstPage))

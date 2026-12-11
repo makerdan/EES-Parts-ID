@@ -1,4 +1,4 @@
-import { ClerkLoaded, ClerkProvider } from "@clerk/expo";
+import { ClerkLoaded, ClerkLoading, ClerkProvider } from "@clerk/expo";
 import { tokenCache } from "@clerk/expo/token-cache";
 import {
   Inter_400Regular,
@@ -21,7 +21,9 @@ import { FEATHER_FONT_B64 } from "@/assets/fonts/featherBase64";
 import { AuthGate } from "@/components/AuthGate";
 import { DismissKeyboard } from "@/components/DismissKeyboard";
 import { ErrorBoundary } from "@/components/ErrorBoundary";
+import { StartupProgress } from "@/components/StartupProgress";
 import { prefetchSvgAsset } from "@/components/WarehouseMapView";
+import { WebViewportFrame } from "@/components/WebViewportFrame";
 import { ApiHealthProvider } from "@/contexts/ApiHealthContext";
 import { AppProvider } from "@/contexts/AppContext";
 
@@ -69,6 +71,10 @@ const publishableKey = process.env.EXPO_PUBLIC_CLERK_PUBLISHABLE_KEY!;
 // instances (pk_live_…) and the API server skips the proxy in non-production.
 const proxyUrl = process.env.EXPO_PUBLIC_CLERK_PROXY_URL || undefined;
 
+// Reveal the fallback only after native layout has painted it, even if fonts stall.
+function revealStartup() {
+  void SplashScreen.hideAsync();
+}
 
 export default function RootLayout() {
   const [fontsLoaded, fontError] = useFonts({
@@ -90,14 +96,17 @@ export default function RootLayout() {
     }).catch(console.error);
   }, [fontsLoaded, fontError]);
 
-  if (!fontsLoaded && !fontError) return null;
-
   return (
+    <WebViewportFrame>
+    {!fontsLoaded && !fontError ? <StartupProgress onLayout={revealStartup} /> : (
     <ClerkProvider
       publishableKey={publishableKey}
       {...(tokenCache !== undefined ? { tokenCache } : {})}
       {...(proxyUrl !== undefined ? { proxyUrl } : {})}
     >
+      <ClerkLoading>
+        <StartupProgress onLayout={revealStartup} />
+      </ClerkLoading>
       <ClerkLoaded>
         <SafeAreaProvider>
           <ErrorBoundary>
@@ -130,5 +139,7 @@ export default function RootLayout() {
         </SafeAreaProvider>
       </ClerkLoaded>
     </ClerkProvider>
+    )}
+    </WebViewportFrame>
   );
 }

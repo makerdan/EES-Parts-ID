@@ -35,6 +35,7 @@ import {
 } from "@workspace/db";
 import app from "../src/app";
 import {
+  bestEffortFixtureCleanup,
   cleanupTestUser,
   seedTestUser,
   workerQualifiedUserId,
@@ -137,10 +138,14 @@ beforeAll(async () => {
 
 afterAll(async () => {
   if (inventoryIds.length > 0) {
-    await db.delete(inventoryTable).where(inArray(inventoryTable.id, inventoryIds));
+    await bestEffortFixtureCleanup("catalog PDF ownership inventory", async () => {
+      await db.delete(inventoryTable).where(inArray(inventoryTable.id, inventoryIds));
+    });
   }
   if (jobIds.length > 0) {
-    await db.delete(catalogPdfJobTable).where(inArray(catalogPdfJobTable.id, jobIds));
+    await bestEffortFixtureCleanup("catalog PDF ownership jobs", async () => {
+      await db.delete(catalogPdfJobTable).where(inArray(catalogPdfJobTable.id, jobIds));
+    });
   }
   await Promise.all([cleanupTestUser(OWNER_A), cleanupTestUser(OWNER_B)]);
 }, 15_000);
@@ -268,4 +273,26 @@ it("keeps every catalog lifecycle and review path inside the caller's job tree",
     imageSource: null,
     catalogPdfJobId: null,
   });
+});
+
+it("does not let an administrator attach a new upload chunk to another owner's parent job", async () => {
+  const parentA = await seedJob({ ownerClerkUserId: OWNER_A, status: "processing", chunkCount: 2 });
+
+  await supertest(app)
+    .post("/api/admin/catalog-pdf")
+    .set(auth(OWNER_B))
+    .send({
+      pdfBase64: Buffer.from("%PDF-1.4\n%%EOF").toString("base64"),
+      vendor: VENDOR,
+      chunkIndex: 1,
+      chunkCount: 2,
+      parentJobId: parentA,
+    })
+    .expect(404);
+
+  const children = await db
+    .select({ id: catalogPdfJobTable.id })
+    .from(catalogPdfJobTable)
+    .where(eq(catalogPdfJobTable.parentJobId, parentA));
+  expect(children).toHaveLength(0);
 });

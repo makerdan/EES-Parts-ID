@@ -1,13 +1,24 @@
 {
   "name": "@workspace/zone-validation",
   "knip": {
-    "entry": ["src/index.ts"],
-    "project": ["src/**/*.ts"]
+    "entry": [
+      "src/index.ts"
+    ],
+    "project": [
+      "src/**/*.ts"
+    ]
   },
   "version": "0.0.0",
   "private": true,
   "type": "module",
   "exports": {
-    ".": "./src/index.ts"
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./src/index.ts"
+    }
+  },
+  "types": "./dist/index.d.ts",
+  "dependencies": {
+    "@xmldom/xmldom": "0.9.12"
   }
 }

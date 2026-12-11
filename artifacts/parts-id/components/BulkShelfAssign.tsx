@@ -288,11 +288,11 @@ export function BulkShelfAssign({ visible, onClose }: BulkShelfAssignProps) {
   /** True once the admin has dismissed the cross-flow warning for this mount. */
   const [crossFlowDismissed, setCrossFlowDismissed] = useState(false);
 
-  const doneAnimScale = useRef(new Animated.Value(0)).current;
-  const doneAnimOpacity = useRef(new Animated.Value(0)).current;
+  const [doneAnimScale] = useState(() => new Animated.Value(0));
+  const [doneAnimOpacity] = useState(() => new Animated.Value(0));
   const mountedRef = useRef(true);
   const visibleRef = useRef(visible);
-  visibleRef.current = visible;
+  React.useLayoutEffect(() => { visibleRef.current = visible; }, [visible]);
   const sessionGenerationRef = useRef(0);
   const inventoryRequestRef = useRef<{ id: number; controller: AbortController } | null>(null);
   const loadingRequestIdRef = useRef<number | null>(null);
@@ -459,13 +459,17 @@ export function BulkShelfAssign({ visible, onClose }: BulkShelfAssignProps) {
     };
   }, [shelfPrefix, suggestAllItems, previewCountPage]);
 
+  const [previousVisible, setPreviousVisible] = useState(!visible);
+  if (previousVisible !== visible) {
+    setPreviousVisible(visible);
+    setResumeSession(null);
+    setSessionChecked(false);
+    setOtherFlowActive(false);
+    if (!visible) setCameraStarted(false);
+  }
   useEffect(() => {
     const generation = ++sessionGenerationRef.current;
     if (!visible) {
-      setCameraStarted(false);
-      setResumeSession(null);
-      setSessionChecked(false);
-      setOtherFlowActive(false);
       inventoryRequestRef.current?.controller.abort();
       for (const timer of flashTimersRef.current.values()) clearTimeout(timer);
       flashTimersRef.current.clear();
@@ -473,9 +477,6 @@ export function BulkShelfAssign({ visible, onClose }: BulkShelfAssignProps) {
       doneAnimationRef.current = null;
       return;
     }
-    setResumeSession(null);
-    setSessionChecked(false);
-    setOtherFlowActive(false);
     // Load own session and cross-check for an active BarcodeAddPart session concurrently.
     void Promise.all([
       loadBulkSession(),
@@ -507,17 +508,23 @@ export function BulkShelfAssign({ visible, onClose }: BulkShelfAssignProps) {
     });
   }, [step, shelfPrefix, shelfItems, itemRowStates, targetItemId, showToast, isSessionCurrent]);
 
-  // Detect completion: all items assigned → transition to "done"
+  // Derive the local completion transition before committing another camera frame.
+  if (step === "session" && shelfItems.length > 0 && assignedCount >= shelfItems.length) {
+    setCameraStarted(false);
+    setStep("done");
+  }
+  // Synchronize the completed state with storage, native animation and haptics.
+  const completedStepRef = useRef(false);
   useEffect(() => {
-    if (step !== "session") return;
+    const wasDone = completedStepRef.current;
+    completedStepRef.current = step === "done";
+    if (step !== "done" || wasDone) return;
     if (shelfItems.length === 0) return;
     if (assignedCount < shelfItems.length) return;
     // Every item is assigned — show summary
     clearBulkSession();
-    setCameraStarted(false);
     doneAnimScale.setValue(0);
     doneAnimOpacity.setValue(0);
-    setStep("done");
     doneAnimationRef.current?.stop();
     const animation = Animated.parallel([
       Animated.spring(doneAnimScale, { toValue: 1, useNativeDriver: true, bounciness: 14 }),
@@ -1669,7 +1676,7 @@ const bsStyles = StyleSheet.create({
   cameraStartHint: { fontSize: 12, fontFamily: "Inter_400Regular" },
   cameraWrapper: { height: 140, position: "relative", overflow: "hidden" },
   viewfinderOverlay: {
-    ...StyleSheet.absoluteFillObject,
+    ...StyleSheet.absoluteFill,
     alignItems: "center",
     justifyContent: "center",
   },

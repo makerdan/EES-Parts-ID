@@ -3,7 +3,7 @@ import AsyncStorage from "@react-native-async-storage/async-storage";
 import NetInfo from "@react-native-community/netinfo";
 import { useQueryClient } from "@tanstack/react-query";
 import type { InventoryItem, SearchInventoryResponse, SearchResult } from "@workspace/api-client-react";
-import { useSearchInventory } from "@workspace/api-client-react";
+import { searchInventory, useSearchInventory } from "@workspace/api-client-react";
 import { router,useFocusEffect } from "expo-router";
 import Fuse from "fuse.js";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -38,12 +38,27 @@ import { RecentSearchesPanel } from "@/components/RecentSearchesPanel";
 import { ReferenceModal } from "@/components/ReferenceModal";
 import { ResultCard } from "@/components/ResultCard";
 import { DEFAULT_SETTINGS, type DimensionUnit, type TextSize, type ThemeMode, useApp } from "@/contexts/AppContext";
+import { useUserHistory } from "@/contexts/UserHistoryContext";
 import { useColors } from "@/hooks/useColors";
 import { useMapPinHandlers } from "@/hooks/useMapPinHandlers";
+import { useNow } from "@/hooks/useNow";
+import { useSavedFilters } from "@/hooks/useSavedFilters";
 import { secondaryBtnBase } from "@/styles/shared";
 import { API_BASE } from "@/utils/apiBase";
 import { fetchWithAuth } from "@/utils/appAuth";
-import { FUSE_CACHE_KEY, FUSE_SOFT_STALE_MS, FUSE_SYNC_MAX_AGE_MS, getFuseCacheSyncedAt, parseFuseCacheItems, replaceBarcodeCacheWithServerItems } from "@/utils/offlineBarcode";
+import {
+  clearRecentSavedItemEdits,
+  getSavedItemEditRevision,
+  invalidateAllCachesAfterSave,
+  INVENTORY_REFRESH_WARNING,
+  reconcileSearchResponseWithSavedItemEdits,
+} from "@/utils/editItemCache";
+import { getActiveFilterCount } from "@/utils/filterCount";
+import { MAX_OFFLINE_INVENTORY_ITEMS } from "@/utils/inventoryCacheLimits";
+import { fetchInventoryPageWithDeadline } from "@/utils/inventorySync";
+import { appendMissingInventoryItems, mergeInventoryItemIntoList } from "@/utils/mergeInventoryItem";
+import { FUSE_CACHE_KEY, FUSE_SOFT_STALE_MS, FUSE_SYNC_MAX_AGE_MS, getFuseCacheSyncedAt, parseFuseCacheItems } from "@/utils/offlineBarcode";
+import { deleteOfflineItem, hasOfflineItem, offlineSnapshotInfo, searchOfflineInventory, syncOfflineInventory, upsertOfflineItem } from "@/utils/offlineInventory";
 import { evictLRU, QUERY_CACHE_MAX_ENTRIES } from "@/utils/queryCacheBound";
 import { retryAsync } from "@/utils/retryAsync";
 import type { QueryCache } from "@/utils/searchHelpers";
@@ -57,16 +72,7 @@ import {
   QUERY_CACHE_KEY,
   resolveOfflineFallback,
 } from "@/utils/searchHelpers";
-import {
-  appendQueryHistory,
-  appendViewedHistory,
-  clearQueryHistory,
-  clearViewedHistory,
-  loadQueryHistory,
-  loadViewedHistory,
-  type ViewedEntry,
-} from "@/utils/searchHistory";
-import { searchResetEvent } from "@/utils/searchResetEvent";
+import { searchRefreshEvent, searchResetEvent } from "@/utils/searchResetEvent";
 import { reportStorageError } from "@/utils/storageErrorReporter";
 import type { AIZeroResultsState } from "@/utils/translateQuery";
 import { runTranslateQuery } from "@/utils/translateQuery";
@@ -74,6 +80,13 @@ import { useTrackScreen } from "@/utils/useTrackScreen";
 
 
 type QueryCacheEntry = { timestamp: number; results: Array<SearchResult> };
+type SearchRequest = {
+  generation: number;
+  aiGeneration: number;
+  savedItemEditRevision: number;
+  filters: FilterValues;
+  categorySlug: string | null;
+};
 
 function isValidQueryCache(value: unknown): value is QueryCache<SearchResult> {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
@@ -113,6 +126,7 @@ async function saveQueryCache(cache: QueryCache<SearchResult>): Promise<void> {
 // two concurrent completions (e.g. onSuccess racing with runOfflineFallback)
 // cannot both read a stale snapshot and clobber each other's write.
 let _queryCacheWriteLock: Promise<void> = Promise.resolve();
+let _fuseCacheWriteLock: Promise<void> = Promise.resolve();
 
 async function updateQueryCache(
   mutate: (cache: QueryCache<SearchResult>) => QueryCache<SearchResult>,
@@ -188,16 +202,59 @@ const DEFAULT_FILTERS: FilterValues = {
   poleCount: "",
 };
 
+function AdvancedFiltersTrigger({
+  activeCount,
+  colors,
+  expanded,
+  onPress,
+}: {
+  activeCount: number;
+  colors: ReturnType<typeof useColors>;
+  expanded: boolean;
+  onPress: () => void;
+}) {
+  return (
+    <Pressable
+      onPress={onPress}
+      style={[styles.secondaryBtn, styles.advancedTrigger, { borderColor: colors.border }]}
+      accessibilityLabel={`Advanced filters${activeCount > 0 ? `, ${activeCount} active` : ""}`}
+      accessibilityRole="button"
+      accessibilityState={{ expanded }}
+    >
+      <Text style={[styles.newSearchText, { color: colors.primary }]}>Advanced</Text>
+      {activeCount > 0 ? (
+        <View style={[styles.advancedTriggerCount, { backgroundColor: colors.primary }]}>
+          <Text style={[styles.advancedTriggerCountText, { color: colors.primaryForeground }]}>
+            {activeCount}
+          </Text>
+        </View>
+      ) : null}
+    </Pressable>
+  );
+}
+
 export default function SearchScreen() {
   "use no memo";
   useTrackScreen("Search");
   const colors = useColors();
+  const now = useNow();
+  const SEARCH_TIMEOUT_MS = 8000;
   const { width: windowWidth, height: windowHeight } = useWindowDimensions();
   const isLandscape = windowWidth > windowHeight;
+  // A wide but short browser (landscape/zoom/keyboard) needs the compact controls too.
+  const isMobileLayout = Platform.OS !== "web" || windowWidth < 768 || windowHeight < 500;
+  const mobileResultsMaxHeight = Platform.OS !== "web" ? windowHeight * 0.75 : undefined;
   // Keep the final row reachable above the tab bar, while avoiding a large
   // dead zone on short landscape displays.
-  const bottomClearance = isLandscape ? 84 : 120;
-  const { logout, clearCache, settings, updateSetting, textFontScale, isLoading: settingsLoading, isAdmin, adminToken, registerLogoutHandler, setPendingMapFocus, showToast, setPinnedParts, pendingMeasureSearch, setPendingMeasureSearch, pendingInventorySearch, setPendingInventorySearch } = useApp();
+  const bottomClearance = Platform.OS === "web" ? 16 : (isLandscape ? 84 : 120);
+  const { logout, clearCache, settings, updateSetting, textFontScale, isLoading: settingsLoading, isAdmin, adminToken, registerLogoutHandler, setPendingMapFocus, setPendingMapBinIntent, showToast, setPinnedParts, pendingMeasureSearch, setPendingMeasureSearch, pendingInventorySearch, setPendingInventorySearch } = useApp();
+  const {
+    history: { queryHistory, viewedHistory },
+    recordQuery,
+    clearQueries,
+    recordViewed,
+    clearViewed,
+  } = useUserHistory();
   const queryClient = useQueryClient();
   const [searchCacheVersion, setSearchCacheVersion] = useState(0);
   useEffect(() => queryClient.getQueryCache().subscribe((event) => {
@@ -212,6 +269,10 @@ export default function SearchScreen() {
   const activeCategorySlugRef = useRef<string | null>(null);
   useEffect(() => { activeCategorySlugRef.current = activeCategorySlug; }, [activeCategorySlug]);
   const [filters, setFilters] = useState<FilterValues>(DEFAULT_FILTERS);
+  const savedFilterState = useSavedFilters();
+  const saveSavedFilter = savedFilterState.save;
+  const removeSavedFilter = savedFilterState.remove;
+  const [showAdvancedFilters, setShowAdvancedFilters] = useState(false);
   const hasLoadedIncludeNullDim = useRef(false);
 
   // Restore the 'include unmeasured parts' toggle from the previous session.
@@ -249,8 +310,6 @@ export default function SearchScreen() {
     };
   }, []);
   const [detailsItem, setDetailsItem] = useState<InventoryItem | null>(null);
-  const [queryHistory, setQueryHistory] = useState<Array<string>>([]);
-  const [viewedHistory, setViewedHistory] = useState<Array<ViewedEntry>>([]);
   const [measureItem, setMeasureItem] = useState<InventoryItem | null>(null);
   // Banner shown when a dimension-filtered search returns 0 exact results
   const [showSimilarSizeBanner, setShowSimilarSizeBanner] = useState(false);
@@ -260,6 +319,7 @@ export default function SearchScreen() {
   const { handleShowOnMap, handleVariantsToggle, handleVariantSelect } = useMapPinHandlers({
     setPinnedParts,
     setPendingMapFocus,
+    setPendingMapBinIntent,
     showToast,
   });
 
@@ -273,6 +333,7 @@ export default function SearchScreen() {
   const [isOffline, setIsOffline] = useState(false);
   const [fuseSyncedAt, setFuseSyncedAt] = useState<number | null>(null);
   const offlineCacheRef = useRef<{ type: 'exact' | 'fuse'; timestamp: number | null }>({ type: 'fuse', timestamp: null });
+  const [offlineCache, setOfflineCache] = useState<{ type: 'exact' | 'fuse'; timestamp: number | null }>({ type: 'fuse', timestamp: null });
   const [showLogoutModal, setShowLogoutModal] = useState(false);
   const [cacheClearedMsg, setCacheClearedMsg] = useState<string | null>(null);
   const [cacheAge, setCacheAge] = useState<string | null>(null);
@@ -281,9 +342,12 @@ export default function SearchScreen() {
   // Local Fuse index seeded from AsyncStorage cache
   const fuseRef = useRef<Fuse<InventoryItem> | null>(null);
   const fuseItemsRef = useRef<Array<InventoryItem>>([]);
+  const [fuseItems, setFuseItems] = useState<Array<InventoryItem>>([]);
+  const syncAllInventoryRef = useRef<() => Promise<boolean>>(async () => false);
   const [cachedCount, setCachedCount] = useState(0);
   const [syncProgress, setSyncProgress] = useState<{ loaded: number; total: number } | null>(null);
   const [syncError, setSyncError] = useState(false);
+  const [syncCapacityExceeded, setSyncCapacityExceeded] = useState(false);
   const [syncRetryPending, setSyncRetryPending] = useState(false);
   const [syncErrorDismissed, setSyncErrorDismissed] = useState(false);
   // F-039: visible banner when a search times out and falls back to stale cache
@@ -296,6 +360,7 @@ export default function SearchScreen() {
   // one is already in flight (e.g. user taps Refresh while a background retry
   // is running), which would race on setSyncProgress and the Fuse index.
   const isSyncingRef = useRef(false);
+  const pendingAddedItemsRef = useRef<Map<number, InventoryItem>>(new Map());
   const syncControllerRef = useRef<AbortController | null>(null);
   const pendingSearchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   // Tracks whether the component is still mounted. The retry-timer callback
@@ -312,7 +377,12 @@ export default function SearchScreen() {
   useEffect(() => { filtersRef.current = filters; }, [filters]);
   // Timeout + abort tracking for slow-connection fallback
   const searchTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const searchControllerRef = useRef<AbortController | null>(null);
+  const searchControllersRef = useRef(new WeakMap<object, AbortController>());
   const searchAbortedRef = useRef(false);
+  const searchRequestRef = useRef<SearchRequest | null>(null);
+  const searchAbortedGenerationRef = useRef<number | null>(null);
+  const searchSubmitRef = useRef<((filters: FilterValues, categorySlug: string | null) => void) | null>(null);
   // Ref to the current searchMutation so the logout handler can call .reset()
   // without going through a stale closure.
   const searchMutationRef = useRef<{ reset: () => void } | null>(null);
@@ -333,29 +403,58 @@ export default function SearchScreen() {
   // Monotonically-increasing generation counter — incremented on each new
   // search so stale translate-query responses are silently discarded.
   const aiSearchGenRef = useRef(0);
+  const searchGenerationRef = useRef(0);
+
+  const beginSearch = useCallback((searchFilters: FilterValues, categorySlug: string | null): SearchRequest => {
+    searchControllerRef.current?.abort();
+    if (searchTimeoutRef.current !== null) {
+      clearTimeout(searchTimeoutRef.current);
+      searchTimeoutRef.current = null;
+    }
+    const request: SearchRequest = {
+      generation: searchGenerationRef.current + 1,
+      aiGeneration: aiSearchGenRef.current + 1,
+      savedItemEditRevision: getSavedItemEditRevision(),
+      filters: searchFilters,
+      categorySlug,
+    };
+    searchGenerationRef.current = request.generation;
+    aiSearchGenRef.current = request.aiGeneration;
+    searchRequestRef.current = request;
+    searchAbortedGenerationRef.current = null;
+    return request;
+  }, []);
+
+  const isCurrentSearch = useCallback((request: SearchRequest): boolean => (
+    isMountedRef.current && searchRequestRef.current?.generation === request.generation
+  ), []);
 
   // Reset the Settings-modal confidence text input to the current persisted value
   // when the modal opens.  Syncing on every settings change would reset the field
   // mid-keystroke (e.g. while the user types a custom value), causing a flicker.
-  useEffect(() => {
+  const [previousLogoutModal, setPreviousLogoutModal] = useState(false);
+  if (previousLogoutModal !== showLogoutModal) {
+    setPreviousLogoutModal(showLogoutModal);
     if (showLogoutModal) {
       setConfThresholdInput(String(settings.defaultConfidenceThreshold));
     }
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [showLogoutModal]);
+  }
 
   // Apply the persisted default confidence threshold to the active search
   // filters whenever it changes in Settings (and once after settings finish
   // loading from AsyncStorage). This keeps the slider in sync so the user
   // doesn't see stale values after editing the default.
-  useEffect(() => {
-    if (settingsLoading) return;
-    setFilters(f =>
-      f.confidenceThreshold === settings.defaultConfidenceThreshold
-        ? f
-        : { ...f, confidenceThreshold: settings.defaultConfidenceThreshold },
-    );
-  }, [settingsLoading, settings.defaultConfidenceThreshold]);
+  const [thresholdScope, setThresholdScope] = useState({
+    loading: !settingsLoading, threshold: settings.defaultConfidenceThreshold,
+  });
+  if (thresholdScope.loading !== settingsLoading || thresholdScope.threshold !== settings.defaultConfidenceThreshold) {
+    setThresholdScope({ loading: settingsLoading, threshold: settings.defaultConfidenceThreshold });
+    if (!settingsLoading) {
+      setFilters(f =>
+        f.confidenceThreshold === settings.defaultConfidenceThreshold
+          ? f : { ...f, confidenceThreshold: settings.defaultConfidenceThreshold });
+    }
+  }
 
   // Reset all in-memory search state on logout so the next login starts clean.
   useEffect(() => {
@@ -364,6 +463,11 @@ export default function SearchScreen() {
         clearTimeout(searchTimeoutRef.current);
         searchTimeoutRef.current = null;
       }
+      searchControllerRef.current?.abort();
+      searchControllerRef.current = null;
+      // Stop the active page request as well as its scheduled retry so logout
+      // cannot leave an authenticated inventory sync running in the background.
+      syncControllerRef.current?.abort();
       // Cancel any pending sync retry so it doesn't fire auth-sensitive state
       // updates after the user has logged out.
       if (syncRetryTimerRef.current !== null) {
@@ -393,7 +497,11 @@ export default function SearchScreen() {
       queryClient.setQueryData(SEARCH_RESULTS_QUERY_KEY, undefined);
       errorToastFiredRef.current = { searchTimeout: false, syncFailure: false, offlineFallback: false };
       aiSearchGenRef.current += 1;
+      searchGenerationRef.current += 1;
+      searchRequestRef.current = null;
+      searchAbortedGenerationRef.current = null;
       searchMutationRef.current?.reset();
+      clearRecentSavedItemEdits();
     });
   // `registerLogoutHandler` is the only reactive dep needed — it is a stable
   // useCallback ref ([] deps) from AppContext. The state setters called inside
@@ -405,7 +513,9 @@ export default function SearchScreen() {
 
   const buildFuseIndex = useCallback((items: Array<InventoryItem>) => {
     if (!isMountedRef.current) return;
+    if (Platform.OS !== "web" && items.length > MAX_OFFLINE_INVENTORY_ITEMS) return;
     fuseItemsRef.current = items;
+    setFuseItems(items);
     setCachedCount(items.length);
     fuseRef.current = new Fuse(items, {
       keys: [
@@ -428,6 +538,7 @@ export default function SearchScreen() {
   // structure held here, so an offline barcode/keyword search would otherwise
   // still surface the deleted item until the next full sync.
   const handleItemDeleted = useCallback((itemId: number) => {
+    if (Platform.OS !== "web") deleteOfflineItem(itemId).catch(err => reportStorageError("Could not remove offline item", err));
     const pruned = fuseItemsRef.current.filter(it => it.id !== itemId);
     if (pruned.length === fuseItemsRef.current.length) return;
     buildFuseIndex(pruned);
@@ -442,6 +553,7 @@ export default function SearchScreen() {
   }, [buildFuseIndex]);
 
   const handleItemSaved = useCallback((updatedItem: InventoryItem) => {
+    if (Platform.OS !== "web") upsertOfflineItem(updatedItem).catch(err => reportStorageError("Could not update offline item", err));
     const items = [...fuseItemsRef.current];
     const index = items.findIndex(item => item.id === updatedItem.id);
     if (index >= 0) {
@@ -449,6 +561,18 @@ export default function SearchScreen() {
       buildFuseIndex(items);
     }
     setDetailsItem(current => current?.id === updatedItem.id ? updatedItem : current);
+  }, [buildFuseIndex]);
+
+  const handleItemAdded = useCallback((item: InventoryItem) => {
+    const maxItems = Platform.OS === "web" ? Number.POSITIVE_INFINITY : MAX_OFFLINE_INVENTORY_ITEMS;
+    buildFuseIndex(mergeInventoryItemIntoList(fuseItemsRef.current, item, maxItems));
+    if (isSyncingRef.current) {
+      // A sync can replace the in-memory index with a snapshot fetched before
+      // this create. Re-apply the item after that snapshot is published.
+      pendingAddedItemsRef.current.set(item.id, item);
+    } else if (Platform.OS !== "web") {
+      upsertOfflineItem(item).catch(err => reportStorageError("Could not cache newly added inventory item", err));
+    }
   }, [buildFuseIndex]);
 
   // Keep an open editor pointed at the newest host-side item without replacing
@@ -465,13 +589,42 @@ export default function SearchScreen() {
   // stays mounted. Reload it whenever Search regains focus, but skip the first
   // focus because the mount effect above already performs the initial load.
   const hasFocusedSearchRef = useRef(false);
+  const pendingSearchRefreshRef = useRef(false);
+  useEffect(() => searchRefreshEvent.subscribe((item) => {
+    pendingSearchRefreshRef.current = true;
+    if (item) handleItemAdded(item);
+  }), [handleItemAdded]);
   useFocusEffect(useCallback(() => {
     if (!hasFocusedSearchRef.current) {
       hasFocusedSearchRef.current = true;
       return;
     }
+    const cachedSearch = queryClient.getQueryData<SearchInventoryResponse>(SEARCH_RESULTS_QUERY_KEY);
+    if (pendingSearchRefreshRef.current) {
+      // A successful Manual Add signals while Search is in the background.
+      // Re-run the current request without clearing its results or changing
+      // filters; publishSearchSuccess replaces them when the new response arrives.
+      pendingSearchRefreshRef.current = false;
+      const hasSearchInput = Object.values(filtersRef.current).some(
+        value => typeof value === "string" && value.trim() !== "",
+      ) || activeCategorySlugRef.current !== null;
+      if (cachedSearch || hasSearchInput) {
+        searchSubmitRef.current?.(filtersRef.current, activeCategorySlugRef.current);
+      }
+    }
     let active = true;
-    AsyncStorage.getItem(FUSE_CACHE_KEY).then(raw => {
+    (async () => {
+      if (Platform.OS !== "web") {
+        const info = await offlineSnapshotInfo();
+        if (info) {
+          if (active) {
+            setCachedCount(info.count);
+            setFuseSyncedAt(info.syncedAt);
+          }
+          return;
+        }
+      }
+      const raw = await AsyncStorage.getItem(FUSE_CACHE_KEY);
       if (!active) return;
       const cachedSearch = queryClient.getQueryData<SearchInventoryResponse>(SEARCH_RESULTS_QUERY_KEY);
       const searchItems = cachedSearch?.results?.map(result => result.item) ?? [];
@@ -483,8 +636,8 @@ export default function SearchScreen() {
         if (index >= 0) merged[index] = item;
         else merged.push(item);
       }
-      buildFuseIndex(merged);
-    }).catch(() => {
+       buildFuseIndex(merged.slice(0, MAX_OFFLINE_INVENTORY_ITEMS));
+    })().catch(() => {
       // The next full sync remains responsible for recovering an unreadable cache.
     });
     return () => {
@@ -516,41 +669,54 @@ export default function SearchScreen() {
       syncRetryTimerRef.current = null;
     }
     ifMounted(() => setSyncError(false));
+    ifMounted(() => setSyncCapacityExceeded(false));
     ifMounted(() => setSyncRetryPending(false));
     let success = false;
     try {
-      const allItems = await fetchInventoryPages(
-        async (page, pageSize) => {
-          const data: { items: Array<InventoryItem>; total: number } = await retryAsync(async () => {
+      let syncTotal: number | null = null;
+      const fetchPage =
+        async (page: number, pageSize: number) => {
+          const data = await retryAsync(async () => {
             if (controller.signal.aborted) {
               throw controller.signal.reason ?? new DOMException("The operation was aborted.", "AbortError");
             }
-            const res = await fetchWithAuth(`${API_BASE}/inventory?page=${page}&limit=${pageSize}`, {
-              signal: controller.signal,
-            });
-            if (!res.ok) throw new Error(`Sync failed: ${res.status}`);
-            return res.json();
+            return fetchInventoryPageWithDeadline<InventoryItem>(
+              `${API_BASE}/inventory?page=${page}&limit=${pageSize}${syncTotal === null ? "" : `&total=${syncTotal}`}`,
+              controller.signal,
+            );
           }, { signal: controller.signal });
           if (!Array.isArray(data?.items)) throw new Error("Sync failed: unexpected response shape");
+          if (syncTotal === null) syncTotal = data.total;
           return data;
-        },
-        500,
-        (loaded, total) => ifMounted(() => setSyncProgress({ loaded, total })),
-      );
+        };
+      const allItems = Platform.OS === "web"
+        ? await fetchInventoryPages(fetchPage, 500, (loaded, total) => ifMounted(() => setSyncProgress({ loaded, total })))
+        : null;
+      if (Platform.OS !== "web") {
+        await syncOfflineInventory(fetchPage, controller.signal, (loaded, total) => ifMounted(() => setSyncProgress({ loaded, total })));
+      }
       if (controller.signal.aborted || !isMountedRef.current) return false;
-      buildFuseIndex(allItems);
+      if (allItems) buildFuseIndex(allItems);
+      else ifMounted(() => { offlineSnapshotInfo().then(info => { if (isMountedRef.current && info) setCachedCount(info.count); }); });
 
       // Prune cached search results whose items were deleted server-side.
       // The full sync gives us the authoritative item set; any cached entry
       // referencing an id no longer present is stale and must be removed so
       // offline searches never surface deleted inventory.
-      const liveIds = new Set(allItems.map(item => item.id));
+      const cache = await loadQueryCache();
+      const liveIds = allItems ? new Set(allItems.map(item => item.id)) : null;
+      const present = new Map<number, boolean>();
+      if (!allItems) {
+        for (const id of new Set(Object.values(cache).flatMap(entry => entry.results.map(result => result.item.id)))) {
+          present.set(id, await hasOfflineItem(id));
+        }
+      }
       await updateQueryCache(cache => {
         if (controller.signal.aborted || !isMountedRef.current) return cache;
         let dirty = false;
         const pruned: QueryCache<SearchResult> = {};
         for (const [key, entry] of Object.entries(cache)) {
-          const kept = entry.results.filter(r => liveIds.has(r.item.id));
+          const kept = entry.results.filter(r => liveIds ? liveIds.has(r.item.id) : present.get(r.item.id));
           if (kept.length !== entry.results.length) dirty = true;
           if (kept.length > 0) {
             pruned[key] = { ...entry, results: kept };
@@ -574,15 +740,21 @@ export default function SearchScreen() {
           // replaceBarcodeCacheWithServerItems writes both the item list and the
           // sync timestamp in one call, and prunes any ghost entries for items
           // that were deleted server-side since the last sync.
-          await replaceBarcodeCacheWithServerItems(allItems);
+           // The native disk snapshot was published above. The legacy
+           // AsyncStorage envelope is not a second source of truth.
         }
         // Always update in-memory state so any active offline warning clears.
         ifMounted(() => setFuseSyncedAt(syncedAt));
       }
       success = true;
-    } catch {
+    } catch (error) {
       if (controller.signal.aborted || !isMountedRef.current) return false;
+      const exceeded = (error as Error)?.name === "InventoryCacheLimitError";
+      ifMounted(() => setSyncCapacityExceeded(exceeded));
       ifMounted(() => setSyncError(true));
+      // An oversized catalog is not transient. Keep the previous complete
+      // offline snapshot and wait for manual refresh or a smaller catalog.
+      if (exceeded) return false;
       // Schedule an automatic retry with exponential backoff (30 s → doubles → 5 min cap)
       const delay = Math.min(
         SYNC_RETRY_INITIAL_MS * Math.pow(2, syncRetryAttemptRef.current),
@@ -593,16 +765,42 @@ export default function SearchScreen() {
         setSyncRetryPending(true);
         syncRetryTimerRef.current = setTimeout(() => {
           syncRetryTimerRef.current = null;
-          if (isMountedRef.current) syncAllInventory();
+          if (isMountedRef.current) void syncAllInventoryRef.current();
         }, delay);
       }
     } finally {
       ifMounted(() => setSyncProgress(null));
+      while (pendingAddedItemsRef.current.size > 0) {
+        const pendingItems = [...pendingAddedItemsRef.current.entries()];
+        const missingFromIndex = pendingItems
+          .filter(([id]) => !fuseItemsRef.current.some(item => item.id === id))
+          .map(([, item]) => item);
+        if (missingFromIndex.length > 0) {
+          const maxItems = Platform.OS === "web" ? Number.POSITIVE_INFINITY : MAX_OFFLINE_INVENTORY_ITEMS;
+          ifMounted(() => {
+            buildFuseIndex(appendMissingInventoryItems(fuseItemsRef.current, missingFromIndex, maxItems));
+          });
+        }
+        let persistenceFailed = false;
+        for (const [id, item] of pendingItems) {
+          try {
+            if (Platform.OS !== "web") await upsertOfflineItem(item);
+            if (pendingAddedItemsRef.current.get(id) === item) {
+              pendingAddedItemsRef.current.delete(id);
+            }
+          } catch (error) {
+            reportStorageError("Could not cache newly added inventory item after sync", error);
+            persistenceFailed = true;
+          }
+        }
+        if (persistenceFailed) break;
+      }
       isSyncingRef.current = false;
       if (syncControllerRef.current === controller) syncControllerRef.current = null;
     }
     return success;
   }, [buildFuseIndex]);
+  React.useLayoutEffect(() => { syncAllInventoryRef.current = syncAllInventory; }, [syncAllInventory]);
 
   // Cancel pending auto-retry timer on unmount to prevent state updates
   // after the component is destroyed (e.g. user logs out mid-countdown).
@@ -626,6 +824,7 @@ export default function SearchScreen() {
         pendingSearchTimerRef.current = null;
       }
       syncControllerRef.current?.abort();
+      searchControllerRef.current?.abort();
       syncControllerRef.current = null;
       isSyncingRef.current = false;
       aiSearchGenRef.current += 1;
@@ -634,25 +833,27 @@ export default function SearchScreen() {
 
   // Auto-clear the dismissed state whenever the sync error resolves so the
   // banner re-appears if a subsequent sync later fails again.
-  useEffect(() => {
-    if (!syncError) {
-      setSyncErrorDismissed(false);
-    }
-  }, [syncError]);
+  const [previousSyncError, setPreviousSyncError] = useState(syncError);
+  if (previousSyncError !== syncError) {
+    setPreviousSyncError(syncError);
+    if (!syncError) setSyncErrorDismissed(false);
+  }
 
   // F-068: fire a toast on the first occurrence of a sync failure; reset the
   // guard when the error clears so a subsequent failure fires again.
   useEffect(() => {
     if (syncError && !errorToastFiredRef.current.syncFailure) {
       errorToastFiredRef.current.syncFailure = true;
-      showToast("Background sync failed — offline data may be stale", "error");
+      showToast(syncCapacityExceeded
+          ? "Offline storage budget exceeded — previous snapshot is still available"
+        : "Background sync failed — offline data may be stale", "error");
     }
     if (!syncError) {
       errorToastFiredRef.current.syncFailure = false;
     }
   // showToast is a stable useCallback ([] deps) from AppContext — safe to omit
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [syncError]);
+  }, [syncError, syncCapacityExceeded]);
 
   // F-068: fire a toast on the first occurrence of an offline-fallback event.
   useEffect(() => {
@@ -692,7 +893,28 @@ export default function SearchScreen() {
   // immediately for offline capability, then replaced in background with the
   // authoritative server list — which prunes items deleted since the last sync.
   useEffect(() => {
-    AsyncStorage.getItem(FUSE_CACHE_KEY)
+    (async () => {
+      if (Platform.OS !== "web") {
+        const info = await offlineSnapshotInfo();
+        if (info) {
+          if (!isMountedRef.current) return;
+          setCachedCount(info.count);
+          setFuseSyncedAt(info.syncedAt);
+          if (Date.now() - info.syncedAt > FUSE_SYNC_MAX_AGE_MS) syncAllInventory();
+          return;
+        }
+        // Keep an existing bounded legacy cache searchable during the first
+        // disk migration, without running a second full sync in parallel.
+        const legacyRaw = await AsyncStorage.getItem(FUSE_CACHE_KEY);
+        if (!isMountedRef.current) return;
+        const legacyItems = legacyRaw ? parseFuseCacheItems(legacyRaw) : null;
+        if (legacyItems?.length && legacyItems.length <= MAX_OFFLINE_INVENTORY_ITEMS) {
+          buildFuseIndex(legacyItems);
+        }
+        syncAllInventory();
+        return;
+      }
+      return AsyncStorage.getItem(FUSE_CACHE_KEY)
       .then(raw => {
         if (!isMountedRef.current) return;
         if (!raw) {
@@ -710,7 +932,13 @@ export default function SearchScreen() {
           syncAllInventory();
           return;
         }
-        buildFuseIndex(items);
+        if (Platform.OS === "web" || items.length <= MAX_OFFLINE_INVENTORY_ITEMS) {
+          buildFuseIndex(items);
+        } else {
+          setSyncCapacityExceeded(true);
+          setSyncError(true);
+          return;
+        }
 
         // Check cache age: if older than FUSE_SYNC_MAX_AGE_MS (or timestamp
         // missing because the cache predates timestamp tracking), kick off a
@@ -733,13 +961,11 @@ export default function SearchScreen() {
         console.error('[index] load fuse cache', err);
         syncAllInventory();
       });
+    })().catch(err => {
+      reportStorageError("Could not read offline inventory", err);
+      if (isMountedRef.current) syncAllInventory();
+    });
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
-  // Load search and viewed-part history from AsyncStorage on mount.
-  useEffect(() => {
-    loadQueryHistory().then(setQueryHistory).catch(() => {});
-    loadViewedHistory().then(setViewedHistory).catch(() => {});
   }, []);
 
   const runFuseSearch = useCallback((kw: string): Array<SearchResult> => {
@@ -756,33 +982,40 @@ export default function SearchScreen() {
   }, []);
 
   // Shared offline fallback — used by onError and the slow-connection timeout
-  const runOfflineFallback = useCallback(() => {
-    const f = filtersRef.current;
-    const queryKey = buildQueryKey(f);
+  const runOfflineFallback = useCallback((request: SearchRequest) => {
+    const f = request.filters;
+    const queryKey = buildQueryKey(f, request.categorySlug);
     const kw = [f.keywords, f.catalog, f.vendor, f.category, f.voltage, f.amperage]
       .filter(Boolean).join(" ");
     // Serialise through the shared write lock so a concurrent onSuccess write
     // cannot clobber the pruned snapshot we're about to read.
     const next = _queryCacheWriteLock.then(async () => {
-      if (!isMountedRef.current) return;
+      if (!isCurrentSearch(request)) return;
       const cache = await loadQueryCache();
-      if (!isMountedRef.current) return;
+      if (!isCurrentSearch(request)) return;
       const pruned = pruneExpired(cache);
       if (Object.keys(pruned).length !== Object.keys(cache).length) {
-        if (!isMountedRef.current) return;
+        if (!isCurrentSearch(request)) return;
         await saveQueryCache(pruned);
       }
+      const disk = Platform.OS !== "web" ? await offlineSnapshotInfo() : null;
       const result = resolveOfflineFallback({
         queryKey,
-        cache: pruned,
+        cache: disk ? {} : pruned,
         fuseSearch: runFuseSearch,
         keywords: kw,
       });
-      if (!isMountedRef.current) return;
+      if (disk) {
+        result.results = (await searchOfflineInventory(kw)).map(item => ({
+          item, confidence: 0.7, matchReason: "offline indexed match", seriesLabel: null, variants: [],
+        }));
+      }
+      if (!isCurrentSearch(request)) return;
       offlineCacheRef.current = {
         type: result.cacheType,
         timestamp: result.cacheType === 'exact' ? (pruned[queryKey]?.timestamp ?? null) : null,
       };
+      setOfflineCache(offlineCacheRef.current);
       setIsOffline(true);
       // On web the Fuse index is never persisted to disk, so it is null on
       // first load before any successful search.  When offline + fuse path +
@@ -800,7 +1033,7 @@ export default function SearchScreen() {
     next.catch(err => {
       if (isMountedRef.current) reportStorageError("Could not run offline fallback", err);
     });
-  }, [runFuseSearch]);
+  }, [isCurrentSearch, runFuseSearch]);
 
   // Fire a non-blocking translate-query request and update AI state when it
   // resolves. Uses the generation counter to discard stale (superseded) responses.
@@ -818,75 +1051,12 @@ export default function SearchScreen() {
 
   const searchMutation = useSearchInventory({
     mutation: {
-      onSuccess: (data) => {
-        if (!isMountedRef.current) return;
-        if (searchAbortedRef.current) return; // timed out — discard late response
-        if (searchTimeoutRef.current) { clearTimeout(searchTimeoutRef.current); searchTimeoutRef.current = null; }
-        queryClient.setQueryData(SEARCH_RESULTS_QUERY_KEY, data);
-        setIsOffline(false);
-        setOfflineResults(null);
-        setDimensionCounts(data.dimensionCounts as Record<string, Record<string, number>> | undefined);
-
-        // Show the "similar size" suggestion banner when the search returned
-        // zero results and at least one dimension filter was active.
-        const f = filtersRef.current;
-        const hasDimFilters =
-          f.minLength.trim() !== "" || f.maxLength.trim() !== "" ||
-          f.minWidth.trim() !== "" || f.maxWidth.trim() !== "" ||
-          f.minHeight.trim() !== "" || f.maxHeight.trim() !== "" ||
-          f.minDiameter.trim() !== "" || f.maxDiameter.trim() !== "";
-        const zeroResults = (data.results?.length ?? 0) === 0 && (data.sizeUnknownResults?.length ?? 0) === 0;
-        setShowSimilarSizeBanner(zeroResults && hasDimFilters);
-
-        // When search returns zero results and a keyword query exists, fire the
-        // zero-results AI enrichment. Dimension-only searches are excluded because
-        // the AI can't meaningfully identify a part from bounds alone.
-        if (zeroResults && !hasDimFilters) {
-          const kw = filtersRef.current.keywords.trim() || filtersRef.current.catalog.trim();
-          if (kw) {
-            setAIZeroResults({ loading: true, partName: "", partSpecs: [], catalogNumbers: [], substitutes: [], error: null });
-            translateQuery(kw, true, aiSearchGenRef.current);
-          }
-        }
-
-        // Cache all returned items for offline Fuse use
-        if (data.results?.length) {
-          const newItems = data.results.map(r => r.item);
-          // Merge into existing cache — deduplicate by id
-          const merged = [...fuseItemsRef.current];
-          for (const item of newItems) {
-            const idx = merged.findIndex(m => m.id === item.id);
-            if (idx >= 0) merged[idx] = item;
-            else merged.push(item);
-          }
-          buildFuseIndex(merged);
-          if (Platform.OS !== "web") {
-            AsyncStorage.setItem(
-              FUSE_CACHE_KEY,
-              JSON.stringify({ items: merged, syncedAt: fuseSyncedAtRef.current }),
-            ).catch(err => {
-              reportStorageError("Could not save offline inventory cache", err);
-            });
-          }
-        }
-
-        // Cache results keyed by query (with TTL pruning).
-        // Serialised through the shared write lock to prevent a concurrent
-        // runOfflineFallback from overwriting a stale snapshot.
-        const queryKey = buildQueryKey(filtersRef.current);
-        updateQueryCache(cache => {
-          if (!isMountedRef.current) return cache;
-          const pruned = pruneExpired(cache);
-          pruned[queryKey] = { timestamp: Date.now(), results: data.results ?? [] };
-          return pruned;
-        }).catch(err => {
-          if (isMountedRef.current) reportStorageError("Could not save query cache after search", err);
+      mutationFn: ({ data }) => {
+        const controller = searchControllersRef.current.get(data);
+        if (!controller) throw new Error("Search request has no cancellation controller");
+        return searchInventory(data, { signal: controller.signal }).finally(() => {
+          searchControllersRef.current.delete(data);
         });
-      },
-      onError: () => {
-        if (!isMountedRef.current) return;
-        if (searchTimeoutRef.current) { clearTimeout(searchTimeoutRef.current); searchTimeoutRef.current = null; }
-        if (!searchAbortedRef.current) runOfflineFallback(); // timeout already ran fallback — skip
       },
     },
   });
@@ -894,7 +1064,130 @@ export default function SearchScreen() {
   const resetSearch = searchMutation.reset;
   // Keep the ref pointing at the latest mutation so the logout handler can
   // reset it without capturing a stale closure.
-  searchMutationRef.current = searchMutation;
+  React.useLayoutEffect(() => { searchMutationRef.current = searchMutation; }, [searchMutation]);
+
+  const persistSearchFuseItems = useCallback((items: Array<InventoryItem>, request: SearchRequest) => {
+    if (Platform.OS === "web") return;
+    if (fuseSyncedAtRef.current !== null) return;
+    const next = _fuseCacheWriteLock.then(async () => {
+      if (!isCurrentSearch(request)) return;
+      await AsyncStorage.setItem(
+        FUSE_CACHE_KEY,
+        JSON.stringify({ items, syncedAt: fuseSyncedAtRef.current }),
+      );
+    });
+    _fuseCacheWriteLock = next.catch(() => {});
+    next.catch(err => {
+      if (isCurrentSearch(request)) reportStorageError("Could not save offline inventory cache", err);
+    });
+  }, [isCurrentSearch]);
+
+  const publishSearchSuccess = useCallback((data: SearchInventoryResponse, request: SearchRequest) => {
+    if (!isCurrentSearch(request) || searchAbortedGenerationRef.current === request.generation) return;
+    const reconciledData = reconcileSearchResponseWithSavedItemEdits(
+      data,
+      request.savedItemEditRevision,
+    );
+    if (searchTimeoutRef.current) {
+      clearTimeout(searchTimeoutRef.current);
+      searchTimeoutRef.current = null;
+    }
+    queryClient.setQueryData(SEARCH_RESULTS_QUERY_KEY, reconciledData);
+    setIsOffline(false);
+    setOfflineResults(null);
+    setDimensionCounts(reconciledData.dimensionCounts as Record<string, Record<string, number>> | undefined);
+
+    const f = request.filters;
+    const hasDimFilters =
+      f.minLength.trim() !== "" || f.maxLength.trim() !== "" ||
+      f.minWidth.trim() !== "" || f.maxWidth.trim() !== "" ||
+      f.minHeight.trim() !== "" || f.maxHeight.trim() !== "" ||
+      f.minDiameter.trim() !== "" || f.maxDiameter.trim() !== "";
+    const zeroResults = (reconciledData.results?.length ?? 0) === 0 && (reconciledData.sizeUnknownResults?.length ?? 0) === 0;
+    setShowSimilarSizeBanner(zeroResults && hasDimFilters);
+
+    if (zeroResults && !hasDimFilters) {
+      const kw = f.keywords.trim() || f.catalog.trim();
+      if (kw) {
+        setAIZeroResults({ loading: true, partName: "", partSpecs: [], catalogNumbers: [], substitutes: [], error: null });
+        translateQuery(kw, true, request.aiGeneration);
+      }
+    }
+
+    if (reconciledData.results?.length) {
+      const newItems = reconciledData.results.map(r => r.item);
+      if (Platform.OS !== "web") {
+        for (const item of newItems) upsertOfflineItem(item).catch(err => reportStorageError("Could not update offline item", err));
+      }
+      if (Platform.OS !== "web" && fuseSyncedAtRef.current !== null) {
+        // A full native snapshot has its own disk index; don't build a second
+        // memory copy while handling individual remote searches.
+      } else {
+      const merged = [...fuseItemsRef.current];
+      for (const item of newItems) {
+        const idx = merged.findIndex(m => m.id === item.id);
+        if (idx >= 0) merged[idx] = item;
+        else if (Platform.OS === "web" || merged.length < MAX_OFFLINE_INVENTORY_ITEMS) merged.push(item);
+      }
+      const bounded = Platform.OS === "web" ? merged : merged.slice(0, MAX_OFFLINE_INVENTORY_ITEMS);
+      buildFuseIndex(bounded);
+      persistSearchFuseItems(bounded, request);
+      }
+    }
+
+    const queryKey = buildQueryKey(f, request.categorySlug);
+    updateQueryCache(cache => {
+      if (!isCurrentSearch(request)) return cache;
+      const pruned = pruneExpired(cache);
+      pruned[queryKey] = { timestamp: Date.now(), results: reconciledData.results ?? [] };
+      return pruned;
+    }).catch(err => {
+      if (isCurrentSearch(request)) reportStorageError("Could not save query cache after search", err);
+    });
+  }, [buildFuseIndex, isCurrentSearch, persistSearchFuseItems, queryClient, translateQuery]);
+
+  const submitSearch = useCallback((
+    searchFilters: FilterValues,
+    categorySlug: string | null,
+    requestOverride?: SearchRequest,
+  ) => {
+    const request = requestOverride ?? beginSearch(searchFilters, categorySlug);
+    const body = buildSearchBody(searchFilters, categorySlug);
+    searchControllerRef.current?.abort();
+    const controller = new AbortController();
+    searchControllerRef.current = controller;
+    searchControllersRef.current.set(body, controller);
+    searchAbortedRef.current = false;
+    mutateSearch(
+      { data: body },
+      {
+        onSuccess: (data) => publishSearchSuccess(data, request),
+        onError: () => {
+          if (!isCurrentSearch(request) || searchAbortedGenerationRef.current === request.generation) return;
+          if (searchTimeoutRef.current) {
+            clearTimeout(searchTimeoutRef.current);
+            searchTimeoutRef.current = null;
+          }
+          runOfflineFallback(request);
+        },
+      },
+    );
+    searchTimeoutRef.current = setTimeout(() => {
+      searchTimeoutRef.current = null;
+      if (!isCurrentSearch(request)) return;
+      searchAbortedRef.current = true;
+      searchAbortedGenerationRef.current = request.generation;
+      controller.abort();
+      resetSearch();
+      setSearchTimedOut(true);
+      if (!errorToastFiredRef.current.searchTimeout) {
+        errorToastFiredRef.current.searchTimeout = true;
+        showToast("Search timed out — showing cached results", "info");
+      }
+      runOfflineFallback(request);
+    }, SEARCH_TIMEOUT_MS);
+  }, [beginSearch, isCurrentSearch, mutateSearch, publishSearchSuccess, resetSearch, runOfflineFallback, showToast]);
+  React.useLayoutEffect(() => { searchSubmitRef.current = submitSearch; }, [submitSearch]);
 
   // Consume a pending inventory search set by cross-tab navigation (e.g.
   // "View in Inventory" after adding a part from the catalog review screen).
@@ -917,8 +1210,7 @@ export default function SearchScreen() {
     pendingSearchTimerRef.current = setTimeout(() => {
       pendingSearchTimerRef.current = null;
       if (!isMountedRef.current) return;
-      const body = buildSearchBody(merged, null);
-      mutateSearch({ data: body });
+      searchSubmitRef.current?.(merged, null);
     }, 0);
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pendingInventorySearch]));
@@ -945,19 +1237,17 @@ export default function SearchScreen() {
     pendingSearchTimerRef.current = setTimeout(() => {
       pendingSearchTimerRef.current = null;
       if (!isMountedRef.current) return;
-      const body = buildSearchBody(merged, activeCategorySlugRef.current);
-      mutateSearch({ data: body });
+      searchSubmitRef.current?.(merged, activeCategorySlugRef.current);
     }, 0);
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pendingMeasureSearch]));
 
   const handleChange = useCallback((key: keyof FilterValues, value: string | number | boolean) => {
+    filtersRef.current = { ...filtersRef.current, [key]: value };
     setFilters(f => ({ ...f, [key]: value }));
     // Any manual filter edit dismisses the "similar size" suggestion banner
     setShowSimilarSizeBanner(false);
   }, []);
-
-  const SEARCH_TIMEOUT_MS = 8000;
 
   const handleSearch = useCallback(async () => {
     // Guard: do not fire a search when there is nothing to search for.
@@ -977,6 +1267,7 @@ export default function SearchScreen() {
       flt.textNumbers.trim() !== "" || hasSizeInput ||
       activeCategorySlugRef.current != null;
     if (!hasAnyInput) return;
+    const request = beginSearch(flt, activeCategorySlugRef.current);
 
     // Check connectivity before firing the network request. When the device
     // is definitely offline we skip the mutation and the 8-second wait
@@ -990,7 +1281,7 @@ export default function SearchScreen() {
       // If NetInfo itself fails, assume connected and let the normal
       // timeout + error-handler path deal with it.
     }
-    if (!isMountedRef.current) return;
+    if (!isMountedRef.current || !isCurrentSearch(request)) return;
 
     setSearchTimedOut(false); // F-039: clear stale timeout banner on new search
     errorToastFiredRef.current.searchTimeout = false; // allow toast to fire again
@@ -1006,44 +1297,57 @@ export default function SearchScreen() {
     if (searchTimeoutRef.current) clearTimeout(searchTimeoutRef.current);
 
     if (!isCurrentlyConnected) {
-      runOfflineFallback();
+      runOfflineFallback(request);
       return;
     }
 
     // Fire NL translation non-blocking in parallel with the primary search.
     // Only when a keyword/catalog query is present (not dimension-only searches).
-    const _aiGen = ++aiSearchGenRef.current;
     const _aiQuery = flt.keywords.trim() || flt.catalog.trim();
-    if (_aiQuery) translateQuery(_aiQuery, false, _aiGen);
-    const body = buildSearchBody(filtersRef.current, activeCategorySlugRef.current);
-    mutateSearch({ data: body });
+    if (_aiQuery) translateQuery(_aiQuery, false, request.aiGeneration);
     // Record the keyword query in history (non-blocking)
     const _kw = flt.keywords.trim();
     if (_kw) {
-      appendQueryHistory(_kw).then(() => {
-        loadQueryHistory().then(history => {
-          if (isMountedRef.current) setQueryHistory(history);
-        }).catch(() => {});
-      }).catch(() => {});
+      recordQuery(_kw).catch((err) => {
+        console.warn("[Search] Could not save query history:", err);
+      });
     }
-    // Fall back to offline if API hasn't responded within the timeout
-    searchTimeoutRef.current = setTimeout(() => {
-      searchTimeoutRef.current = null;
-      if (!isMountedRef.current) return;
-      searchAbortedRef.current = true; // onSuccess will discard any late response
-      resetSearch();                   // clear the loading spinner
-      // F-039: show a visible banner so stale data is never silently presented
-      setSearchTimedOut(true);
-      // F-068: fire a toast on the first timeout per search
-      if (!errorToastFiredRef.current.searchTimeout) {
-        errorToastFiredRef.current.searchTimeout = true;
-        showToast("Search timed out — showing cached results", "info");
-      }
-      runOfflineFallback();
-    }, SEARCH_TIMEOUT_MS);
-  }, [mutateSearch, queryClient, resetSearch, runOfflineFallback, setPinnedParts, showToast, translateQuery]);
+    submitSearch(request.filters, request.categorySlug, request);
+  }, [beginSearch, isCurrentSearch, queryClient, recordQuery, runOfflineFallback, setPinnedParts, submitSearch, translateQuery]);
+
+  const handleSaveFilter = useCallback((name: string) => (
+    saveSavedFilter(name, filtersRef.current)
+  ), [saveSavedFilter]);
+
+  const handleApplySavedFilter = useCallback((preset: { filters: FilterValues }) => {
+    const restored = { ...preset.filters };
+    filtersRef.current = restored;
+    setFilters(restored);
+    activeCategorySlugRef.current = null;
+    setActiveCategorySlug(null);
+    setActiveCategoryLabel(null);
+    setShowSimilarSizeBanner(false);
+    setShowAdvancedFilters(false);
+    handleSearch();
+  }, [handleSearch]);
+
+  const handleDeleteSavedFilter = useCallback((id: string) => (
+    removeSavedFilter(id)
+  ), [removeSavedFilter]);
+
+  const handleLowerConfidenceSearch = useCallback(() => {
+    const lower = Math.max(0, filtersRef.current.confidenceThreshold - 20);
+    handleChange("confidenceThreshold", lower);
+    // Update the ref immediately so handleSearch reads the new threshold.
+    filtersRef.current = { ...filtersRef.current, confidenceThreshold: lower };
+    handleSearch();
+  }, [handleChange, handleSearch]);
 
   const handleClear = useCallback(() => {
+    searchControllerRef.current?.abort();
+    searchControllerRef.current = null;
+    searchGenerationRef.current += 1;
+    searchRequestRef.current = null;
     if (searchTimeoutRef.current) { clearTimeout(searchTimeoutRef.current); searchTimeoutRef.current = null; }
     searchAbortedRef.current = false;
     setSearchTimedOut(false); // F-039
@@ -1053,6 +1357,7 @@ export default function SearchScreen() {
     activeCategorySlugRef.current = null;
     setFilters({ ...DEFAULT_FILTERS, confidenceThreshold: settingsRef.current.defaultConfidenceThreshold });
     resetSearch();
+    queryClient.removeQueries({ queryKey: SEARCH_RESULTS_QUERY_KEY, exact: true });
     setOfflineResults(null);
     setIsOffline(false);
     setOfflineWebError(null);
@@ -1064,7 +1369,7 @@ export default function SearchScreen() {
     setAITranslationDismissed(false);
     setAIZeroResults(null);
     aiSearchGenRef.current += 1;
-  }, [resetSearch, setPinnedParts]);
+  }, [queryClient, resetSearch, setPinnedParts]);
 
   // Keep handleClearRef pointing at the latest closure so the tab-press
   // subscription effect (mounted once) never calls a stale version.
@@ -1101,6 +1406,7 @@ export default function SearchScreen() {
       minDiameter: f.minDiameter.trim() !== "" ? expand(f.minDiameter, lo) : f.minDiameter,
       maxDiameter: f.maxDiameter.trim() !== "" ? expand(f.maxDiameter, hi) : f.maxDiameter,
     };
+    const request = beginSearch(expanded, activeCategorySlugRef.current);
 
     // Check connectivity before firing the network request. When the device
     // is definitely offline we skip the mutation and the 8-second wait
@@ -1122,7 +1428,6 @@ export default function SearchScreen() {
     setOfflineResults(null);
     setIsOffline(false);
     setAIZeroResults(null);
-    aiSearchGenRef.current += 1;
     searchAbortedRef.current = false;
     queryClient.setQueryData(SEARCH_RESULTS_QUERY_KEY, undefined);
     if (searchTimeoutRef.current) clearTimeout(searchTimeoutRef.current);
@@ -1136,33 +1441,19 @@ export default function SearchScreen() {
       // above only updates after the next render. Sync the ref now so the offline
       // fallback uses the widened tolerance bounds, not the stale pre-expanded ones.
       filtersRef.current = expanded;
-      runOfflineFallback();
+      runOfflineFallback(request);
       return;
     }
 
-    const body = buildSearchBody(expanded, activeCategorySlugRef.current);
-    mutateSearch({ data: body });
-    searchTimeoutRef.current = setTimeout(() => {
-      searchTimeoutRef.current = null;
-      if (!isMountedRef.current) return;
-      searchAbortedRef.current = true;
-      resetSearch();
-      // F-039: show banner so stale data is never silently presented
-      setSearchTimedOut(true);
-      // F-068: toast on first timeout per search
-      if (!errorToastFiredRef.current.searchTimeout) {
-        errorToastFiredRef.current.searchTimeout = true;
-        showToast("Search timed out — showing cached results", "info");
-      }
-      runOfflineFallback();
-    }, SEARCH_TIMEOUT_MS);
-  }, [mutateSearch, queryClient, resetSearch, runOfflineFallback, setPinnedParts, showToast, similarSizeTolerance]);
+    submitSearch(expanded, request.categorySlug, request);
+  }, [beginSearch, queryClient, runOfflineFallback, setPinnedParts, similarSizeTolerance, submitSearch]);
 
   const handleCategorySelect = useCallback(async (slug: string, label: string) => {
     setMode("search");
     setActiveCategorySlug(slug);
     setActiveCategoryLabel(label);
     activeCategorySlugRef.current = slug;
+    const request = beginSearch(filtersRef.current, slug);
 
     // Check connectivity before firing the network request. When the device
     // is definitely offline we skip the mutation and the 8-second wait
@@ -1175,7 +1466,7 @@ export default function SearchScreen() {
       // If NetInfo itself fails, assume connected and let the normal
       // timeout + error-handler path deal with it.
     }
-    if (!isMountedRef.current) return;
+    if (!isMountedRef.current || !isCurrentSearch(request)) return;
 
     setSearchTimedOut(false); // F-039
     setPinnedParts([]);
@@ -1184,7 +1475,6 @@ export default function SearchScreen() {
     setAITranslation(null);
     setAITranslationDismissed(false);
     setAIZeroResults(null);
-    aiSearchGenRef.current += 1;
     searchAbortedRef.current = false;
     queryClient.setQueryData(SEARCH_RESULTS_QUERY_KEY, undefined);
     if (searchTimeoutRef.current) clearTimeout(searchTimeoutRef.current);
@@ -1194,28 +1484,13 @@ export default function SearchScreen() {
     }
 
     if (!isCurrentlyConnected) {
-      runOfflineFallback();
+      runOfflineFallback(request);
       return;
     }
 
-    const body = buildSearchBody(filtersRef.current, slug);
-    mutateSearch({ data: body });
-    searchTimeoutRef.current = setTimeout(() => {
-      searchTimeoutRef.current = null;
-      if (!isMountedRef.current) return;
-      searchAbortedRef.current = true;
-      resetSearch();
-      // F-039: show banner so stale data is never silently presented
-      setSearchTimedOut(true);
-      // F-068: toast on first timeout per search
-      if (!errorToastFiredRef.current.searchTimeout) {
-        errorToastFiredRef.current.searchTimeout = true;
-        showToast("Search timed out — showing cached results", "info");
-      }
-      runOfflineFallback();
-    }, SEARCH_TIMEOUT_MS);
+    submitSearch(request.filters, request.categorySlug, request);
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [mutateSearch, queryClient, resetSearch, runOfflineFallback, setPinnedParts, showToast]);
+  }, [beginSearch, isCurrentSearch, queryClient, runOfflineFallback, setPinnedParts, submitSearch]);
 
 
   const handleMeasureConfirm = useCallback(async (dims: PartDimensions) => {
@@ -1236,20 +1511,22 @@ export default function SearchScreen() {
         it.id === item.id ? { ...it, dimensions: dims } : it,
       );
       buildFuseIndex(updated);
-      if (Platform.OS !== "web") {
-        AsyncStorage.setItem(
-          FUSE_CACHE_KEY,
-          JSON.stringify({ items: updated, syncedAt: fuseSyncedAtRef.current }),
-        ).catch(err => {
-          reportStorageError("Could not save offline inventory cache", err);
-        });
+      const cacheResult = await invalidateAllCachesAfterSave({
+        queryClient,
+        asyncStorage: AsyncStorage,
+        itemId: item.id,
+        updatedItem: { ...item, dimensions: dims },
+      });
+      if (!cacheResult.ok) {
+        showToast(INVENTORY_REFRESH_WARNING, "error");
+      } else {
+        showToast("Dimensions saved.");
       }
-      showToast("Dimensions saved.");
     } catch {
       if (!isMountedRef.current) return;
       showToast("Could not save dimensions — please try again.");
     }
-  }, [measureItem, adminToken, buildFuseIndex, showToast]);
+  }, [measureItem, adminToken, buildFuseIndex, queryClient, showToast]);
 
   // Stable per-item re-enrich callback. adminToken is captured; a new function
   // is only allocated when the token changes (e.g. after login/logout).
@@ -1272,6 +1549,7 @@ export default function SearchScreen() {
     [isOffline, searchData],
   );
   const belowThreshold = searchData?.belowThreshold ?? 0;
+  const activeFilterCount = getActiveFilterCount(filters);
   const hasResults = searchData !== undefined || (isOffline && offlineResults !== null);
 
   // True when the user has entered at least one dimension bound.
@@ -1317,8 +1595,23 @@ export default function SearchScreen() {
         ]
       : []),
   ], [results, sizeUnknownResults]);
+  const translationHint = useMemo(() => aiTranslation && !aiTranslationDismissed ? (
+    <SearchedAsRow
+      terms={aiTranslation.terms}
+      interpretation={aiTranslation.interpretation}
+      onDismiss={() => setAITranslationDismissed(true)}
+      onAddNewPart={isAdmin && !isMobileLayout
+        ? () => router.navigate({
+          pathname: "/(tabs)/upload",
+          params: { adminAction: "add-part" },
+        })
+        : undefined}
+    />
+  ) : null, [aiTranslation, aiTranslationDismissed, isAdmin, isMobileLayout]);
   const searchListHeader = useMemo(() => (
     <View>
+      {/* Web hints scroll with results rather than consuming their remaining height. */}
+      {Platform.OS === "web" ? translationHint : null}
       {/* Results header */}
       {hasResults ? (
         <View>
@@ -1327,38 +1620,42 @@ export default function SearchScreen() {
               {results.length + sizeUnknownResults.length} {isOffline ? "offline" : ""} match{results.length + sizeUnknownResults.length !== 1 ? "es" : ""} found
             </Text>
             {/* F-068: stale-age label when inventory is older than 24 hours */}
-            {fuseSyncedAt != null && Date.now() - fuseSyncedAt > FUSE_SOFT_STALE_MS ? (
+            {fuseSyncedAt != null && now - fuseSyncedAt > FUSE_SOFT_STALE_MS ? (
               <View style={[styles.staleAgeChip, { backgroundColor: colors.muted }]}>
                 <Feather name="clock" size={10} color={colors.mutedForeground} />
                 <Text style={[styles.staleAgeChipText, { color: colors.mutedForeground }]}>
-                  {`${Math.floor((Date.now() - fuseSyncedAt) / 3_600_000)}h old`}
+                  {`${Math.floor((now - fuseSyncedAt) / 3_600_000)}h old`}
                 </Text>
               </View>
             ) : null}
-            <Pressable
-              onPress={handleClear}
-              style={[styles.secondaryBtn, styles.newSearchBtn, { borderColor: colors.border }]}
-              accessibilityLabel="Start a new search"
-              accessibilityRole="button"
-            >
-              <Text style={[styles.newSearchText, { color: colors.primary }]}>New Search</Text>
-            </Pressable>
+            {isMobileLayout ? (
+              <AdvancedFiltersTrigger
+                activeCount={activeFilterCount}
+                colors={colors}
+                expanded={showAdvancedFilters}
+                onPress={() => setShowAdvancedFilters(true)}
+              />
+            ) : (
+              <Pressable
+                onPress={handleClear}
+                style={[styles.secondaryBtn, styles.newSearchBtn, { borderColor: colors.border }]}
+                accessibilityLabel="Start a new search"
+                accessibilityRole="button"
+              >
+                <Text style={[styles.newSearchText, { color: colors.primary }]}>New Search</Text>
+              </Pressable>
+            )}
           </View>
           {/* Actionable "more matches below threshold" banner */}
-          {!isOffline && belowThreshold > 0 && (
+          {!isMobileLayout && !isOffline && belowThreshold > 0 && (
             <Pressable
-              onPress={() => {
-                const lower = Math.max(0, filters.confidenceThreshold - 20);
-                handleChange("confidenceThreshold", lower);
-                // Update the ref immediately so handleSearch reads the new
-                // threshold — don't rely on React state + useEffect propagation.
-                filtersRef.current = { ...filtersRef.current, confidenceThreshold: lower };
-                handleSearch();
-              }}
+              onPress={handleLowerConfidenceSearch}
               style={[styles.belowThresholdBanner, {
                 backgroundColor: colors.warning + "18",
                 borderColor: colors.warning + "55",
               }]}
+              accessibilityLabel={`Search with a lower confidence threshold of ${Math.max(0, filters.confidenceThreshold - 20)} percent`}
+              accessibilityRole="button"
             >
               <Text style={[styles.belowThresholdBannerText, { color: colors.warning }]}>
                 {belowThreshold} more match{belowThreshold !== 1 ? "es" : ""} available at{" "}
@@ -1421,10 +1718,10 @@ export default function SearchScreen() {
         </View>
       ) : null}
       {isOffline && offlineResults !== null && offlineResults.length > 0 && (() => {
-        const srcTs = offlineCacheRef.current.type === 'exact'
-          ? offlineCacheRef.current.timestamp
+        const srcTs = offlineCache.type === 'exact'
+          ? offlineCache.timestamp
           : fuseSyncedAt;
-        if (srcTs != null && Date.now() - srcTs <= FUSE_SYNC_MAX_AGE_MS) return null;
+        if (srcTs != null && now - srcTs <= FUSE_SYNC_MAX_AGE_MS) return null;
         return (
           <View style={[styles.staleCacheNote, { backgroundColor: colors.warning + "15", borderColor: colors.warning + "44" }]}>
             <Text style={[styles.staleCacheNoteText, { color: colors.warning }]}>
@@ -1470,6 +1767,9 @@ export default function SearchScreen() {
                         setSimilarSizeTolerance(tol);
                         handleSimilarSizeSearch(tol);
                       }}
+                      accessibilityLabel={`Search within ${Math.round(tol * 100)} percent of this size`}
+                      accessibilityRole="button"
+                      accessibilityState={{ selected: active }}
                       style={[
                         styles.similarSizeToleranceChip,
                         active
@@ -1489,20 +1789,15 @@ export default function SearchScreen() {
               </View>
             </View>
           ) : null}
-          {belowThreshold > 0 ? (
+          {!isMobileLayout && belowThreshold > 0 ? (
             <Pressable
-              onPress={() => {
-                const lower = Math.max(0, filters.confidenceThreshold - 20);
-                handleChange("confidenceThreshold", lower);
-                // Update the ref immediately so handleSearch reads the new
-                // threshold — don't rely on React state + useEffect propagation.
-                filtersRef.current = { ...filtersRef.current, confidenceThreshold: lower };
-                handleSearch();
-              }}
+              onPress={handleLowerConfidenceSearch}
               style={[styles.lowerThresholdBtn, {
                 backgroundColor: colors.warning + "18",
                 borderColor: colors.warning + "55",
               }]}
+              accessibilityLabel={`Search with a lower confidence threshold of ${Math.max(0, filters.confidenceThreshold - 20)} percent`}
+              accessibilityRole="button"
             >
               <Text style={[styles.lowerThresholdBtnText, { color: colors.warning }]}>
                 {belowThreshold} match{belowThreshold !== 1 ? "es" : ""} at lower confidence —{"\n"}
@@ -1559,12 +1854,14 @@ export default function SearchScreen() {
                 }
               }}
               onClearQueries={() => {
-                clearQueryHistory().catch(() => {});
-                setQueryHistory([]);
+                clearQueries().catch((err) => {
+                  console.warn("[Search] Could not clear query history:", err);
+                });
               }}
               onClearViewed={() => {
-                clearViewedHistory().catch(() => {});
-                setViewedHistory([]);
+                clearViewed().catch((err) => {
+                  console.warn("[Search] Could not clear viewed history:", err);
+                });
               }}
             />
           )}
@@ -1586,14 +1883,10 @@ export default function SearchScreen() {
       ) : null}
     </View>
   ), [
-    colors.foreground,
-    colors.muted,
-    colors.mutedForeground,
-    colors.border,
-    colors.primary,
-    colors.warning,
-    colors.destructive,
-    colors.card,
+    now,
+    offlineCache.timestamp,
+    offlineCache.type,
+    colors,
     hasResults,
     results,
     sizeUnknownResults,
@@ -1602,6 +1895,11 @@ export default function SearchScreen() {
     handleClear,
     belowThreshold,
     filters.confidenceThreshold,
+    isMobileLayout,
+    activeFilterCount,
+    showAdvancedFilters,
+    handleLowerConfidenceSearch,
+    setShowAdvancedFilters,
     handleChange,
     handleSearch,
     searchMutation.isPending,
@@ -1617,7 +1915,16 @@ export default function SearchScreen() {
     textFontScale,
     queryHistory,
     viewedHistory,
+    clearQueries,
+    clearViewed,
+    translationHint,
   ]);
+
+  const closeSettingsModal = () => {
+    setShowLogoutModal(false);
+    setCacheClearedMsg(null);
+    setCacheAge(null);
+  };
 
   return (
     <SafeAreaView style={[styles.safeArea, { backgroundColor: colors.background }]}>
@@ -1638,11 +1945,11 @@ export default function SearchScreen() {
               <Pressable
                 onPress={() => syncAllInventory()}
                 style={[styles.statusBadge, { backgroundColor: colors.destructive + "18" }]}
-                accessibilityLabel={syncRetryPending ? "Sync failed, retrying in background" : "Sync failed, tap to retry"}
+                accessibilityLabel={syncCapacityExceeded ? "Offline inventory limit exceeded, tap to retry" : syncRetryPending ? "Sync failed, retrying in background" : "Sync failed, tap to retry"}
                 accessibilityRole="button"
               >
                 <Text style={[styles.statusBadgeText, { color: colors.destructive }]}>
-                  {syncRetryPending ? "⚠ Sync failed — retrying…" : "⚠ Sync failed — tap to retry"}
+                  {syncCapacityExceeded ? "⚠ Offline limit exceeded" : syncRetryPending ? "⚠ Sync failed — retrying…" : "⚠ Sync failed — tap to retry"}
                 </Text>
               </Pressable>
             ) : cachedCount > 0 ? (
@@ -1652,6 +1959,8 @@ export default function SearchScreen() {
                   NetInfo.fetch().then(state => { if (isMountedRef.current) setIsOffline(!state.isConnected); }).catch(() => {});
                 }}
                 style={[styles.statusBadge, { backgroundColor: colors.primary + "18" }]}
+                accessibilityLabel={`Refresh offline inventory, ${cachedCount} items cached`}
+                accessibilityRole="button"
               >
                 <Text style={[styles.statusBadgeText, { color: colors.primary }]}>
                   {`✓ Ready · ${cachedCount} items`}
@@ -1662,11 +1971,11 @@ export default function SearchScreen() {
                 is 24–72 h old. Prompts the user to know a refresh is pending;
                 disappears once the sync completes (fuseSyncedAt updates). */}
             {fuseSyncedAt != null && !syncProgress && !syncError &&
-              Date.now() - fuseSyncedAt > FUSE_SOFT_STALE_MS &&
-              Date.now() - fuseSyncedAt <= FUSE_SYNC_MAX_AGE_MS ? (
+              now - fuseSyncedAt > FUSE_SOFT_STALE_MS &&
+              now - fuseSyncedAt <= FUSE_SYNC_MAX_AGE_MS ? (
               <View style={[styles.statusBadge, { backgroundColor: colors.muted }]}>
                 <Text style={[styles.statusBadgeText, { color: colors.mutedForeground }]}>
-                  {`⏱ ${Math.floor((Date.now() - fuseSyncedAt) / 3_600_000)}h old`}
+                  {`⏱ ${Math.floor((now - fuseSyncedAt) / 3_600_000)}h old`}
                 </Text>
               </View>
             ) : null}
@@ -1707,15 +2016,28 @@ export default function SearchScreen() {
         visible={showLogoutModal}
         transparent
         animationType="fade"
-        onRequestClose={() => { setShowLogoutModal(false); setCacheClearedMsg(null); setCacheAge(null); }}
+        onRequestClose={closeSettingsModal}
       >
         <View style={[styles.modalOverlay, { backgroundColor: colors.overlay }]}>
-          <View style={[styles.logoutModal, { backgroundColor: colors.card, borderColor: colors.border }]}>
+          <Pressable
+            style={StyleSheet.absoluteFill}
+            onPress={closeSettingsModal}
+            accessibilityLabel="Dismiss Settings"
+            accessibilityRole="button"
+          />
+          <View
+            testID="settings-panel"
+            style={[styles.logoutModal, { backgroundColor: colors.card, borderColor: colors.border },
+              Platform.OS === "web" ? { maxHeight: "100%", minHeight: 0, flexShrink: 1, maxWidth: 560 } : undefined]}
+          >
             <Text style={[styles.logoutModalTitle, { color: colors.foreground }]}>Settings</Text>
 
             <ScrollView
               showsVerticalScrollIndicator={false}
-              style={{ maxHeight: Math.min(480, Math.max(220, windowHeight - 72)) }}
+              testID="settings-scroll-body"
+              style={Platform.OS === "web"
+                ? { minHeight: 0, flexShrink: 1 }
+                : { maxHeight: Math.min(480, Math.max(220, windowHeight - 72)) }}
               contentContainerStyle={{ paddingBottom: 4 }}
               keyboardShouldPersistTaps="handled"
             >
@@ -1743,6 +2065,7 @@ export default function SearchScreen() {
                   // drops to zero immediately without waiting for next load
                   fuseRef.current = null;
                   fuseItemsRef.current = [];
+                  setFuseItems([]);
                   setCachedCount(0);
                   setOfflineResults(null);
                   setCacheAge("No cached data");
@@ -1752,6 +2075,8 @@ export default function SearchScreen() {
                   }).catch(console.error);
                 }}
                 style={[styles.secondaryBtn, styles.clearCacheBtn, { backgroundColor: colors.muted, borderColor: colors.border }]}
+                accessibilityLabel="Clear search cache"
+                accessibilityRole="button"
               >
                 <Text style={[styles.clearCacheBtnText, { color: colors.foreground }]}>Clear</Text>
               </Pressable>
@@ -1768,6 +2093,9 @@ export default function SearchScreen() {
               <Switch
                 value={settings.shelfViewEnabled}
                 onValueChange={v => updateSetting("shelfViewEnabled", v)}
+                accessibilityLabel="Shelf view"
+                accessibilityRole="switch"
+                accessibilityState={{ checked: settings.shelfViewEnabled }}
                 trackColor={{ false: colors.border, true: colors.primary }}
                 thumbColor={settings.shelfViewEnabled ? colors.primaryForeground : colors.mutedForeground}
               />
@@ -1784,6 +2112,9 @@ export default function SearchScreen() {
               <Switch
                 value={settings.scanSound}
                 onValueChange={v => updateSetting("scanSound", v)}
+                accessibilityLabel="Scan sound"
+                accessibilityRole="switch"
+                accessibilityState={{ checked: settings.scanSound }}
                 trackColor={{ false: colors.border, true: colors.primary }}
                 thumbColor={settings.scanSound ? colors.primaryForeground : colors.mutedForeground}
               />
@@ -1802,6 +2133,9 @@ export default function SearchScreen() {
                   <Pressable
                     key={sz}
                     onPress={() => updateSetting("textSize", sz)}
+                    accessibilityLabel={`Text size: ${sz === "small" ? "Small" : sz === "large" ? "Large" : "Normal"}`}
+                    accessibilityRole="radio"
+                    accessibilityState={{ checked: settings.textSize === sz }}
                     style={[
                       styles.secondaryBtn,
                       styles.textSizeBtn,
@@ -1835,6 +2169,9 @@ export default function SearchScreen() {
                   <Pressable
                     key={mode}
                     onPress={() => updateSetting("themeMode", mode)}
+                    accessibilityLabel={`Theme: ${mode === "light" ? "Light" : mode === "dark" ? "Dark" : "System"}`}
+                    accessibilityRole="radio"
+                    accessibilityState={{ checked: settings.themeMode === mode }}
                     style={[
                       styles.secondaryBtn,
                       styles.textSizeBtn,
@@ -1870,6 +2207,9 @@ export default function SearchScreen() {
                   <Pressable
                     key={u}
                     onPress={() => updateSetting("dimensionUnit", u)}
+                    accessibilityLabel={`Measure unit: ${u}`}
+                    accessibilityRole="radio"
+                    accessibilityState={{ checked: settings.dimensionUnit === u }}
                     style={[
                       styles.secondaryBtn,
                       styles.textSizeBtn,
@@ -1908,6 +2248,7 @@ export default function SearchScreen() {
                 <KeyboardDoneInput
                   value={confThresholdInput}
                   onChangeText={setConfThresholdInput}
+                  accessibilityLabel="Custom minimum confidence percentage"
                   onBlur={() => {
                     const n = parseInt(confThresholdInput, 10);
                     const clamped = isNaN(n) ? settings.defaultConfidenceThreshold : Math.max(1, Math.min(100, n));
@@ -1941,18 +2282,24 @@ export default function SearchScreen() {
 
             <View style={styles.logoutModalBtns}>
               <Pressable
-                onPress={() => { setShowLogoutModal(false); setCacheClearedMsg(null); setCacheAge(null); }}
+                onPress={closeSettingsModal}
                 style={[styles.logoutModalConfirm, { backgroundColor: colors.primary }]}
+                accessibilityLabel="Done"
+                accessibilityRole="button"
               >
                 <Text style={[styles.logoutModalConfirmText, { color: colors.primaryForeground }]}>Done</Text>
               </Pressable>
               <Pressable
                 onPress={() => { setShowLogoutModal(false); setCacheClearedMsg(null); setCacheAge(null); logout(); }}
                 style={[styles.secondaryBtn, styles.logoutModalCancel, { borderColor: colors.destructive + "66", backgroundColor: colors.destructive + "11" }]}
+                accessibilityLabel="Sign out"
+                accessibilityRole="button"
               >
                 <Text style={[styles.logoutModalCancelText, { color: colors.destructive }]}>Sign Out</Text>
               </Pressable>
               <Pressable
+                accessibilityLabel="Delete account"
+                accessibilityRole="button"
                 onPress={() => {
                   Alert.alert(
                     "Delete Account",
@@ -2036,7 +2383,9 @@ export default function SearchScreen() {
         <View style={[styles.syncErrorBanner, { backgroundColor: colors.destructive + "14", borderBottomColor: colors.destructive + "44" }]}>
           <View style={{ flex: 1 }}>
             <Text style={[styles.syncErrorBannerText, { color: colors.destructive }]}>
-              {syncRetryPending
+              {syncCapacityExceeded
+                ? `Offline storage budget exceeded. ${cachedCount > 0 ? "Previously cached parts remain available" : "No complete offline inventory is available"}; connect to search all parts.`
+                : syncRetryPending
                 ? "Offline data may be stale — retrying sync in background…"
                 : "Background sync failed — offline data may be stale. Pull down to retry."}
             </Text>
@@ -2046,6 +2395,7 @@ export default function SearchScreen() {
             hitSlop={8}
             style={styles.syncErrorBannerDismiss}
             accessibilityLabel="Dismiss sync error"
+            accessibilityRole="button"
           >
             <Feather name="x" size={14} color={colors.destructive} />
           </Pressable>
@@ -2072,7 +2422,7 @@ export default function SearchScreen() {
                 autoCorrect={false}
                 returnKeyType="search"
                 onSubmitEditing={handleSearch}
-                blurOnSubmit={false}
+                submitBehavior="submit"
                 accessibilityLabel="Search parts by keyword, catalog number, or vendor"
               />
               {filters.keywords ? (
@@ -2080,6 +2430,8 @@ export default function SearchScreen() {
                   onPress={() => handleChange("keywords", "")}
                   style={styles.searchBarClearX}
                   hitSlop={8}
+                  accessibilityLabel="Clear search text"
+                  accessibilityRole="button"
                 >
                   <Feather name="x-circle" size={16} color={colors.mutedForeground} />
                 </Pressable>
@@ -2096,6 +2448,7 @@ export default function SearchScreen() {
                 }]}
                 accessibilityLabel={searchMutation.isPending ? "Searching" : "Search"}
                 accessibilityRole="button"
+                accessibilityState={{ disabled: searchMutation.isPending || !canSearch, busy: searchMutation.isPending }}
               >
                 <Text style={[styles.searchBarSearchBtnText, { color: '#000' }]}>
                   {searchMutation.isPending ? "…" : "🔍 Search"}
@@ -2115,20 +2468,14 @@ export default function SearchScreen() {
           </View>
 
           {/* "Searched as:" chip row — shown when AI translated a plain-language query */}
-          {aiTranslation && !aiTranslationDismissed ? (
-            <SearchedAsRow
-              terms={aiTranslation.terms}
-              interpretation={aiTranslation.interpretation}
-              onDismiss={() => setAITranslationDismissed(true)}
-            />
-          ) : null}
+          {Platform.OS !== "web" ? translationHint : null}
 
           {/* Soft-stale indicator — muted badge when Fuse index is 24 h+ old */}
-          {fuseSyncedAt != null && Date.now() - fuseSyncedAt > FUSE_SOFT_STALE_MS ? (
+          {fuseSyncedAt != null && now - fuseSyncedAt > FUSE_SOFT_STALE_MS ? (
             <View style={[styles.softStaleIndicator, { backgroundColor: colors.muted, borderColor: colors.border }]}>
               <Feather name="clock" size={11} color={colors.mutedForeground} />
               <Text style={[styles.softStaleIndicatorText, { color: colors.mutedForeground }]}>
-                Offline data {Math.floor((Date.now() - fuseSyncedAt) / (60 * 60 * 1000))} hrs old — syncing…
+                Offline data {Math.floor((now - fuseSyncedAt) / (60 * 60 * 1000))} hrs old — syncing…
               </Text>
             </View>
           ) : null}
@@ -2136,17 +2483,27 @@ export default function SearchScreen() {
       ) : null}
 
       {/* ── Results list + floating filter overlay ── */}
-      <View style={{ flex: 1 }}>
+      <View testID="search-results-region" style={{ flex: 1, minHeight: 0, minWidth: 0 }}>
       {mode === "aisle" ? (
         <BrowseByAisle
-          inventory={fuseItemsRef.current}
+          inventory={fuseItems}
           isSyncing={syncProgress !== null}
           shelfViewEnabled={settings.shelfViewEnabled}
           fontScale={textFontScale}
           onClose={() => setMode("search")}
           isAdmin={isAdmin}
           adminToken={adminToken}
-          onPartAdded={() => syncAllInventory()}
+          onPartAdded={(item) => {
+            handleItemAdded(item);
+            void syncAllInventory();
+            const cachedSearch = queryClient.getQueryData<SearchInventoryResponse>(SEARCH_RESULTS_QUERY_KEY);
+            const hasSearchInput = Object.values(filtersRef.current).some(
+              value => typeof value === "string" && value.trim() !== "",
+            ) || activeCategorySlugRef.current !== null;
+            if (cachedSearch || hasSearchInput) {
+              searchSubmitRef.current?.(filtersRef.current, activeCategorySlugRef.current);
+            }
+          }}
           onRefresh={() => { syncAllInventory(); }}
           onShowOnMap={handleShowOnMap}
         />
@@ -2175,7 +2532,8 @@ export default function SearchScreen() {
           removeClippedSubviews={true}
           maxToRenderPerBatch={8}
           windowSize={10}
-          style={{ flex: 1 }}
+          scrollEnabled={Platform.OS === "web" || flatListData.length > 0}
+          style={{ flex: 1, maxHeight: mobileResultsMaxHeight }}
           refreshControl={
             <RefreshControl
               refreshing={syncProgress !== null}
@@ -2216,14 +2574,14 @@ export default function SearchScreen() {
                 sizeUnknown={listItem.kind === "sizeUnknown"}
                 onReenrichKeywords={isAdmin && adminToken ? handleReenrichKeywords : undefined}
                 onOpen={(item) => {
-                  appendViewedHistory({
+                  recordViewed({
                     id: item.id,
                     catalog: item.catalog ?? "",
                     name: item.description ?? item.catalog ?? "",
                     vendor: item.vendor ?? "",
-                  }).then(() => {
-                    loadViewedHistory().then(setViewedHistory).catch(() => {});
-                  }).catch(() => {});
+                  }).catch((err) => {
+                    console.warn("[Search] Could not save viewed history:", err);
+                  });
                 }}
               />
             </View>
@@ -2237,7 +2595,7 @@ export default function SearchScreen() {
 
         {/* Floating filter overlay — stacked above results */}
         <View
-          style={styles.filterOverlayWrapper}
+          style={[styles.filterOverlayWrapper, Platform.OS === "web" ? { maxHeight: "100%", minHeight: 0 } : undefined]}
           pointerEvents="box-none"
           onLayout={(e) => {
             const h = e.nativeEvent.layout.height;
@@ -2260,6 +2618,9 @@ export default function SearchScreen() {
                 <Pressable
                   key={m.key}
                   onPress={() => setMode(m.key)}
+                  accessibilityLabel={`Browse ${m.key === "aisle" ? "by aisle" : "by category"}`}
+                  accessibilityRole="button"
+                  accessibilityState={{ selected: mode === m.key }}
                   style={[
                     styles.modeToggleBtn,
                     {
@@ -2288,18 +2649,120 @@ export default function SearchScreen() {
               <Feather name="x" size={12} color={colors.primary} />
             </Pressable>
           ) : null}
-          <View style={[styles.filterOverlay, { backgroundColor: colors.card }]} pointerEvents="box-none">
-            <FilterPanel
-              values={filters}
-              onChange={handleChange}
-              dimensionCounts={dimensionCounts}
-              onApply={hasResults ? handleSearch : undefined}
-            />
-          </View>
+          {isMobileLayout ? (
+            !hasResults ? (
+              <AdvancedFiltersTrigger
+                activeCount={activeFilterCount}
+                colors={colors}
+                expanded={showAdvancedFilters}
+                onPress={() => setShowAdvancedFilters(true)}
+              />
+            ) : null
+          ) : (
+            <View style={[styles.filterOverlay, { backgroundColor: colors.card },
+              Platform.OS === "web" ? { minHeight: 0, flexShrink: 1 } : undefined]} pointerEvents="box-none">
+              <FilterPanel
+                values={filters}
+                onChange={handleChange}
+                defaultConfidenceThreshold={settings.defaultConfidenceThreshold}
+                dimensionCounts={dimensionCounts}
+                onApply={hasResults ? handleSearch : undefined}
+                savedFilters={savedFilterState.presets}
+                savedFiltersLoading={savedFilterState.status === "loading"}
+                savedFiltersReady={savedFilterState.status === "ready"}
+                savedFiltersAvailable={savedFilterState.isAvailable}
+                savedFiltersError={savedFilterState.error}
+                onSaveSavedFilter={handleSaveFilter}
+                onApplySavedFilter={handleApplySavedFilter}
+                onDeleteSavedFilter={handleDeleteSavedFilter}
+              />
+            </View>
+          )}
         </View>
       </>
       )}
       </View>
+
+      <Modal
+        visible={showAdvancedFilters && isMobileLayout}
+        animationType="slide"
+        presentationStyle={Platform.OS === "ios" ? "fullScreen" : undefined}
+        onRequestClose={() => setShowAdvancedFilters(false)}
+      >
+        <SafeAreaView style={[styles.advancedModal, { backgroundColor: colors.background },
+          Platform.OS === "web" ? { minHeight: 0, minWidth: 0 } : undefined]}>
+          <View style={[styles.advancedModalHeader, { borderBottomColor: colors.border }]}>
+            <Text style={[styles.advancedModalTitle, { color: colors.foreground }]}>Advanced Filters</Text>
+            <Pressable
+              onPress={() => setShowAdvancedFilters(false)}
+              style={[styles.advancedModalClose, { borderColor: colors.border }]}
+              accessibilityLabel="Close advanced filters"
+              accessibilityRole="button"
+            >
+              <Feather name="x" size={20} color={colors.foreground} />
+            </Pressable>
+          </View>
+          <FilterPanel
+            values={filters}
+            onChange={handleChange}
+            defaultConfidenceThreshold={settings.defaultConfidenceThreshold}
+            dimensionCounts={dimensionCounts}
+            forceExpanded
+            savedFilters={savedFilterState.presets}
+            savedFiltersLoading={savedFilterState.status === "loading"}
+            savedFiltersReady={savedFilterState.status === "ready"}
+            savedFiltersAvailable={savedFilterState.isAvailable}
+            savedFiltersError={savedFilterState.error}
+            onSaveSavedFilter={handleSaveFilter}
+            onApplySavedFilter={handleApplySavedFilter}
+            onDeleteSavedFilter={handleDeleteSavedFilter}
+            onApply={() => {
+              setShowAdvancedFilters(false);
+              handleSearch();
+            }}
+          >
+            {!isOffline && belowThreshold > 0 ? (
+              <Pressable
+                onPress={() => {
+                  setShowAdvancedFilters(false);
+                  handleLowerConfidenceSearch();
+                }}
+                style={[styles.belowThresholdBanner, {
+                  backgroundColor: colors.warning + "18",
+                  borderColor: colors.warning + "55",
+                  marginHorizontal: 0,
+                }]}
+                accessibilityLabel={`Search with a lower confidence threshold of ${Math.max(0, filters.confidenceThreshold - 20)} percent`}
+                accessibilityRole="button"
+              >
+                <Text style={[styles.belowThresholdBannerText, { color: colors.warning }]}>
+                  {belowThreshold} more match{belowThreshold !== 1 ? "es" : ""} available at{" "}
+                  {Math.max(0, filters.confidenceThreshold - 20)}% — tap to lower threshold
+                </Text>
+              </Pressable>
+            ) : null}
+            {isAdmin && aiTranslation && !aiTranslationDismissed ? (
+              <Pressable
+                onPress={() => {
+                  setShowAdvancedFilters(false);
+                  router.navigate({
+                    pathname: "/(tabs)/upload",
+                    params: { adminAction: "add-part" },
+                  });
+                }}
+                style={[styles.addNewPartModalAction, { backgroundColor: colors.primary }]}
+                accessibilityRole="button"
+                accessibilityLabel="Add New Part"
+                testID="add-new-part-from-search"
+              >
+                <Text style={[styles.addNewPartModalActionText, { color: colors.primaryForeground }]}>
+                  Add New Part
+                </Text>
+              </Pressable>
+            ) : null}
+          </FilterPanel>
+        </SafeAreaView>
+      </Modal>
 
 
       <PartDetailsEditor
@@ -2491,6 +2954,48 @@ const styles = StyleSheet.create({
     borderRadius: 8, borderWidth: 1,
   },
   belowThresholdBannerText: { fontSize: 13, fontFamily: "Inter_500Medium", textAlign: "center" },
+  advancedTrigger: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+  },
+  advancedTriggerCount: {
+    minWidth: 18,
+    height: 18,
+    paddingHorizontal: 4,
+    borderRadius: 9,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  advancedTriggerCountText: { fontSize: 10, fontFamily: "Inter_700Bold" },
+  advancedModal: { flex: 1 },
+  advancedModalHeader: {
+    minHeight: 56,
+    paddingHorizontal: 16,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    borderBottomWidth: 1,
+  },
+  advancedModalTitle: { fontSize: 18, fontFamily: "Inter_700Bold" },
+  advancedModalClose: {
+    width: 38,
+    height: 38,
+    borderWidth: 1,
+    borderRadius: 10,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  addNewPartModalAction: {
+    alignItems: "center",
+    borderRadius: 8,
+    paddingVertical: 12,
+    marginTop: 8,
+    marginBottom: 12,
+  },
+  addNewPartModalActionText: { fontSize: 14, fontFamily: "Inter_700Bold" },
   lowerThresholdBtn: {
     marginTop: 12, paddingHorizontal: 20, paddingVertical: 12,
     borderRadius: 10, borderWidth: 1, alignItems: "center",

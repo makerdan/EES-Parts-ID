@@ -16,6 +16,7 @@
 
 import { existsSync, readFileSync, readdirSync } from "fs";
 import { join, resolve } from "path";
+import ts from "typescript";
 
 const REPO_ROOT = join(import.meta.dirname, "..", "..");
 const SERVER_SOURCE_EXTENSIONS = new Set([
@@ -48,10 +49,12 @@ const CONTRACT_ONLY_VARS = new Set([
  * Standard Node.js / platform-injected vars that don't need .env.example docs.
  * NODE_ENV is universally understood and is injected by the runtime.
  * JEST_WORKER_ID is injected by Jest in test workers; it is never set by users.
+ * JEST_INVOCATION_ID is injected by the test runner for fixture ownership.
  */
 const ALWAYS_EXPECTED_IN_CODE = new Set([
   "NODE_ENV",
   "JEST_WORKER_ID",
+  "JEST_INVOCATION_ID",
   "REPLIT_DEPLOYMENT",
 ]);
 
@@ -145,27 +148,149 @@ function collectServerSourceRoots(repoRoot: string): {
 }
 
 // ---------------------------------------------------------------------------
-// Grep all process.env reads — both dot notation and static bracket notation
+// Parse executable process.env reads — both dot notation and static brackets.
 //
 //   process.env.VAR_NAME
 //   process.env["VAR_NAME"]
-//   process.env['VAR_NAME']
+//   process?.env?.["VAR_NAME"]
+//
+// A syntax tree deliberately excludes comments and string contents. Any
+// computed or unsupported key is rejected rather than guessed.
 // ---------------------------------------------------------------------------
-const ENV_VAR_PATTERN =
-  /process\.env(?:\.([A-Z_][A-Z0-9_]*)|\[["']([A-Z_][A-Z0-9_]*)["']\])/g;
+const ENV_VAR_NAME_PATTERN = /^[A-Z_][A-Z0-9_]*$/;
+const GENERIC_COMPUTED_ENV_EXPRESSION = "process.env[<computed>]";
 
-export function collectCodeVars(files: string[]): Set<string> {
+/**
+ * Dynamic environment indexing cannot be reconciled with .env.example because
+ * the key is not statically known. The policy is intentionally fail-closed:
+ * every computed access is reported and there are no broad or file-wide
+ * exemptions. Refactor to a named or literal access when a variable is
+ * intended to be configurable. Diagnostics intentionally omit the computed
+ * source text because it can contain private values.
+ */
+
+export type DynamicEnvAccess = {
+  file: string;
+  line: number;
+  expression: string;
+};
+
+type EnvAccessScan = {
+  vars: Set<string>;
+  dynamicAccesses: DynamicEnvAccess[];
+};
+
+function getScriptKind(file: string): ts.ScriptKind {
+  switch (file.slice(file.lastIndexOf(".")).toLowerCase()) {
+    case ".tsx":
+      return ts.ScriptKind.TSX;
+    case ".jsx":
+      return ts.ScriptKind.JSX;
+    case ".js":
+    case ".mjs":
+    case ".cjs":
+      return ts.ScriptKind.JS;
+    default:
+      return ts.ScriptKind.TS;
+  }
+}
+
+function isProcessEnv(node: ts.Node): boolean {
+  return (
+    ts.isPropertyAccessExpression(node) &&
+    ts.isIdentifier(node.expression) &&
+    node.expression.text === "process" &&
+    node.name.text === "env"
+  );
+}
+
+function staticEnvKey(node: ts.Expression | undefined): string | undefined {
+  if (
+    node &&
+    (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) &&
+    ENV_VAR_NAME_PATTERN.test(node.text)
+  ) {
+    return node.text;
+  }
+  return undefined;
+}
+
+function scanEnvAccesses(files: string[]): EnvAccessScan {
   const vars = new Set<string>();
+  const dynamicAccesses: DynamicEnvAccess[] = [];
+
   for (const file of files) {
     const src = readFileSync(file, "utf-8");
-    for (const match of src.matchAll(ENV_VAR_PATTERN)) {
-      const name = match[1] ?? match[2];
-      if (name && !ALWAYS_EXPECTED_IN_CODE.has(name)) {
-        vars.add(name);
+    const sourceFile = ts.createSourceFile(
+      file,
+      src,
+      ts.ScriptTarget.Latest,
+      true,
+      getScriptKind(file),
+    );
+    const parseDiagnostics = (
+      sourceFile as ts.SourceFile & {
+        parseDiagnostics?: readonly ts.Diagnostic[];
       }
+    ).parseDiagnostics;
+    if (parseDiagnostics && parseDiagnostics.length > 0) {
+      const firstDiagnostic = parseDiagnostics[0]!;
+      const { line } = sourceFile.getLineAndCharacterOfPosition(
+        firstDiagnostic.start ?? 0,
+      );
+      throw new Error(
+        `could not parse ${file}: syntax error at line ${line + 1}`,
+      );
     }
+
+    const addStaticKey = (name: string): void => {
+      if (!ALWAYS_EXPECTED_IN_CODE.has(name)) vars.add(name);
+    };
+    const reportComputedKey = (node: ts.Node): void => {
+      const offset = node.getStart(sourceFile);
+      const line =
+        sourceFile.getLineAndCharacterOfPosition(offset).line + 1;
+      dynamicAccesses.push({
+        file,
+        line,
+        expression: GENERIC_COMPUTED_ENV_EXPRESSION,
+      });
+    };
+
+    const visit = (node: ts.Node): void => {
+      if (
+        ts.isPropertyAccessExpression(node) &&
+        isProcessEnv(node.expression)
+      ) {
+        if (ENV_VAR_NAME_PATTERN.test(node.name.text)) {
+          addStaticKey(node.name.text);
+        } else {
+          reportComputedKey(node);
+        }
+      } else if (
+        ts.isElementAccessExpression(node) &&
+        isProcessEnv(node.expression)
+      ) {
+        const name = staticEnvKey(node.argumentExpression);
+        if (name) addStaticKey(name);
+        else reportComputedKey(node);
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(sourceFile);
   }
-  return vars;
+
+  return { vars, dynamicAccesses };
+}
+
+export function collectCodeVars(files: string[]): Set<string> {
+  return scanEnvAccesses(files).vars;
+}
+
+export function collectDynamicEnvAccesses(
+  files: string[],
+): DynamicEnvAccess[] {
+  return scanEnvAccesses(files).dynamicAccesses;
 }
 
 // ---------------------------------------------------------------------------
@@ -191,6 +316,7 @@ export function checkEnvVars(repoRoot = REPO_ROOT): {
   scannedFiles: string[];
   undocumented: string[];
   obsolete: string[];
+  dynamicAccesses: DynamicEnvAccess[];
 } {
   const { roots, missing } = collectServerSourceRoots(repoRoot);
   if (missing.length > 0) {
@@ -203,6 +329,7 @@ export function checkEnvVars(repoRoot = REPO_ROOT): {
   const scanRoots = roots.filter((root) => existsSync(root));
   const scannedFiles = scanRoots.flatMap(collectSourceFiles);
   const codeVars = collectCodeVars(scannedFiles);
+  const dynamicAccesses = collectDynamicEnvAccesses(scannedFiles);
   const exampleContent = readFileSync(join(repoRoot, ".env.example"), "utf-8");
   const exampleVars = collectExampleVars(exampleContent);
   const undocumented = [...codeVars]
@@ -216,12 +343,12 @@ export function checkEnvVars(repoRoot = REPO_ROOT): {
         !IGNORED_PREFIXES.some((p) => v.startsWith(p)),
     )
     .sort();
-  return { scanRoots, scannedFiles, undocumented, obsolete };
+  return { scanRoots, scannedFiles, undocumented, obsolete, dynamicAccesses };
 }
 
 async function main(): Promise<void> {
   try {
-    const { undocumented, obsolete } = checkEnvVars();
+    const { undocumented, obsolete, dynamicAccesses } = checkEnvVars();
     if (undocumented.length > 0) {
       console.error(
         `\n❌  UNDOCUMENTED env vars (read in server code, missing from .env.example):\n`,
@@ -237,6 +364,21 @@ async function main(): Promise<void> {
       console.log(`✅  All server env vars are documented in .env.example.`);
     }
 
+    if (dynamicAccesses.length > 0) {
+      console.error(
+        `\n❌  DYNAMIC process.env ACCESS (the key must be a literal):\n`,
+      );
+      for (const access of dynamicAccesses) {
+        console.error(
+          `   ${access.file}:${access.line} — ${access.expression}`,
+        );
+      }
+      console.error(
+        `\nReplace dynamic indexing with a named or literal process.env read so ` +
+          `the variable can be documented in .env.example.\n`,
+      );
+    }
+
     if (obsolete.length > 0) {
       console.warn(
         `\n⚠️   OBSOLETE env vars (in .env.example, not read by server code):\n`,
@@ -250,10 +392,11 @@ async function main(): Promise<void> {
       );
     }
 
-    if (!undocumented.length && !obsolete.length) {
+    if (!undocumented.length && !obsolete.length && !dynamicAccesses.length) {
       console.log(`✅  .env.example and server code are perfectly in sync.`);
     }
-    process.exitCode = undocumented.length > 0 ? 1 : 0;
+    process.exitCode =
+      undocumented.length > 0 || dynamicAccesses.length > 0 ? 1 : 0;
   } catch (error) {
     console.error(
       `env:check FAILED — ${error instanceof Error ? error.message : String(error)}`,

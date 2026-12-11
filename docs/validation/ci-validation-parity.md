@@ -2,328 +2,396 @@
 
 ## Scope and evidence
 
-This is a parity analysis of the repository at **2026-09-08**. It records the
-targeted repairs for the observed default-branch failures and does not change
-credentials, branch policy, or remote workflow state.
+**Collection date:** 2026-12-11
+**Repository revision:** `2e0a5b10cd3d138c74f170c7b6b40cc7e09a3ba0`
 
-Evidence was collected from:
+This report is a read-only parity analysis of the exact local revision above. The
+revision is the checkout analyzed **before this report's commit**, not the hash
+of the commit containing this report (which would be self-referential). It
+does not change or trigger a workflow, validation command, branch policy,
+credential, remote run, or connected-service state.
 
-- the tracked workflow and action definitions in
-  `.github/workflows/*.yml` and `.github/actions/setup-node-pnpm/action.yml`;
-- the canonical tier manifest in `scripts/validation-steps.mjs`, its runner in
-  `scripts/run-tier.mjs`, the suite harness in `scripts/test-all.sh`, package
-  scripts, `.replit`, and `replit.md`;
-- the repository-owned matrix in
-  `docs/validation/github-actions-coverage.md`, treated as historical routing
-  documentation rather than live evidence;
-- read-only GitHub API responses for `makerdan/EES-Parts-ID` on 2026-09-07:
-  repository, workflow, run, job, branch-protection, and ruleset endpoints.
+To refresh the two provenance headers after collecting a new report, run
+`node scripts/refresh-ci-validation-parity-report.mjs` from the repository root.
+The command captures `HEAD` while the report is being edited; on a clean
+checkout where `HEAD` updated this report, the evidence revision is its first
+parent. A later unrelated commit makes the report stale again. The command
+replaces only those two headers. It fails without writing when a
+header is missing, duplicated, or malformed, and refuses a metadata-only refresh
+across revisions. Collect the current local analysis first. Review the resulting diff before committing;
+the analysis below is otherwise preserved byte-for-byte, and the command does
+not print or copy unrelated repository contents.
 
-The follow-up target is the exact revision
-`b701d45e6587f65a285929c05e9339f7f73919fb`. The current workspace has since
-advanced to `fe84e34a5573077e4f3178af2ac2f0d3d9d85d9f`, so the target SHA must
-remain explicit rather than being inferred from the current checkout. A fresh
-provider-side recheck requested the target SHA and GitHub returned HTTP 422 for
-the commit lookup and zero workflow runs for
-`head_sha=b701d45e6587f65a285929c05e9339f7f73919fb`. The provider's `main` ref
-still points to `a91289795b048e1fb6375fda78f5ff7cca65f83e`. Therefore the
-remote results below are observations about the cited remote revision, not
-claims about either the target or the current local checkout; the exact-SHA
-post-merge confirmation remains pending until `b701d45...` is present on
-GitHub.
+The local command, workflow, and coverage mappings were rechecked on
+2026-12-11 against this revision. This is a fresh analysis, not a metadata-only
+relabel of the older report. The owner selected workspace `main` as the source
+of truth before reconciliation. The analyzed workspace revision is
+`2e0a5b10cd3d138c74f170c7b6b40cc7e09a3ba0`; published protected GitHub `main`
+is `79865dba26bcb283726fcd46e364830c07f2e151`. Their merge base is
+`5b0eedb94b711dbb6d2e8093f3c96d7f8ba95536`, with 3,610 workspace-only and
+2,511 GitHub-only commits. Their trees differ across 1,765 files
+(628,702 insertions and 4,305 deletions). No histories were merged or rewritten.
 
-The GitHub API returned HTTP 200 for the workflow inventory (four workflows),
-the run inventory, and `main` branch protection. It returned HTTP 200 with zero
-repository rulesets. A `merge_group` trigger is present in the tracked CI
-files, but no `merge_group` run was observed in the returned run inventory and
-no independent merge-queue policy evidence was available; merge-queue
-activation is **unknown**.
+Fresh read-only branch-protection evidence confirms that GitHub `main` is
+protected, requires strict `CI / required`, disables force-pushes and deletions,
+enforces the rule for administrators, and requires conversation resolution.
+The required approving-review count is zero. The existing draft snapshot PR #11
+still represents an older workspace commit and is not evidence for this source.
+There is no Actions run for the analyzed workspace revision. The current
+published-`main` CI and scheduled-audit outcomes are described under Failures
+and confidence; neither is promoted to evidence for this workspace revision.
 
-Confidence labels used below:
+The inspected executable sources are the three workflow definitions, shared
+setup action, root and package scripts, cumulative tier registry, tier runner,
+test harness, post-merge hook and local workflow configuration. The current
+coverage map still has exactly 62 `standard-plus` rows. The package audit repair,
+approved CI-only database helper setup, and synchronized tracked Failure Gate
+distribution are in the selected workspace source tree and covered by regression
+contracts. The setup preserves the existing workflow triggers, tier, and branch
+policy. No workflow was dispatched or rerun while collecting this report.
 
-- **observed** — directly returned by a local file or the read-only GitHub API;
-- **inferred** — the command path follows from the tracked tier runner, but no
-  remote execution of the local revision was observed;
-- **unknown** — the relevant live run, policy, log detail, or source was
-  unavailable.
+Revision-aware local evidence comes from the three tracked files under
+`.github/workflows`, the shared action, `scripts/validation-steps.mjs`,
+`scripts/run-tier.mjs`, `scripts/test-all.sh`, package scripts, and `.replit`.
+The repository-owned routing matrix is supporting documentation, not live
+provider evidence.
+
+Confidence vocabulary:
+
+- **observed** — read directly from the exact local revision;
+- **inferred** — follows deterministically from the tracked command path, but
+  was not observed running remotely for this revision;
+- **unknown** — current revision-aware provider run, log, or policy evidence
+  was unavailable or incomplete.
 
 ## Workflow classification
 
-| Workflow/job | Triggers and event scope | Execution and controls | Classification | Confidence |
+| Workflow/job | Events | Controls and command path | Classification | Confidence |
 |---|---|---|---|---|
-| `CI` / `Portable validation` | `pull_request` (`opened`, `synchronize`, `reopened`, `ready_for_review`), `merge_group` (`checks_requested`), push to `main`, manual dispatch | Ubuntu 24.04; 45-minute timeout; PostgreSQL 16.4 service; readiness loop; `pnpm --filter @workspace/db run push-force`; then exactly `pnpm run test-standard-plus`; sanitized diagnostics are retained for seven days | pre-merge candidate, merge-queue candidate, default-branch monitor, and manual validation; portable owner | observed |
-| `CI` / `CI / required` | Same events as `CI` | Unconditional five-minute job depending on `validate`; reads `needs.validate.result` and fails closed for failure, cancellation, skip, empty, or unexpected results | stable fail-closed aggregator; required status is separately verified in branch protection below | observed |
-| `LiDAR Measure Tests` / `Run LidarMeasureTests` | Same revision/manual events as `CI` | macOS 15; 35-minute timeout; Expo iOS prebuild; CocoaPods cache and install; `xcodebuild test` against iPhone 16; Apple result artifacts retained seven days | supplemental package-specific platform job; not part of the portable tier | observed |
-| `Scheduled security audit` / `Daily dependency audit (low+)` | Daily at `08:00 UTC` and manual dispatch; no pull-request event | Ubuntu 24.04; 15-minute timeout; `pnpm audit --audit-level=low`; read-only contents permission | scheduled maintenance; duplicate command coverage for the portable `security-audit` row, with a separate maintenance cadence | observed |
-| `Sync README from replit.md` / `Copy replit.md → README.md` | Mondays at `07:00 UTC` and manual dispatch; no pull-request event | Ubuntu 24.04; 10-minute timeout; commits only to `automation/sync-readme`, using force-with-lease when the branch exists, and prints a compare URL | scheduled/manual maintenance; remote write operation, not validation | observed |
-| `setup-node-pnpm` | Called by the three validation/platform workflows | Node from `.node-version`; pnpm 10.26.1; lockfile-keyed store cache; `pnpm install --frozen-lockfile`; no checkout and no credentials | shared setup prerequisite | observed |
+| `CI` / `Portable validation` | PR open/update/reopen/ready; `merge_group` checks; push to `main`; manual | Ubuntu 24.04, 45 minutes, PostgreSQL 16.4, read-only contents, immutable checkout, full-history and pull-ref fetch, frozen install, workflow-only database prerequisites, then exactly `pnpm run test-standard-plus`; PR and merge-group supersession cancels older runs | pull-request/merge-group candidate validation, main-branch monitoring, and manual portable validation; actual execution for this revision unknown | observed |
+| `CI` / `CI / required` | same `CI` run | five minutes; unconditional aggregator; succeeds only when `needs.validate.result` is `success` | stable fail-closed result aggregator; required by the current strict protected-main policy | observed |
+| `Scheduled security audit` / `Daily dependency audit (low+)` | daily 08:00 UTC; manual | Ubuntu 24.04, 15 minutes, read-only contents, frozen install, `pnpm audit --audit-level=low`, no exceptions | scheduled/manual maintenance; duplicate audit signal, not the portable owner | observed |
+| `Sync README from replit.md` / `Copy replit.md → README.md` | Monday 07:00 UTC; manual | Ubuntu 24.04, 10 minutes, `contents: write`; updates only `automation/sync-readme` and prints a compare URL | scheduled/manual maintenance writer; not validation | observed |
+| `.github/actions/setup-node-pnpm` | called by CI and scheduled audit after checkout; not README maintenance | `.node-version`, pnpm 10.26.1, lockfile-keyed cache, frozen install; all external actions are SHA-pinned | shared setup prerequisite | observed |
 
-All tracked workflows have top-level read-only permissions except the README
-maintenance workflow's explicit `contents: write` job permission. All external
-actions are SHA-pinned. No pull-request workflow declares production
-credentials or a write permission. No job has a matrix, retry, or
-`continue-on-error` validation path. The only `always()` path is the
-fail-closed aggregator and diagnostic/artifact retention.
+The repository tracks exactly three workflows. Only README maintenance has
+write permission. `CI` has no matrix and, after its workflow-only database
+prerequisites, runs the canonical tier sequentially. Its opt-in Poe provider step
+is diagnostic, conditional, and
+`continue-on-error`; it is not parity coverage. Artifact retention is also
+diagnostic-only: the CI job always attempts a seven-day artifact upload of its
+run-ID-scoped test manifest, suite evidence, timeout report, and coverage paths.
 
-The Replit workflows are a separate local execution surface:
+### CI-only database prerequisites
 
-- the `Project` workflow runs `test-fast` and is the current Replit gate;
-- `test-standard`, `test-standard-plus`, and `test-heavy` are named local
-  validation workflows but are not GitHub jobs;
-- `artifacts/parts-id: expo`, `artifacts/api-server: API Server`, and
-  `artifacts/mockup-sandbox: Component Preview Server` are long-running
-  development/preview workflows. They wait on ports 19000, 3001, and 8081,
-  respectively, and are not CI validation jobs.
+These commands are configured in `CI` / `Portable validation` for every PR,
+`merge_group`, `main` push, and manual event before the canonical
+`standard-plus` tier. They prepare that workflow's isolated PostgreSQL service;
+they are not members of any local validation tier and do not change the tier
+counts below.
+
+| CI prerequisite | Event scope | Exact command path | Classification | Confidence |
+|---|---|---|---|---|
+| PostgreSQL readiness | PR open/update/reopen/ready; `merge_group` checks; push to `main`; manual | readiness loop → `pg_isready -h 127.0.0.1 -p 5432 -U postgres -d testdb` | workflow-only database readiness prerequisite; not canonical tier coverage | observed |
+| PostgreSQL extension setup | PR open/update/reopen/ready; `merge_group` checks; push to `main`; manual | `psql "$DATABASE_URL" --set=ON_ERROR_STOP=1 --command="CREATE EXTENSION IF NOT EXISTS pg_trgm;"` | workflow-only isolated-database extension prerequisite; not canonical tier coverage | observed |
+| Immutable array function provisioning | PR open/update/reopen/ready; `merge_group` checks; push to `main`; manual | `psql "$DATABASE_URL" --set=ON_ERROR_STOP=1 --file=lib/db/drizzle/immutable_array_to_string.sql` | workflow-only isolated-database SQL function setup; not canonical tier membership | observed |
+| Immutable array function verification | PR open/update/reopen/ready; `merge_group` checks; push to `main`; manual | `psql "$DATABASE_URL" --set=ON_ERROR_STOP=1 --no-align --tuples-only --command="SELECT to_regprocedure('immutable_array_to_string(text[],text)')::text;"` and fail unless the returned signature matches | workflow-only fail-closed function-signature check; not canonical tier membership | observed |
+| Isolated PostgreSQL schema preparation | PR open/update/reopen/ready; `merge_group` checks; push to `main`; manual | `pnpm --filter @workspace/db run push-force` | workflow-only isolated-schema preparation; not canonical tier membership | observed |
+| Inventory chip function provisioning | PR open/update/reopen/ready; `merge_group` checks; push to `main`; manual | `psql "$DATABASE_URL" --set=ON_ERROR_STOP=1 --file=lib/db/drizzle/inventory_chip_text.sql` | workflow-only isolated-database SQL function setup; not canonical tier membership | observed |
+| Inventory chip function verification | PR open/update/reopen/ready; `merge_group` checks; push to `main`; manual | `psql "$DATABASE_URL" --set=ON_ERROR_STOP=1 --no-align --tuples-only --command="SELECT to_regprocedure('inventory_chip_text(text,text,text,text[])')::text;"` and fail unless the returned signature matches | workflow-only fail-closed function-signature check; not canonical tier membership | observed |
+
+Replit-local execution is separate:
+
+- `Project` delegates to `test-fast`;
+- `test-fast`, `test-standard`, `test-standard-plus`, and `test-heavy` are named
+  validation workflows;
+- the Parts ID, API Server, and Canvas workflows are long-running development
+  services waiting on ports 19000, 3001, and 8081, not CI jobs.
 
 ## Local-to-remote coverage map
 
-The four local tiers are cumulative: `fast` has 20 steps, `standard` has 29,
-and both `standard-plus` and `heavy` have the same 34 steps. The remote
-portable owner invokes `standard-plus` exactly once. The table therefore
-contains one row for every registered `standard-plus` step; the identical
-`heavy` membership is recorded as duplicate coverage rather than a second
-remote owner.
+The tiers are cumulative and contain 45 `fast`, 57 `standard`, 62
+`standard-plus`, and 63 `heavy` steps. The table has exactly one row for every
+current `standard-plus` member; the workflow-only database prerequisites above
+are intentionally excluded. Except for the five task-provenance rows, the exact
+remote path is `CI` → `Portable validation` →
+`pnpm run test-standard-plus` → `scripts/run-tier.mjs` → the command registered
+for that row in `scripts/validation-steps.mjs`.
 
-| Local check | Exact local command | Remote evidence/owner | Classification | Confidence |
-|---|---|---|---|---|
-| `gate-guard` | `bash scripts/check-gate-integrity.sh` | `CI` → `Portable validation` → `pnpm run test-standard-plus` | direct | inferred |
-| `plan-gate-fix` | `node scripts/check-failure-gate.mjs --fix-stub` | The same tier command passes `--allow-no-plan` through the root runner | local-only with task-plan dependency; remote path is an explicit no-plan no-op | observed |
-| `plan-gate-check` | `node scripts/check-failure-gate.mjs` | Same no-plan invocation | local-only with task archive/provenance dependency; remote path is an explicit no-plan no-op | observed |
-| `plan-gate-stubs` | `node scripts/check-failure-gate.mjs --stubs-only` | Same no-plan invocation | local-only with task archive dependency; remote path is an explicit no-plan no-op | observed |
-| `regression-guard-fix` | `node scripts/check-regression-guard.mjs --fix-stub` | Same no-plan invocation | local-only with task-scoped declaration dependency; remote path is no-plan bypass | inferred |
-| `regression-guard` | `node scripts/check-regression-guard.mjs` | Same no-plan invocation | local-only with Replit task provenance dependency; remote path is no-plan bypass | inferred |
-| `api-suite-floor-contract` | `node scripts/test/api-suite-floor-contract.test.mjs` | `CI` portable validation | direct | inferred |
-| `github-actions-contract` | `node scripts/test/github-actions-contract.test.mjs` | `CI` portable validation | direct | inferred |
-| `dependency-security-contract` | `node scripts/test/dependency-security-contract.test.mjs` | `CI` portable validation | direct | tracked contract test |
-| `api-route-authorization-contract` | `node scripts/test/api-route-authorization-contract.test.mjs` | `CI` portable validation | direct | inferred |
-| `skill-mirror-sync-contract` | `node scripts/test/skill-mirror-sync-contract.test.mjs` | `CI` portable validation | direct | inferred |
-| `public-repository-boundary` | `node scripts/test/public-repository-boundary.test.mjs` | `CI` portable validation | direct | inferred |
-| `patched-dependencies-contract` | `node scripts/test/patched-dependencies.test.mjs` | `CI` portable validation | direct | inferred |
-| `patched-dependencies` | `node scripts/check-patched-dependencies.mjs` | `CI` portable validation | direct | inferred |
-| `tsc` | `pnpm run typecheck:libs && pnpm -r --filter "./artifacts/**" --filter "./scripts" --if-present run typecheck` | `CI` portable validation | direct | inferred |
-| `lint` | `node scripts/check-db-reachability.mjs && pnpm --filter @workspace/parts-id run lint && pnpm --filter @workspace/api-server run lint && pnpm --filter @workspace/mockup-sandbox run lint && pnpm run lint:libs` | `CI` portable validation with the PostgreSQL service and test database environment | direct | inferred |
-| `lint-mocks` | `pnpm --filter @workspace/scripts run lint:mocks` | `CI` portable validation | direct | inferred |
-| `tsconfig-check` | `pnpm --filter @workspace/scripts run tsconfig:check` | `CI` portable validation | direct | inferred |
-| `port-authority-contract` | `node scripts/test-port-authority.mjs` | `CI` portable validation | direct | inferred |
-| `port-guard` | `node scripts/serial-lock.mjs --resource ports --priority 1 -- bash scripts/check-hardcoded-ports.sh` | `CI` portable validation | direct | inferred |
-| `bundle-domain-check` | `pnpm --filter @workspace/parts-id run check:bundle-domain` | `CI` portable validation | direct | inferred |
-| `light-mode-config` | `bash scripts/check-light-mode-config.sh` | `CI` portable validation | direct | inferred |
-| `codegen-check` | `node scripts/serial-lock.mjs --resource codegen --priority 2 -- pnpm --filter @workspace/api-spec run codegen:check` | `CI` portable validation after frozen install | direct | inferred |
-| `spec-check` | `pnpm --filter @workspace/api-spec run spec:check` | `CI` portable validation | direct | inferred |
-| `env-check` | `pnpm --filter @workspace/scripts env:check` | `CI` portable validation | direct | inferred |
-| `privacy-check` | `pnpm --filter @workspace/scripts privacy:check` | `CI` portable validation | direct | inferred |
-| `privacy-check-contract` | `node scripts/test/production-privacy-check.test.mjs` | `CI` portable validation | direct | inferred |
-| `spec-check-tests` | `pnpm --filter @workspace/api-spec test` | `CI` portable validation | package-specific | inferred |
-| `failure-gate-contract` | `node scripts/test/failure-gate-contract.test.mjs` | `CI` portable validation | direct | inferred |
-| `test` | `node scripts/serial-lock.mjs --resource shared-test-results --priority 2 -- pnpm test` | `CI` portable validation; root `pnpm test` invokes `scripts/test-all.sh` | direct | inferred |
-| `serve-proxy-smoke` | `pnpm --filter @workspace/parts-id run test:serve-proxy` | `CI` portable validation | package-specific | inferred |
-| `schema-check` | `pnpm --filter @workspace/db run schema:check` | `CI` portable validation; schema is also prepared before the tier by `push-force` | direct | inferred |
-| `verify-fts` | `pnpm --filter @workspace/db run verify-fts` | `CI` portable validation | direct | inferred |
-| `api-server-coverage` | `node scripts/serial-lock.mjs --resource shared-test-results --priority 2 -- pnpm --filter @workspace/api-server run test:coverage` | `CI` portable validation | package-specific | inferred |
-| `security-audit` | `pnpm audit --audit-level=low` | `CI` portable validation; also `Scheduled security audit` | direct | observed for the duplicate scheduled owner; portable execution remains inferred |
-| `post-merge-health-test` | `bash scripts/test-post-merge.sh` | `CI` portable validation | direct | inferred |
+Every mapped portable row has the same event scope: PR opened, synchronize,
+reopened and ready-for-review; merge-group checks_requested; push to main;
+manual dispatch. There are no path filters or matrix shards. Remote command
+configuration is observed; execution through that configured path is inferred
+until a revision-matched provider run is inspected. “Direct” means the owning
+tier runs the same check, even though the workflow reaches it through the tier
+script. Package-specific rows describe the package subset, not the whole app.
+The five local-only rows do run no-plan guard entry points remotely, but these
+are explicit no-ops for task provenance, not equivalent task validation.
 
-The portable command is not a hidden matrix: it runs the registered steps
-sequentially through `scripts/run-tier.mjs`, fail-fast, under the validation
-serial lock. The `test` step then runs three package suites through
-`scripts/test-all.sh`: `mockup-sandbox` with Vitest (180 seconds),
-`parts-id` with Jest (300 seconds), and `api-server` with Jest (240 seconds),
-with an 18-minute outer cap and JSON diagnostics. Those are package-specific
-legs inside one local command, not GitHub matrix shards.
-
-Additional relevant commands and their remote decisions:
-
-| Local or platform command | Remote evidence/owner | Classification | Confidence |
+| Canonical local check | Remote owner / exact command path | Classification | Confidence |
 |---|---|---|---|
-| `pnpm --filter @workspace/api-spec test` | `CI` through `spec-check-tests` | package-specific | inferred |
-| `pnpm --filter @workspace/parts-id run test` | `CI` through the `parts-id` leg of root `pnpm test` | package-specific | inferred |
-| `pnpm --filter @workspace/api-server run test` | `CI` through the `api-server` leg of root `pnpm test` | package-specific | inferred |
-| `pnpm --filter @workspace/mockup-sandbox exec vitest run` | `CI` through the `mockup-sandbox` leg of root `pnpm test` | package-specific | inferred |
-| `pnpm --filter @workspace/api-server run test:coverage` | `CI` through `api-server-coverage` | package-specific | inferred |
-| `pnpm exec expo prebuild --platform ios --no-install`, `pod install`, and the documented `xcodebuild test` invocation | `LiDAR Measure Tests` / `Run LidarMeasureTests` | package-specific | inferred |
-| `pnpm run test-fast` | Replit `Project` → `test-fast`; no GitHub equivalent for the task gate | local-only with Replit Project-gate dependency | observed |
-| `pnpm run test-standard`, `pnpm run test-standard-plus`, `pnpm run test-heavy` | Named Replit validation workflows; GitHub portable owner uses only `test-standard-plus` | duplicate/local execution surface | observed |
-| Three development-server commands in `.replit` | No GitHub job; they are long-running preview workflows with port readiness | local-only with live service/port dependency | observed |
+| `node-runtime` | canonical portable path → `node scripts/check-node-runtime.mjs` | direct | inferred |
+| `gate-guard` | canonical portable path → `bash scripts/check-gate-integrity.sh` | direct | inferred |
+| `plan-gate-fix` | none; remote runner adds `--allow-no-plan` | local-only: task archive/provenance | observed |
+| `plan-gate-check` | none; remote runner adds `--declared-tier test-standard-plus --allow-no-plan` | local-only: task archive/provenance | observed |
+| `plan-gate-stubs` | none; remote runner adds `--allow-no-plan` | local-only: task archive/provenance | observed |
+| `regression-guard-fix` | none; remote runner adds `--allow-no-plan` | local-only: task declaration/provenance | observed |
+| `regression-guard` | none; remote runner adds `--allow-no-plan` | local-only: task declaration/provenance | observed |
+| `audio-playback-worklet-contract` | canonical portable path → `node scripts/test/audio-playback-worklet-contract.test.mjs` | direct | inferred |
+| `api-suite-floor-contract` | canonical portable path → `node scripts/test/api-suite-floor-contract.test.mjs` | direct | inferred |
+| `protected-map-timeout-contract` | canonical portable path → `node scripts/test/protected-map-timeout-contract.test.mjs` | direct | inferred |
+| `api-fixture-ownership-contract` | canonical portable path → `node scripts/test/api-fixture-ownership-contract.test.mjs` | direct | inferred |
+| `github-actions-contract` | canonical portable path → `node scripts/test/github-actions-contract.test.mjs` | direct | inferred |
+| `validation-runtime-contract` | canonical portable path → `node scripts/test/validation-runtime-contract.test.mjs` | direct | inferred |
+| `validation-parity-contract` | canonical portable path → `node scripts/test/validation-parity-contract.test.mjs` | direct | inferred |
+| `api-route-authorization-contract` | canonical portable path → `node scripts/test/api-route-authorization-contract.test.mjs` | direct | inferred |
+| `ai-provider-startup-export-contract` | canonical portable path → `node scripts/test/ai-provider-startup-export-contract.test.mjs` | direct | inferred |
+| `poe-setup-targeted-correction-contract` | canonical portable path → `node skill-previews/poe-setup/targeted-correction-contract.test.mjs` | direct | inferred |
+| `skill-mirror-status-contract` | canonical portable path → `node scripts/test/skill-mirror-status-contract.test.mjs` | direct | inferred |
+| `canonical-skill-bundle-contract` | canonical portable path → `node scripts/test/canonical-skill-bundle-contract.test.mjs` | direct | inferred |
+| `canonical-skill-bundle-installer` | canonical portable path → `node scripts/test/canonical-skill-bundle-installer.test.mjs` | direct | inferred |
+| `public-repository-boundary` | canonical portable path → `node scripts/test/public-repository-boundary.test.mjs` | direct | inferred |
+| `dependency-security-contract` | canonical portable path → `node scripts/test/dependency-security-contract.test.mjs` | direct | inferred |
+| `parts-id-dependency-contract` | canonical portable path → `node scripts/test/parts-id-dependency-contract.test.mjs` | direct | inferred |
+| `dead-exports-contract` | canonical portable path → `node scripts/test/dead-exports-contract.test.mjs` | direct | inferred |
+| `dead-exports-scan-failure` | canonical portable path → `node scripts/test/dead-exports-scan-failure.test.mjs` | direct | inferred |
+| `dead-code-policy-contract` | canonical portable path → `node scripts/test/dead-code-policy-contract.test.mjs` | direct | inferred |
+| `patched-dependencies-contract` | canonical portable path → `node scripts/test/patched-dependencies.test.mjs` | direct | inferred |
+| `patched-dependencies` | canonical portable path → `node scripts/check-patched-dependencies.mjs` | direct | inferred |
+| `replit-config-contract` | canonical portable path → `node scripts/test/replit-config-contract.test.mjs` | direct | inferred |
+| `tsc` | canonical portable path → `pnpm run typecheck:libs` plus artifact/script typechecks | direct | inferred |
+| `api-spec-typecheck-contract` | canonical portable path → `node scripts/test/api-spec-typecheck-contract.test.mjs` | direct | inferred |
+| `api-spec-typecheck` | canonical portable path → API-spec `typecheck` | package-specific | inferred |
+| `lint` | canonical portable path → DB reachability, three artifact lints, and library lint | direct composite | inferred |
+| `lint-mocks` | canonical portable path → scripts `lint:mocks` | package-specific | inferred |
+| `validation-parser-tests` | canonical portable path → scripts `test:parsers` | package-specific | inferred |
+| `tsconfig-check` | canonical portable path → scripts `tsconfig:check` | package-specific | inferred |
+| `static-validation-boundaries` | canonical portable path → `static-validation-boundaries.test.mjs` via scripts `tsx` | direct | inferred |
+| `port-authority-contract` | canonical portable path → `node scripts/test-port-authority.mjs` | direct | inferred |
+| `port-guard` | canonical portable path → serialized `scripts/check-hardcoded-ports.sh` | direct | inferred |
+| `bundle-domain-check` | canonical portable path → Parts ID `check:bundle-domain` | package-specific | inferred |
+| `browser-bundle-dependency-contract` | canonical portable path → `node scripts/check-browser-bundles.mjs` → each declared mobile/web artifact's `check:browser-bundle` script | package-specific fan-out | inferred |
+| `browser-bundle-contract` | canonical portable path → `node scripts/test/browser-bundle-dependency-contract.test.mjs` | direct contract | inferred |
+| `light-mode-config` | canonical portable path → `bash scripts/check-light-mode-config.sh` | direct | inferred |
+| `ci-validation-parity-contract` | canonical portable path → `node scripts/test/ci-validation-parity-contract.test.mjs` | direct contract | inferred |
+| `ci-validation-parity-revision-contract` | canonical portable path → `node scripts/test/ci-validation-parity-revision-contract.test.mjs` | direct contract preventing stale or malformed report revision metadata | inferred |
+| `codegen-check` | canonical portable path → serialized API-spec `codegen:check` | package-specific | inferred |
+| `spec-check` | canonical portable path → API-spec `spec:check` | package-specific | inferred |
+| `env-check` | canonical portable path → scripts `env:check` | package-specific | inferred |
+| `privacy-check` | canonical portable path → scripts `privacy:check` | package-specific | inferred |
+| `privacy-check-contract` | canonical portable path → `node scripts/test/production-privacy-check.test.mjs` | direct | inferred |
+| `production-database-target` | canonical portable path → production-mode API `check:production-database-target` | target-safety assertion; no production connection | inferred |
+| `spec-check-tests` | canonical portable path → API-spec `test` | package-specific | inferred |
+| `failure-gate-package-sync` | canonical portable path → `node scripts/publish-failure-gate.mjs --check` | direct read-only archive consistency check; historical step name retained | inferred |
+| `failure-gate-contract` | canonical portable path → `node scripts/test/failure-gate-contract.test.mjs` | direct contract; task archive remains local-only | inferred |
+| `protected-map-authorization` | canonical portable path → `DATABASE_ENV=test pnpm --filter @workspace/api-server exec node scripts/run-tests.mjs --runTestsByPath __tests__/protectedMapAuthorization.integration.test.ts` | direct request-level API authorization contract; local Clerk test double and test database only | inferred |
+| `test` | canonical portable path → serialized `node scripts/serial-lock.mjs --resource shared-test-results --priority 2 -- pnpm test` → root `scripts/test-all.sh`: `pnpm --filter @workspace/api-spec run codegen:ensure`; `node scripts/test/api-suite-floor-contract.test.mjs`; timeout-wrapped Canvas Vitest (`180s`), Parts ID Jest (`300s`), and API Server Jest (`240s`) legs writing staged JSON results, published into the run-owned manifest; then `node scripts/test-timeout-report.mjs "$MANIFEST_FILE"` with output saved as `timeout-report.txt` | package-specific fan-out with harness preflight/post-processing, not a CI matrix | inferred |
+| `serve-proxy-smoke` | canonical portable path → Parts ID `test:serve-proxy` | package-specific | inferred |
+| `schema-check` | canonical portable path → DB `schema:check`; CI runs the separate isolated-PostgreSQL prerequisites first | direct | inferred |
+| `verify-fts` | canonical portable path → DB `verify-fts` against isolated PostgreSQL | direct | inferred |
+| `api-server-coverage` | canonical portable path → serialized API Server `test:coverage` | package-specific | inferred |
+| `security-audit` | canonical portable path → `pnpm audit --audit-level=low`; scheduled workflow is a duplicate with no exceptions | direct portable owner plus scheduled duplicate | inferred |
+| `post-merge-health-test` | canonical portable path → `bash scripts/test-post-merge.sh` | contract coverage for the post-merge implementation; does not execute the `.replit`-configured `postMerge` hook or its live service-health behavior | inferred |
+
+The `test` step executes its codegen preflight and API suite-floor preflight,
+then three sequential package legs with 180-second Canvas, 300-second Parts ID,
+and 240-second API Server limits under an 18-minute outer cap. Each leg writes
+JSON results to a per-run staging area and publishes them with a run ID to
+`${TEST_ALL_DIAGNOSTICS_ROOT:-/tmp}/test-all-diagnostics-${RUN_ID}/`, together
+with `manifest.json` and the captured `timeout-report.txt`. This run-ID
+directory survives harness cleanup. CI sets `TEST_ALL_DIAGNOSTICS_ROOT` to
+`/tmp` and uploads files from `/tmp/test-all-diagnostics-*/*` after validation.
+The outer watchdog owns process trees and has an 18-minute cap. The
+`api-suite-floor-contract` command is also a separate canonical
+`standard-plus` member above; its second execution inside `scripts/test-all.sh`
+is required nested harness coverage, not an additional tier member. Partial
+package coverage is not claimed as full tier parity.
+
+Nested command detail from the current scripts:
+
+- Root `pretypecheck:libs` first runs API-spec `codegen:ensure`; `tsc` then
+  builds libraries and runs artifact/script typechecks. Parts ID generates
+  router types and checks shim compatibility before its typecheck; API
+  typecheck also covers its test and description-expansion configurations.
+- API-spec `codegen:check` invokes generation, generated-output inventory,
+  generated-file Git diff, spec, barrel and dist checks. It is not just a
+  typecheck.
+- Root tests run Canvas with `pnpm --filter ./artifacts/mockup-sandbox exec
+  vitest run`, and Parts ID/API with the package `run test --` JSON arguments.
+  Parts ID's pretest generates router types. API tests and coverage use the
+  database-mode wrapper, shared-results lock and `scripts/run-tests.mjs`;
+  coverage repeats the API suite with `--coverage`, intentionally adding
+  coverage measurement rather than a separate functional scope.
+- Each harness preflight, suite, result publication and aggregate report uses
+  its own owned-command record. Scratch cleanup must not delete enrolled
+  worker proof before ancestor finalization. This is local containment
+  configuration, not a claim about GitHub artifact availability.
+  The wrapper now removes its own result pointer from the workload environment
+  while preserving parent enrollment and the validation-step token. The parity
+  contract exercises two real outer wrappers and checks both their finalization
+  and each harness's nine distinct command records. Its fixture-only queue and
+  execution bounds account for serialized predecessors; tier limits are unchanged.
+- `failure-gate-package-sync` preserves its historical identifier but executes
+  only `--check`. Archive preparation via `--sync` is outside validation;
+  a stale archive must fail, not silently change the validated inputs.
+
+### Heavy-only coverage
+
+| Canonical local check | Exact local command | Remote decision | Confidence |
+|---|---|---|---|
+| `protected-map-concurrency` | `pnpm --filter @workspace/mockup-sandbox run test:protected-map-smoke` | **absent from remote CI**; intentional heavy-only local stress/concurrency check, not covered by standard-plus or by the protected-map timeout contract | observed |
+
+No partial or similarly named portable check is counted as parity for the
+heavy-only command. Adding remote coverage is outside this report.
 
 ## Failures and confidence
 
-### Targeted repairs
+The current workspace revision has no Actions run: the exact-SHA query returned
+zero runs for `2e0a5b10cd3d138c74f170c7b6b40cc7e09a3ba0`. Do not treat this as a
+pass, a failed run, or evidence that GitHub has not activated the workflow.
+The latest read-only protection response confirms that `CI / required` is the
+strict required status on protected `main`; no workflow was dispatched or rerun.
 
-- **Portable standard-plus:** the local failure was reproduced three times in
-  `searchSlowLinkTimeout.test.tsx`. `SearchScreen` now subscribes to the
-  TanStack Query cache, but that regression test mounted it without a
-  `QueryClientProvider`, producing `No QueryClient set`. The test now mounts a
-  fresh provider-backed client and preserves the same client during rerenders.
-  The remote CI job for `a912897...` failed at the same canonical
-  `pnpm run test-standard-plus` step; GitHub's connected API exposed the failed
-  step but denied the job-log download (`403`), so the provider-side log line
-  cannot be independently quoted here. The source-level cause and local
-  reproduction are exact and targeted.
+The latest CI run on published `main` is push run
+[35305072539](https://github.com/makerdan/EES-Parts-ID/actions/runs/35305072539),
+created 2026-09-18 on `79865dba26bcb283726fcd46e364830c07f2e151`. `Portable
+validation` failed with 12 API suites and 36 tests failing; the job log reports
+missing `immutable_array_to_string(text[], unknown)` and
+`inventory_chip_text(text, text, text, text[])` functions. The current workspace
+workflow provisions and verifies both helpers. It provisions
+`immutable_array_to_string` before schema preparation, and the disposable local
+PostgreSQL harness now uses the same SQL file and verifies its signature. The
+workflow contract checks this setup order without changing tier membership.
 
-- **Scheduled low-threshold audit:** the current audit reports exactly two high
-  findings, both for the pinned image-size package
-  (`GHSA-w3rx-r6r6-pgpr` and `GHSA-5p2g-fcmc-qvqq`). There is no upstream
-  patched release, while the tracked image-size package patch rejects malformed
-  parser inputs described by both advisories. The scheduled workflow ignores
-  only those two advisory IDs until **2026-10-08 UTC**, then fails closed if the
-  exception is not removed or renewed. All other low/moderate/high/critical
-  findings remain fatal.
+The latest scheduled security audit is run
+[48687787500](https://github.com/makerdan/EES-Parts-ID/actions/runs/48687787500),
+created 2026-12-11 on the same published-main SHA. Its job stopped before
+`pnpm audit` because an old temporary audit exception expired on 2026-10-08.
+The current workspace scheduled workflow has no audit exceptions. The local audit
+subsequently surfaced five advisories published on 2026-12-09 and 2026-12-10:
+`protobufjs` 7.6.5 and `css-what` 6.2.2. The selected workspace source now
+resolves `protobufjs` to 7.6.6, preserves Expo 58's required
+`react-native-svg` 15.16.0, and constrains the `css-select` parser to fixed
+`css-what` 8.1.0. Local
+`pnpm audit --audit-level=low` now reports no known vulnerabilities. The
+dependency-security contract rejects the vulnerable floors and checks selector
+matching and safe escaping; the workbook write/read round-trip also passes.
 
-- **LiDAR native command reporting:** the native test step now runs with
-  `if: always()` after CocoaPods, prints the exact `xcodebuild test` command
-  phase, and still exits non-zero when either CocoaPods or `xcodebuild` fails.
-  This prevents a pod-install failure from silently skipping the native test
-  signal without weakening fail-closed behavior.
-
-### Post-fix local validation
-
-- The six affected SearchScreen suites now pass in isolation, including
-  `searchSlowLinkTimeout.test.tsx` and the five additional fixtures that also
-  needed the provider-backed harness.
-- The final local `test-standard-plus` run passed all contract, boundary,
-  dependency-patch, typecheck, lint, codegen, and 173 of 175 package tests.
-  The two remaining Parts ID suites
-  (`photoUploadErrorPartDetailsEditor.test.tsx` and
-  `adminInventoryEditWorkflow.test.tsx`) are unrelated to these changes and
-  were left for their existing photo/edit work.
-- The API-server leg remains an environment/database baseline failure in this
-  checkout: the tier reports no tests after its database setup exits early.
-  Running the API suite explicitly with `DATABASE_ENV=test` reaches 107 suites
-  but has 20 database-backed `500/503` assertion failures. The GitHub workflow
-  supplies an isolated PostgreSQL service and `DATABASE_ENV=test`, so this
-  local-only limitation was not used to weaken the CI contract.
-
-### Current remote run evidence
-
-The following entries are observed read-only GitHub API results collected on
-2026-09-08. Each records the revision, event, workflow/run, job and attempt,
-exact tracked command or condition, result, and local counterpart. The first
-row is the required exact-SHA check; its absence is itself the result that
-blocks completion of the post-merge confirmation.
-
-| Revision | Event and run | Job/attempt and condition | Result | Local counterpart |
-|---|---|---|---|---|
-| `b701d45e6587f65a285929c05e9339f7f73919fb` | [commit lookup](https://api.github.com/repos/makerdan/EES-Parts-ID/commits/b701d45e6587f65a285929c05e9339f7f73919fb) returned HTTP 422; [workflow run query](https://api.github.com/repos/makerdan/EES-Parts-ID/actions/runs?head_sha=b701d45e6587f65a285929c05e9339f7f73919fb&per_page=100) by exact `head_sha` returned zero runs | no run ID, job ID, or attempt exists to inspect | **not observed**; the merged revision is not present on GitHub | target revision; current local checkout is `fe84e34...` |
-| `a91289795b048e1fb6375fda78f5ff7cca65f83e` | push to `main`; [CI run #13](https://github.com/makerdan/EES-Parts-ID/actions/runs/33715076900), run ID `33715076900` | `Portable validation`, job `100522441535`, attempt 1; step `Run the canonical standard-plus validation tier` (`pnpm run test-standard-plus`) | failed; `CI / required`, job `100522672766`, then failed closed at `Fail closed unless portable validation passed` | `pnpm run test-standard-plus`; aggregator has no local test command |
-| `a91289795b048e1fb6375fda78f5ff7cca65f83e` | push to `main`; [LiDAR run #11](https://github.com/makerdan/EES-Parts-ID/actions/runs/33715076909), run ID `33715076909` | `Run LidarMeasureTests`, job `100522553259`, attempt 1; `Pod install` failed and `Run LidarMeasureTests` was skipped | failed before the native test command | Expo prebuild + `pod install` + `xcodebuild test` sequence in `artifacts/parts-id` |
-| `a91289795b048e1fb6375fda78f5ff7cca65f83e` | schedule `2026-09-08`; [Scheduled security audit run #45](https://github.com/makerdan/EES-Parts-ID/actions/runs/34227271068), run ID `34227271068` | `Daily dependency audit (low+)`, job `102064354547`, attempt 1; `Audit dependencies (fail on low/moderate/high/critical)` | failed; fresh scheduled result, but not for the task SHA, so it cannot confirm the bounded two-advisory exception on `b701d45...` | `security-audit`: `pnpm audit --audit-level=low` |
-| `a91289795b048e1fb6375fda78f5ff7cca65f83e` | schedule `2026-09-07`; [Scheduled security audit run #44](https://github.com/makerdan/EES-Parts-ID/actions/runs/34130561665), run ID `34130561665` | `Daily security audit (low+)`, job `101769396869`, attempt 1; `pnpm audit --audit-level=low` | failed | `security-audit`: `pnpm audit --audit-level=low` |
-| `a91289795b048e1fb6375fda78f5ff7cca65f83e` | schedule `2026-09-07`; [Sync README run #10](https://github.com/makerdan/EES-Parts-ID/actions/runs/34127383358), run ID `34127383358` | `Copy replit.md → README.md`, job `101759139278`, attempt 1; copy/branch maintenance steps completed | passed | no local validation counterpart; maintenance-only |
-| `c4f6284beaa690b03e4849cbd98c35966e4eb90c` | pull request; [CI run #16](https://github.com/makerdan/EES-Parts-ID/actions/runs/33840964946), run ID `33840964946` | `Portable validation`, job `100922996328`, attempt 1; standard-plus step failed; aggregator job `100923816520` failed closed | failed | `pnpm run test-standard-plus` |
-| `c4f6284beaa690b03e4849cbd98c35966e4eb90c` | pull request; [LiDAR run #14](https://github.com/makerdan/EES-Parts-ID/actions/runs/33840964952), run ID `33840964952` | `Run LidarMeasureTests`, job `100922996290`, attempt 1; `Pod install` failed and native test was skipped | failed | Expo/CocoaPods/xcodebuild sequence |
-
-The GitHub job API exposed the failed steps and results but not the underlying
-log lines: provider job-log requests returned HTTP 403 for the portable,
-required, LiDAR, and scheduled-audit jobs. The provider-side log detail is
-therefore **unknown**. The portable cause is exact from the local reproduction
-and source inspection, and the bounded audit exception is exact from the
-tracked workflow and local audit evidence: it covers only the two named
-`image-size` advisories. Neither conclusion is a fresh exact-SHA provider
-result.
-
-The target revision `b701d45e...` has no matching remote run evidence. A fresh
-exact-SHA GitHub run must be captured after the revision is merged/pushed; no
-remote pass is claimed here. Current
-branch-policy evidence is available for `main`: the API returned required
-status context `CI / required`, `strict: true`, enabled administrator
-enforcement, blocked force-pushes and deletions, and required conversation
-resolution. The API returned no rulesets. Whether a merge queue is enabled,
-which exact merge-queue policy is active, and whether any other checks are
-required are **unknown** because no merge-group run or independent merge-queue
-policy source was available. No claim of current pass status is made from YAML,
-workflow names, badges, or dated documents.
+These remote failures belong to the older published-main revision, not to the
+workspace SHA. No CI or scheduled-audit result is claimed for the analyzed
+workspace commit. The owner approved a new protected snapshot review PR; it has
+not been created yet. Its normal pull-request event will provide the first
+revision-specific remote result. Direct workflow dispatch and branch-policy
+changes remain out of scope.
 
 ## Coverage decisions
 
-1. **Portable owner:** `CI` / `Portable validation` is the one remote owner
-   for all portable `standard-plus` rows. It runs the root command once, after
-   installing the frozen lockfile and preparing an isolated PostgreSQL schema.
-2. **Fail-closed owner:** `CI / required` is an aggregator, not a second
-   validation implementation. It is deliberately the only stable required
-   context observed in `main` branch protection.
-3. **Task provenance stays local:** Failure Gate and Regression Guard plan
-   operations require the Replit task archive and task declaration. The remote
-   command's explicit `--allow-no-plan` behavior is documented as a no-op, not
-   counted as remote semantic coverage.
-4. **Package and platform boundaries stay visible:** API-spec tests, the three
-   root-suite package legs, API coverage, and the macOS LiDAR job are labeled
-   package-specific rather than incorrectly described as shards of one matrix.
-5. **Scheduled audit is an intentional duplicate:** the scheduled audit
-   retains an independent daily maintenance signal for the same audit command;
-   it does not own the portable pre-merge check.
-6. **Heavy has no new remote coverage:** `heavy` currently has the same 34
-   registered steps as `standard-plus`; adding another CI job would duplicate
-   coverage without adding a check.
-7. **README synchronization is not validation:** its write-capable maintenance
-   branch and weekly/manual events are excluded from the validation owner map.
-8. **No missing portable row is silently accepted:** every registered
-   standard-plus member appears once above. The existing deterministic contract
-   test independently enforces one row per registered surface in the
-   repository-owned coverage matrix.
+1. `CI` / `Portable validation` is the sole configured remote owner for portable
+   `standard-plus`; its sequential path first runs the seven workflow-only
+   database prerequisites mapped above. `CI / required` aggregates its result
+   and is not duplicate implementation coverage.
+2. The five plan/regression operations remain local-only because an untrusted
+   GitHub checkout lacks Replit task provenance; `--allow-no-plan` is a bypass,
+   not semantic parity.
+3. Package checks and the three root-test legs remain visible as
+   package-specific execution inside one sequential tier, not CI matrix shards.
+4. The scheduled audit is a maintenance duplicate. It is not the portable
+   standard-plus owner and cannot replace its tier result.
+5. README synchronization is maintenance, not validation.
+6. `heavy` is a strict superset: its one additional protected-map concurrency
+   check is explicitly absent remotely. This is an intentional coverage gap,
+   not a claim that the check could never run in CI. The current workflow
+   selects standard-plus; adding heavy coverage is outside this report.
+7. Provider capability and security-control checks are evidence boundaries, not
+   local tier commands. Unavailable current evidence remains unknown.
+8. `post-merge-health-test` is portable contract coverage only. CI runs the
+   test harness and its mocks/structural assertions; it does not invoke the
+   `.replit` `postMerge` hook. The hook's platform-specific behavior—conditional
+   dependency/schema work, code generation and settling, live API and sibling
+   service probes, viewBox verification, Failure Gate refresh, protected
+   synchronization, and API restart/recovery—therefore remains unexecuted
+   remotely and is not claimed as direct parity. The complete hook inventory
+   and its unavailable live evidence are recorded separately below.
 
 ## Gaps, risks, and next actions
 
-### Gaps and risks
+- The CI helper setup is fixed in the selected workspace source, but has no
+  GitHub run yet. The old published-main failures remain until the approved
+  snapshot PR is opened and reviewed.
+- The workspace source is 3,610 commits ahead and 2,511 behind published
+  `main`; its tree differs across 1,765 files. Do not merge the histories or
+  update the old draft snapshot PR #11. A new snapshot review branch will be
+  based on protected `main`, contain only the tracked workspace tree, and be
+  checked for exact tree identity before publishing.
+- After the normal review event, query that exact snapshot commit's CI run,
+  attempt, jobs, and logs. Never dispatch or rerun a workflow to manufacture
+  evidence.
+- GitHub runs the workflow-only database prerequisites and then
+  `standard-plus`, not `heavy`; protected-map concurrency therefore has no
+  remote owner.
+- Task-plan checks, the Replit Project gate, and development workflows depend on
+  local platform context and intentionally have no GitHub equivalent.
+- CI database checks use an isolated PostgreSQL service and say nothing about
+  production database state.
+- The CI artifact upload now targets `/tmp/test-all-diagnostics-*/*`. The
+  bounded harness fixture verifies that a run-ID-scoped manifest, suite
+  evidence, and timeout report survive harness cleanup until CI can upload
+  them. The upload remains diagnostic-only and is configured to continue on
+  missing files or upload errors.
+- Any future evidence refresh must query the exact revision, record workflow,
+  run, attempt, job, and bounded failure evidence, and label inaccessible or
+  mismatched responses unknown. Extend the existing owning tier or harness
+  if a gap is approved, rather than adding a duplicate workflow. It must
+  remain read-only.
 
-- The fresh exact-SHA recheck still found no GitHub run for target revision
-  `b701d45...`; remote evidence is revision-specific and currently describes
-  only `a912897...` and the older pull-request revision.
-- The underlying log detail for the observed portable-tier, CocoaPods, and
-  audit failures was not available through the inspected job response. Root
-  causes remain unknown.
-- Merge-group activation and the complete current merge policy are unknown.
-  The tracked `merge_group` trigger alone is not evidence that a queue is
-  enabled or that its checks are required.
-- The Replit Project gate, task-plan provenance checks, development servers,
-  database reachability, and native toolchains do not have a GitHub equivalent.
-  Their local ownership must remain explicit.
-- The portable workflow performs a schema push against an isolated PostgreSQL
-  service. That is suitable for validation but is not evidence about production
-  schema state.
-- The README maintenance workflow has `contents: write` by design. It is
-  isolated from pull-request code and pushes only its automation branch, but
-  its branch protection and review outcome are not part of validation parity.
+No action in this section authorizes dispatching workflows, changing policy, or
+adding coverage.
 
-### Bounded next actions
+## Platform-owned post-merge hook evidence
 
-1. After `b701d45...` is pushed to GitHub, capture one pull-request or
-   default-branch run for that exact SHA, including the full portable job logs,
-   the scheduled audit result, the LiDAR native-command step, and all
-   required/aggregator results. Do not substitute the current remote `main`
-   SHA or a historical run.
-2. Query and record the provider's merge-queue/ruleset policy source
-   independently; leave it unknown until the API exposes a definitive result.
-3. When the portable or native failures recur, record the exact log line,
-   revision, run attempt, and local command in the failure baseline rather than
-   inferring a cause from the failed step name.
-4. Keep the existing local `test-fast` task validation and Replit Project gate
-   as the owner of task provenance and local-only checks; do not add duplicate
-   GitHub jobs for those dependencies.
+The configured hook is `scripts/post-merge.sh` (configured hook:
+`scripts/post-merge.sh`) from `.replit`'s `[postMerge]` block. This is a
+platform-owned live verification path, not a GitHub workflow. It was not
+executed while collecting this report; its live results are therefore
+**unavailable** and **hook-specific**. Portable CI does not execute the
+configured hook, and the portable `post-merge-health-test` row above must not
+be treated as evidence that these responsibilities ran.
 
-No action above triggers, reruns, cancels, dispatches, approves, or changes a
-remote workflow or policy.
+| Responsibility | Hook evidence | Portable CI evidence | Classification | Confidence |
+|---|---|---|---|---|
+| `dependency-install` | conditional frozen install when `pnpm-lock.yaml` changes; background process has a 120-second timeout, is awaited before dependent work, and is terminated on early exit | unavailable — portable CI installs through the shared GitHub setup action, not the hook | hook-specific, remote hook absent | observed configuration; unknown live result |
+| `schema-sync` | conditional development schema push when `lib/db/src/schema` changes | unavailable — portable CI uses its isolated database prerequisites instead | hook-specific, remote hook absent | observed configuration; unknown live result |
+| `fts-verification` | development full-text-search verification after schema synchronization | unavailable — not invoked by portable CI | hook-specific, remote hook absent | observed configuration; unknown live result |
+| `api-activity-gate` | when `PORT` is unset, reads API activity at entry; defers live checks if known paused and fails closed if activity is indeterminate | unavailable — portable CI does not manage Replit workflow state | hook-specific, remote hook absent | observed configuration; unknown live result |
+| `generated-output-recovery` | checks generated-output inventory before and after codegen; warns before repair and fails if the postflight inventory remains invalid | unavailable — portable CI uses codegen contracts, not the live recovery hook | hook-specific, remote hook absent | observed configuration; unknown live result |
+| `codegen` | serialized API client `codegen:fix`, then bounded watcher settle polling when the API was active | unavailable — portable CI uses its contract checks, not the live hook | hook-specific, remote hook absent | observed configuration; unknown live result |
+| `failure-gate-refresh` | runs the Failure Gate package sync and commits the tracked package if it changed | unavailable — not invoked by portable CI | hook-specific, remote hook absent | observed configuration; unknown live result |
+| `protected-sync` | invokes the protected GitHub synchronization helper; policy refusal is handled without writing or bypassing the snapshot-PR boundary | unavailable — not invoked by portable CI | hook-specific, remote hook absent | observed configuration; unknown live result |
+| `api-health` | checks the live API health endpoint before and after recovery when the API was active at entry | unavailable — portable CI has no live Replit API process | hook-specific, remote hook absent | observed configuration; unknown live result |
+| `sibling-services` | warn-only probes for Canvas and Expo through their platform domains after healthy API checks | unavailable — portable CI has no Replit sibling-service domains | hook-specific, remote hook absent | observed configuration; unknown live result |
+| `viewbox-sync` | runs the live SVG viewBox/API sync test; missing floor-plan response is handled as a skip by the test | unavailable — not invoked by portable CI | hook-specific, remote hook absent | observed configuration; unknown live result |
+| `restart-recovery` | frees the registered API port through Port Authority and verifies the supervisor restart with a second health check | unavailable — portable CI does not own the Replit workflow process | hook-specific, remote hook absent | observed configuration; unknown live result |
+
+This table is a completeness boundary: if the configured hook gains another
+recognized platform-owned responsibility, the parity contract fails until the
+responsibility is documented here. No unavailable hook result is promoted to
+portable CI coverage.
 
 ## Read-only evidence collector contract
 
-The optional evidence collector accepts a repository identity and one exact
-40-character revision SHA. It records only runs whose `head_sha` matches that
-revision and emits a compact bundle containing:
+The optional collector accepts a repository identity and one exact 40-character
+revision. It follows provider pagination for workflow runs and jobs until all
+pages are read, retains only matching `head_sha` runs, and records workflow
+path, run/attempt, event, status, conclusion, bounded timestamps, job identity,
+and bounded failure evidence. Provider-denied logs are `withheld`; missing
+detail is `unavailable`; neither is a pass. If a later page cannot be read, the
+returned bundle is explicitly marked `complete: false` and `truncated: true`;
+partial evidence must remain unknown rather than being treated as complete.
+Pagination diagnostics retain the failed stage and page, and jobs-page failures
+also identify the affected workflow run and attempt without retaining provider
+error text.
 
-- repository and exact revision identity;
-- workflow name/path/id, run id/attempt, event, status, conclusion, and bounded
-  lifecycle timestamps;
-- job name/id, conclusion, and bounded failure evidence; and
-- the policy and permission context used for the capture.
-
-Failure evidence is capped at 2,000 characters by default and redacts common
-credential-like assignments. A failed job with a provider denial is reported
-as `failureEvidence.status: "withheld"` with the HTTP status when available.
-That state is distinct from a failed conclusion with available detail, a failed
-conclusion with no supplied detail (`"unavailable"`), and a run that was not
-observed. The collector does not dispatch, retry, cancel, approve, mutate, or
-download an unbounded log.
-
-Protection snapshots are valid only when their repository, exact revision,
-policy, and permission context all match the current read-only context.
-Missing or changed context returns `stale`; it is never treated as current
-because a historical snapshot happened to report enabled controls.
+Protection evidence is current only when repository, exact revision, policy,
+and permission context all match the read-only re-check. Missing or changed
+context is `stale`. The collector does not dispatch, retry, cancel, approve,
+mutate, or download unbounded logs.

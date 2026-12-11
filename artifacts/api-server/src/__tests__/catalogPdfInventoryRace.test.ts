@@ -14,6 +14,7 @@ import { db, inventoryTable } from "@workspace/db";
 import {
   cleanupFixtures,
   seedFixtures,
+  workerQualifiedUserId,
 } from "../../__tests__/helpers/testDb";
 
 // ── Teardown ──────────────────────────────────────────────────────────────────
@@ -67,7 +68,7 @@ describe("inventory UPDATE optimistic-locking guard", () => {
     const [row] = await seedFixtures([
       {
         vendor: "EATON",
-        catalog: "JEST-ITG-RACE-FIRST",
+        catalog: workerQualifiedUserId("JEST-ITG-RACE-FIRST"),
         description: "Original description",
       },
     ]);
@@ -91,7 +92,7 @@ describe("inventory UPDATE optimistic-locking guard", () => {
     const [row] = await seedFixtures([
       {
         vendor: "EATON",
-        catalog: "JEST-ITG-RACE-HIGHER",
+        catalog: workerQualifiedUserId("JEST-ITG-RACE-HIGHER"),
         description: "Original description",
       },
     ]);
@@ -127,7 +128,7 @@ describe("inventory UPDATE optimistic-locking guard", () => {
     const [row] = await seedFixtures([
       {
         vendor: "EATON",
-        catalog: "JEST-ITG-RACE-LOWER",
+        catalog: workerQualifiedUserId("JEST-ITG-RACE-LOWER"),
         description: "Original description",
       },
     ]);
@@ -164,7 +165,7 @@ describe("inventory UPDATE optimistic-locking guard", () => {
     const [row] = await seedFixtures([
       {
         vendor: "EATON",
-        catalog: "JEST-ITG-RACE-EQUAL",
+        catalog: workerQualifiedUserId("JEST-ITG-RACE-EQUAL"),
         description: "Original description",
       },
     ]);
