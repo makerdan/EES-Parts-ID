@@ -54,19 +54,50 @@ authorization and cancellation. No native adapter is required.
    Only its terminal PASSED result counts. Do not run a second broad completion run.
    When the validation service supports command IDs but no environment map, first
    run `node scripts/task-admission.mjs completion "$TASK_PLAN_FILE"`. This queues
-   one task-context transport file, not a new binding or authorization. Keep the
-   registered command unchanged. Under the validation lock the runner rechecks
-   its seal, revision and tier, consumes it once, and records the used context.
-   Wrong-tier or stale context fails closed. Do not queue competing completions;
-   an existing unconsumed transport is an explicit conflict, never overwritten.
-    Producer rejection leaves any pending transport unchanged and creates none
-    when absent.
+   one durable task-context handoff, not a new binding or authorization. Keep the
+   registered command unchanged. The platform may start every registered tier
+   in any order, so the decision is order-independent. The handoff is not a
+   consume-once record: read-only checks and rejected starts leave it unchanged:
+   - The handoff stays in place as `pending`, then `claimed` by exactly one run,
+     then `finished` with that run's recorded outcome. Readers never consume,
+     delete, or rename it.
+   - Each plan-less tier start is checked read-only before queueing for the
+     validation lock and again under the lock. A wrong tier is rejected
+     promptly, naming the bound tier and stating the run is not bound to this
+     task. The bound tier claims the handoff once (seal, revision and tier are
+     rechecked first); any repeat start for that handoff, while the claimed run
+     is active or after its terminal result, is rejected as a duplicate. These
+     rejections exit non-zero and are not validation passes.
+   - While any handoff record exists, no start falls back to ad-hoc mode.
+     Rejections exit non-zero and never report a pass. Steps of the claimed run
+     inherit a private claim token, so nested fixture runners are not counted
+     as separate starts.
+   - Stale (for example after amendment), tampered, unreadable or partially
+     archived records fail closed for every tier; preserve them.
+   A new completion request is accepted only when no handoff is pending or
+   actively claimed. It archives a finished handoff, an unclaimed handoff for a
+   superseded revision of the same task, or a claim whose run was killed without
+   a result (recorded as non-passing `INTERRUPTED`). Other conflicts are rejected
+   and leave the existing records unchanged (`EEXIST` for a pending handoff).
+   Archives live under `.local/failure-gate/completion-history/`.
 
-   Finish maintenance fixtures before queuing that one-shot transport. Synthetic
-   no-plan runner probes executed in the workspace can consume a pending real
-   completion context. After a merge interruption, inspect whether the transport
-   remains pending before running maintenance checks; do not delete or overwrite
-   it by hand. Queue the final context only after preparation has finished.
+   Finish maintenance fixtures before queuing the handoff. Plan-less runner
+   probes executed in the workspace are rejected while a handoff exists. After a
+   merge interruption, inspect the handoff state with
+   `node scripts/task-admission.mjs handoff-status` before running maintenance
+   checks; do not read, delete or overwrite the record files by hand. Queue the
+   final context only after preparation has finished.
+
+   `handoff-status` is strictly read-only: it takes no lock and never creates,
+   claims, finishes or archives a record, so it is safe while a tier runs. It
+   prints JSON with `state` (`none`, `pending`, `claimed`, `finished` or
+   `rejected`), the bound tier, task ID, revision, handoff ID, claimant PID and
+   liveness (`alive` or `gone`), and any recorded outcome. Corrupt, unreadable,
+   tampered, orphaned (claim or result without its handoff) and stale records
+   are reported as `rejected` with `failClosed: true` and the same
+   `ADMISSION BLOCKED` reason the runner gives, and the command exits 3. A
+   `claimed` state whose claimant is `gone` is recorded `INTERRUPTED` by the next
+   completion request. The status grants no admission and is not a pass.
 6. Amend with a complete separate candidate preserving the ID:
    `node scripts/task-admission.mjs amend "$TASK_PLAN_FILE" --candidate path.md --reason "reason"`.
    It runs strict guards before appending a revision; tier changes are explicitly

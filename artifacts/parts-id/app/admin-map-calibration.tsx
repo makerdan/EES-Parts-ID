@@ -440,7 +440,10 @@ export default function AdminMapCalibrationScreen() {
             const result = await deleteAnchor(slot);
             setDeleting((prev) => { const next = [...prev]; next[idx] = false; return next; });
             if (!result.ok) {
-              Alert.alert("Could not clear anchor", "Check your connection and try again.");
+              Alert.alert(
+                "Could not clear anchor",
+                result.kind === "rejected" ? result.message : "Check your connection and try again.",
+              );
             }
           },
         },
@@ -482,7 +485,10 @@ export default function AdminMapCalibrationScreen() {
       setSavedSlot((prev) => { const next = [...prev] as typeof prev; next[idx] = true; return next; });
       setSaveErrorSlot((prev) => { const next = [...prev] as typeof prev; next[idx] = null; return next; });
     } else {
-      setSaveErrorSlot((prev) => { const next = [...prev] as typeof prev; next[idx] = "Could not save — check your connection."; return next; });
+      const message = result.kind === "rejected"
+        ? result.message
+        : "Could not save — check your connection.";
+      setSaveErrorSlot((prev) => { const next = [...prev] as typeof prev; next[idx] = message; return next; });
     }
   }, [savingSlot, hasMalformedCoordinate, svgCoords, forms, upsertAnchor]);
 

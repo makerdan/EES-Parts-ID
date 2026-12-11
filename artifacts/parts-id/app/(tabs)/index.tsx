@@ -2450,7 +2450,7 @@ export default function SearchScreen() {
                 accessibilityRole="button"
                 accessibilityState={{ disabled: searchMutation.isPending || !canSearch, busy: searchMutation.isPending }}
               >
-                <Text style={[styles.searchBarSearchBtnText, { color: '#000' }]}>
+                <Text style={[styles.searchBarSearchBtnText, { color: colors.foreground }]}>
                   {searchMutation.isPending ? "…" : "🔍 Search"}
                 </Text>
               </Pressable>

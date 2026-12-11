@@ -130,13 +130,17 @@ exit 99
    rejectedUnchanged(["completion", admitted.planPath], context, /EEXIST/);
   const transport = spawnSync(process.execPath, ["--input-type=module", "-e", `
     import assert from "node:assert/strict";
-    import { consumeCompletionContext } from "./scripts/lib/task-admission.mjs";
-    assert.throws(()=>consumeCompletionContext("heavy"), /another tier/);
-    const context=consumeCompletionContext("standard");
-    assert.equal(context.VALIDATION_RESUME_ATTEMPT, ${JSON.stringify(resumeFixtureId)});
-    assert.equal(context.TASK_LOCAL_ID,${JSON.stringify(admitted.id)});
-    assert.equal(consumeCompletionContext("standard"),null);
-  `], {cwd:fixture,encoding:"utf8",timeout:10_000});
+    import { claimCompletionHandoff, finishCompletionHandoff, inspectCompletionHandoff } from "./scripts/lib/task-admission.mjs";
+    const locked = { SERIAL_LOCK_HELD_RESOURCES: "validation" };
+    assert.throws(()=>inspectCompletionHandoff("heavy"), /test-heavy is not bound to this task.*bound to test-standard/);
+    assert.throws(()=>claimCompletionHandoff("standard", {}), /validation lock/);
+    const accepted=claimCompletionHandoff("standard", locked);
+    assert.equal(accepted.env.VALIDATION_RESUME_ATTEMPT, ${JSON.stringify(resumeFixtureId)});
+    assert.equal(accepted.env.TASK_LOCAL_ID,${JSON.stringify(admitted.id)});
+    assert.throws(()=>claimCompletionHandoff("standard", locked), /Duplicate start.*already claimed/);
+    finishCompletionHandoff(accepted.claim, "FAILED");
+    assert.throws(()=>claimCompletionHandoff("standard", locked), /terminal result .FAILED.*new completion request/);
+  `], {cwd:fixture,encoding:"utf8",timeout:10_000,env:{...process.env,TASK_TIER_RUN_PID:"",TASK_HANDOFF_CLAIM:""}});
   assert.equal(transport.status, 0, transport.stderr);
    // Workload drift cannot turn an existing seal into a successful provision.
    const manifest = join(fixture, "scripts/validation-steps.mjs");

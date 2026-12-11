@@ -150,9 +150,12 @@ export function assertTierLock({ planFile = process.env.TASK_PLAN_FILE, requeste
     if (allowNoPlan) {
       return { ok: true, tier: requested, command: `test-${requested}`, bypassed: true };
     }
+    const contextGuidance = requested === "fast"
+      ? "use --allow-no-plan only for explicit ad-hoc validation"
+      : `run a bound task with its plan context, or use \`pnpm run test-${requested}:adhoc\` for explicit ad-hoc validation`;
     return {
       ok: false,
-      error: "TIER-LOCK VIOLATION: TASK_PLAN_FILE is required; use --allow-no-plan only for explicit ad-hoc validation",
+      error: `TIER-LOCK VIOLATION: TASK_PLAN_FILE is required for test-${requested}; ${contextGuidance}`,
     };
   }
   const plan = resolvePlanTier(planFile);

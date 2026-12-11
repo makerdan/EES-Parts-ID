@@ -89,7 +89,8 @@ describe("floor-plan SVG security boundary", () => {
       '<rect id="valid-floor" width="100" height="50" onclick="run()" style="fill:url(https://example.invalid/pixel)"/>' +
       '<rect id="unsafe-presentation-url" fill="url&#x28;https://example.invalid/pixel&#x29;"/>' +
       "<a href='java&#x73;cript:run()'><path id='linked-floor' d='M0 0H10'/></a>" +
-      '<use xlink:href="java&#x09;script:run()"/>' +
+      '<use id="unsafe-control-uri" xlink:href="java&#x09;script:run()"/>' +
+      '<use id="safe-local-reference" href="#valid-floor"/>' +
       '<image href="data&#x3a;text/html,active"/>' +
       '<path id="safe-reference" fill="url(#local-gradient)"/>' +
       "</svg>";
@@ -104,13 +105,17 @@ describe("floor-plan SVG security boundary", () => {
     expect(mockStoredSvg).toContain('id="linked-floor"');
     expect(mockStoredSvg).toContain('id="safe-reference"');
     expect(mockStoredSvg).toContain('fill="url(#local-gradient)"');
+    expect(mockStoredSvg).toMatch(/<use id="unsafe-control-uri"[^>]*\/>/);
+    expect(mockStoredSvg).not.toMatch(/<use id="unsafe-control-uri"[^>]*href=/i);
+    expect(mockStoredSvg).toMatch(
+      /<use id="safe-local-reference"[^>]*href="#valid-floor"[^>]*\/>/,
+    );
     expect(mockStoredSvg).toMatch(/<rect id="unsafe-presentation-url"[^>]*\/>/);
     expect(mockStoredSvg).not.toMatch(/<rect id="unsafe-presentation-url"[^>]*fill=/i);
 
     expect(sanitizeFloorPlanSvg(mockStoredSvg)).toBe(mockStoredSvg);
     expect(mockStoredSvg).not.toMatch(/<script\b|<foreignObject\b|javascript:|data:text\/html|https:\/\/example\.invalid/i);
     expect(mockStoredSvg).not.toMatch(/\bon[a-z]+\s*=/i);
-    expect(mockStoredSvg).not.toMatch(/\bhref\s*=/i);
     expect(upload.body.hash).toBe(mockLatestMeta.hash);
     expect(mockInsertValues).toHaveBeenCalledWith({
       objectPath: "/objects/test/floor-plan.svg",

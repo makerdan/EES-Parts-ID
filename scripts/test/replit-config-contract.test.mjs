@@ -247,6 +247,17 @@ for (const name of validationWorkflowNames) {
     name === "test-standard" ? "pnpm run test-standard:observed" : `pnpm run ${name}`,
   );
 }
+for (const tier of ["standard", "standard-plus", "heavy"]) {
+  assert.equal(
+    typeof JSON.parse(readFileSync(resolve(ROOT, "package.json"), "utf8")).scripts?.[`test-${tier}:adhoc`],
+    "string",
+    `test-${tier}:adhoc must exist as a package command, not a Replit validation workflow`,
+  );
+  assert(
+    !workflows.has(`test-${tier}:adhoc`),
+    `test-${tier}:adhoc must remain outside registered Replit completion workflows`,
+  );
+}
 function assertSingleCompletionTarget(workflowList) {
   const targets = workflowList.filter((workflow) => workflow.metadata?.isValidation === true);
   assert.equal(targets.length, 1, "automatic completion must select exactly one validation tier");

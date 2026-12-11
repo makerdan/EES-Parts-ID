@@ -13,7 +13,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { assertTierLock } from "./lib/tier-lock-check.mjs";
 import { assertTierSteps, getTierSteps } from "./validation-steps.mjs";
-import { consumeCompletionContext } from "./lib/task-admission.mjs";
+import { claimCompletionHandoff, finishCompletionHandoff } from "./lib/task-admission.mjs";
 import { createDisposablePostgres } from "./lib/disposable-postgres.mjs";
 import {
   beginAttempt, currentApplicability, finishAttempt, finishStep, inspectRecovery,
@@ -39,14 +39,33 @@ try {
   console.error(`[run-tier] ${error.message}`);
   process.exit(2);
 }
+// Authoritative handoff recheck under the validation lock. While any handoff
+// record exists, a plan-less start is either the single bound claim or a
+// non-passing rejection; it never falls back to ad-hoc mode.
 if (!process.env.TASK_PLAN_FILE) {
   try {
-    Object.assign(process.env, consumeCompletionContext(tier) ?? {});
+    const handoff = claimCompletionHandoff(tier);
+    if (handoff.decision === "accept") {
+      Object.assign(process.env, handoff.env);
+      console.log(`[run-tier] claimed completion handoff for task ${handoff.handoff.id} revision ${handoff.handoff.revision} (test-${tier})`);
+      // Record the terminal outcome on every exit path of this run. A killed
+      // runner leaves the claim without a result, which still blocks duplicates.
+      process.on("exit", (code) => {
+        try {
+          finishCompletionHandoff(handoff.claim, code === 0 ? "PASSED" : "FAILED");
+        } catch (error) {
+          console.error(`[run-tier] completion handoff outcome was not recorded: ${error.message}`);
+          process.exitCode = 1;
+        }
+      });
+    }
   } catch (error) {
     console.error(`[run-tier] ADMISSION BLOCKED: ${error.message}`);
     process.exit(2);
   }
 }
+// Runners nested in this run's steps are recognized as part of this workload.
+process.env.TASK_TIER_RUN_PID = String(process.pid);
 const lock = assertTierLock({ requestedTier: tier, allowNoPlan });
 if (!lock.ok) {
   console.error(`[run-tier] ${lock.error}`);

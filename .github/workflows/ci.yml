@@ -109,7 +109,7 @@ jobs:
         env:
           BOUNDARY_REQUIRED_REF: ${{ github.ref }}
           BOUNDARY_REQUIRED_COMMIT: ${{ github.sha }}
-        run: pnpm run test-standard-plus
+        run: pnpm run test-standard-plus:adhoc
 
       - name: Report opt-in live Poe provider validation
         if: ${{ always() && env.POE_LIVE_PROVIDER == '1' }}

@@ -2,8 +2,11 @@
 
 This matrix is the repository-owned routing contract. The Replit validation tiers
 remain the local authority; GitHub runs the portable `standard-plus` tier through
-the fail-closed `CI / required` aggregator. GitHub settings and live run status
-are not inferred from this file.
+the explicit `pnpm run test-standard-plus:adhoc` package command and fail-closed
+`CI / required` aggregator. The registered `test-standard-plus` command requires
+task context. In the matrix below, repeated `pnpm run test-standard-plus` labels
+refer to the owning tier, not the literal GitHub command. GitHub settings and live
+run status are not inferred from this file.
 
 The workflow contract discovers its inventory with `git ls-files` under
 `.github/workflows` and validates every tracked path with the shared permission,
@@ -25,7 +28,7 @@ renamed copy; the contract rejects the unclassified workflow, the missing
 aggregator role, and the duplicate `CI / required` status. Adding a tracked
 workflow therefore cannot bypass the shared checks or weaken the stable gate.
 
-| Canonical local check | Remote owner / exact command | Coverage and decision | Event scope | Evidence |
+| Canonical local check | Remote owner / tier | Coverage and decision | Event scope | Evidence |
 |---|---|---|---|---|
 | audio-playback-worklet-contract | `CI / required` → `pnpm run test-standard-plus` | direct portable contract for stop cancellation and consistent playback/silence across output channels | PR, merge queue, main push, manual | inferred from tier manifest |
 | node-runtime | `CI / required` → `pnpm run test-standard-plus` | direct portable check that active Node matches the exact `.node-version` pin and satisfies the bounded Node 24 range in `package.json` `engines.node` | PR, merge queue, main push, manual | inferred from tier manifest |
@@ -45,7 +48,7 @@ workflow therefore cannot bypass the shared checks or weaken the stable gate.
 | skill-mirror-status-contract | `CI / required` → `pnpm run test-standard-plus` | retained portable read-only mirror-status/privacy contract; projection retired | PR, merge queue, main push, manual | inferred from amended tier manifest; not new remote-run evidence |
 | canonical-skill-bundle-contract | `CI / required` → `pnpm run test-standard-plus` | direct portable contract verifying all installed canonical skill-package files against their recorded inventories and SHA-256 digests | PR, merge queue, main push, manual | tracked contract test |
 | canonical-skill-bundle-installer | `CI / required` → `pnpm run test-standard-plus` | direct portable contract for selected archive staging, safe package mapping, metadata exclusion, and preservation of unselected skill directories and runtime mirrors | PR, merge queue, main push, manual | tracked contract test |
-| public-repository-boundary | `CI / required` → `pnpm run test-standard-plus` | direct portable boundary scan; historical findings require owner-led remediation | PR, merge queue, main push, manual | inferred from tier manifest |
+| public-repository-boundary | `CI / required` → `pnpm run test-standard-plus:adhoc` | direct portable boundary scan; historical findings require owner-led remediation | PR, merge queue, main push, manual | inferred from tier manifest |
 | plan-gate-fix | none | local-only: task-plan archive and task provenance are not available in an untrusted PR checkout | local task validation | intentional local-only |
 | plan-gate-check | none | local-only: task-plan tier ceiling is enforced by Replit task validation | local task validation | intentional local-only |
 | plan-gate-stubs | none | local-only: task-plan archive inspection is intentionally excluded | local task validation | intentional local-only |

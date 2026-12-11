@@ -428,6 +428,37 @@ async function renderSearchWithTranslation(isAdmin: boolean) {
 }
 
 describe("SearchScreen — search bar visibility by mode", () => {
+  it("uses a light label on the Search button in dark theme", async () => {
+    const colorsModule = jest.requireMock("@/hooks/useColors") as {
+      useColors: () => Record<string, unknown>;
+    };
+    const palette = (jest.requireActual("@/constants/colors") as {
+      default: { dark: Record<string, unknown>; radius: number };
+    }).default;
+    const originalUseColors = colorsModule.useColors;
+    colorsModule.useColors = () => ({ ...palette.dark, radius: palette.radius });
+
+    let result!: RenderResult;
+    try {
+      ({ result } = await renderSearchScreen());
+      const searchButton = findPressableByLabel(result.root!, "Search");
+      expect(searchButton).not.toBeNull();
+      const label = result.root!.queryAll(
+        (node) =>
+          (node.type as string) === "Text" &&
+          normalizedTreeText(node).trim() === "🔍 Search",
+        { includeSelf: true },
+      )[0];
+      expect(label).toBeDefined();
+      expect((label!.props.style as Array<unknown>).flat()).toContainEqual({
+        color: palette.dark.foreground,
+      });
+    } finally {
+      colorsModule.useColors = originalUseColors;
+      if (result) await result.unmount();
+    }
+  });
+
   it("renders the search bar in the default search mode", async () => {
     let result!: RenderResult;
     ({ result } = await renderSearchScreen());

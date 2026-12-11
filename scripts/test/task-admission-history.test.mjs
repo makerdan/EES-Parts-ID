@@ -254,13 +254,15 @@ exit 0
   ok(cli(["completion", old.planPath, "--resume", "22222222-2222-4222-8222-222222222222"], context));
   const consume = spawnSync(process.execPath, ["--input-type=module", "-e", `
     import assert from "node:assert/strict";
-    import {consumeCompletionContext} from "./scripts/lib/task-admission.mjs";
-    assert.throws(()=>consumeCompletionContext("heavy"), /another tier/);
-    const transported = consumeCompletionContext("standard");
-    assert.equal(transported.TASK_LOCAL_ID,${JSON.stringify(old.id)});
-    assert.equal(transported.VALIDATION_RESUME_ATTEMPT,"22222222-2222-4222-8222-222222222222");
-    assert.equal(consumeCompletionContext("standard"),null);
-  `], { cwd: fixture, encoding: "utf8", timeout: 10_000 });
+    import {claimCompletionHandoff, finishCompletionHandoff} from "./scripts/lib/task-admission.mjs";
+    const locked = { SERIAL_LOCK_HELD_RESOURCES: "validation" };
+    assert.throws(()=>claimCompletionHandoff("heavy", locked), /not bound to this task/);
+    const transported = claimCompletionHandoff("standard", locked);
+    assert.equal(transported.env.TASK_LOCAL_ID,${JSON.stringify(old.id)});
+    assert.equal(transported.env.VALIDATION_RESUME_ATTEMPT,"22222222-2222-4222-8222-222222222222");
+    assert.throws(()=>claimCompletionHandoff("standard", locked), /Duplicate start/);
+    finishCompletionHandoff(transported.claim, "PASSED");
+  `], { cwd: fixture, encoding: "utf8", timeout: 10_000, env: { ...process.env, TASK_TIER_RUN_PID: "", TASK_HANDOFF_CLAIM: "" } });
   assert.equal(consume.status, 0, consume.stderr);
   // Exercise guarded dispatch to an owned fixture sentinel, not a claimed
   // product workload PASS. The root standard run supplies real workload evidence.

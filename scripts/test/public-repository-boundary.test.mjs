@@ -1148,8 +1148,8 @@ export function assertReleaseDocumentation() {
 
   const boundaryStep = getTierSteps("fast").find(([name]) => name === "public-repository-boundary");
   assert(boundaryStep?.[1] === "node scripts/test/public-repository-boundary.test.mjs", "boundary guard is not registered in test-fast");
-  assert(coverage.includes("| public-repository-boundary | `CI / required` → `pnpm run test-standard-plus`"), "boundary guard is not mapped to the existing GitHub validation path");
-  assert((ci.match(/pnpm run test-standard-plus/g) ?? []).length === 1, "CI duplicates or omits the canonical validation tier");
+  assert(coverage.includes("| public-repository-boundary | `CI / required` → `pnpm run test-standard-plus:adhoc`"), "boundary guard is not mapped to the existing GitHub validation path");
+  assert(ci.split("pnpm run test-standard-plus:adhoc").length - 1 === 1, "CI duplicates or omits the explicit standard-plus ad-hoc command");
 }
 
 export function assertSyncHelperFailsClosed({ afterAssertions = () => {} } = {}) {

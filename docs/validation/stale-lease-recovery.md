@@ -62,6 +62,19 @@ with original complete-workload reaping evidence, including interrupted
 terminal-state publication. Prior-boot recovery uses the owner route above,
 not this ordinary proof verifier.
 
+### Completion handoff is separate from a stale lease
+
+The durable completion handoff described in
+[local task admission](task-admission.md#supported-operations) is not a serial
+validation lease and must not be changed or recovered with `--recover`. It
+persists through `pending`, `claimed` and `finished` states: only the bound tier
+can claim it, and wrong-tier or duplicate starts reject without ad-hoc fallback.
+A killed claimant remains recorded without a result; the next supported
+completion request records `INTERRUPTED` and archives that handoff before
+creating another. This is not a pass or lease-recovery proof. Preserve handoff
+records and let the supported completion flow reconcile them; never remove or
+rename them by hand.
+
 The existing host exposes Linux boot identity, process start ticks, PID/mount
 namespaces, private retained worker records and a kernel-backed `flock` guard.
 It does **not** expose an authenticated continuity chain linking an old boot

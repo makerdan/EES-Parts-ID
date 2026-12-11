@@ -103,6 +103,11 @@ let persistedAnchors: MapAnchor[] = [];
 let requestLog: RequestRecord[] = [];
 let failAnchorSetOnce = false;
 let rejectAnchorSetOnce: string | null = null;
+let singleAnchorFailureOnce: {
+  method: "PUT" | "DELETE";
+  status: number;
+  message: string;
+} | null = null;
 let mockFetch: jest.Mock;
 
 function cloneAnchors(anchors: MapAnchor[]): MapAnchor[] {
@@ -185,6 +190,13 @@ function makeFetchFixture(): jest.Mock {
       }
 
       const slot = slotFromUrl(url);
+      if (singleAnchorFailureOnce?.method === "PUT") {
+        const failure = singleAnchorFailureOnce;
+        singleAnchorFailureOnce = null;
+        record.status = failure.status;
+        requestLog.push(record);
+        return jsonResponse(failure.status, { error: failure.message });
+      }
       const savedAnchor: MapAnchor = {
         id: slot,
         name: String(body.name),
@@ -204,6 +216,13 @@ function makeFetchFixture(): jest.Mock {
 
     if (method === "DELETE") {
       const slot = slotFromUrl(url);
+      if (singleAnchorFailureOnce?.method === "DELETE") {
+        const failure = singleAnchorFailureOnce;
+        singleAnchorFailureOnce = null;
+        record.status = failure.status;
+        requestLog.push(record);
+        return jsonResponse(failure.status, { error: failure.message });
+      }
       persistedAnchors = persistedAnchors.filter((anchor) => anchor.id !== slot);
       requestLog.push(record);
       return jsonResponse(200, { deleted: true });
@@ -245,6 +264,7 @@ async function renderScreen(initialAnchors: MapAnchor[]): Promise<RenderResult> 
   requestLog = [];
   failAnchorSetOnce = false;
   rejectAnchorSetOnce = null;
+  singleAnchorFailureOnce = null;
   mockFetch = makeFetchFixture();
   global.fetch = mockFetch as unknown as typeof fetch;
   setBaseUrl("http://api.test");
@@ -353,6 +373,7 @@ beforeEach(() => {
   require("react-native-gesture-handler").__resetTap();
   failAnchorSetOnce = false;
   rejectAnchorSetOnce = null;
+  singleAnchorFailureOnce = null;
 });
 
 afterEach(async () => {
@@ -509,6 +530,105 @@ describe("native map calibration workflow", () => {
     await publishLiveMapSnapshot(activeTree, []);
     expect(activeTree.queryByText("Anchors active")).toBeNull();
     expect(requestMethods()).toEqual(["GET"]);
+    expect(persistedAnchors).toEqual(SAVED_ANCHORS);
+  });
+
+  it("shows the server validation reason when saving one anchor is rejected", async () => {
+    activeTree = await renderScreen(SAVED_ANCHORS);
+    const message = "Anchor world X is outside the valid range";
+    singleAnchorFailureOnce = { method: "PUT", status: 400, message };
+
+    await fireEvent.changeText(activeTree.getByTestId("anchor-1-world-x"), "11");
+    await fireEvent.press(activeTree.getByLabelText("Save anchor 1"));
+    await flushPromises();
+
+    expect(activeTree.getByText(message)).not.toBeNull();
+    expect(activeTree.queryByText(/check your connection/i)).toBeNull();
+    expect(requestLog.filter((request) => request.method === "PUT").at(-1)?.status).toBe(400);
+    expect(persistedAnchors).toEqual(SAVED_ANCHORS);
+  });
+
+  it("keeps the connection message when saving one anchor gets a server error", async () => {
+    activeTree = await renderScreen(SAVED_ANCHORS);
+    singleAnchorFailureOnce = {
+      method: "PUT",
+      status: 503,
+      message: "temporary anchor failure",
+    };
+
+    await fireEvent.changeText(activeTree.getByTestId("anchor-1-world-x"), "11");
+    await fireEvent.press(activeTree.getByLabelText("Save anchor 1"));
+    await flushPromises();
+
+    expect(activeTree.getByText("Could not save — check your connection.")).not.toBeNull();
+    expect(activeTree.queryByText("temporary anchor failure")).toBeNull();
+    expect(requestLog.filter((request) => request.method === "PUT").at(-1)?.status).toBe(503);
+    expect(persistedAnchors).toEqual(SAVED_ANCHORS);
+  });
+
+  it("shows the server validation reason when clearing one anchor is rejected", async () => {
+    activeTree = await renderScreen(SAVED_ANCHORS);
+    const clearButton = findDeleteButton(activeTree!, 1);
+    const message = "Anchor slot cannot be cleared while zones use it";
+    singleAnchorFailureOnce = { method: "DELETE", status: 400, message };
+    let clearAction: (() => Promise<void>) | undefined;
+    (Alert.alert as jest.Mock).mockImplementation(
+      (
+        _title: string,
+        _message: string,
+        buttons?: Array<{ style?: string; onPress?: () => void }>,
+      ) => {
+        clearAction = buttons?.find((button) => button.style === "destructive")?.onPress as
+          (() => Promise<void>) | undefined;
+      },
+    );
+
+    await act(async () => {
+      clearButton.props.onPress();
+      await clearAction?.();
+      await flushPromises();
+    });
+
+    expect(Alert.alert).toHaveBeenLastCalledWith("Could not clear anchor", message);
+    expect(Alert.alert).not.toHaveBeenLastCalledWith(
+      "Could not clear anchor",
+      expect.stringMatching(/connection/i),
+    );
+    expect(requestLog.filter((request) => request.method === "DELETE").at(-1)?.status).toBe(400);
+    expect(persistedAnchors).toEqual(SAVED_ANCHORS);
+  });
+
+  it("keeps the connection message when clearing one anchor gets a server error", async () => {
+    activeTree = await renderScreen(SAVED_ANCHORS);
+    const clearButton = findDeleteButton(activeTree!, 1);
+    singleAnchorFailureOnce = {
+      method: "DELETE",
+      status: 503,
+      message: "temporary clear failure",
+    };
+    let clearAction: (() => Promise<void>) | undefined;
+    (Alert.alert as jest.Mock).mockImplementation(
+      (
+        _title: string,
+        _message: string,
+        buttons?: Array<{ style?: string; onPress?: () => void }>,
+      ) => {
+        clearAction = buttons?.find((button) => button.style === "destructive")?.onPress as
+          (() => Promise<void>) | undefined;
+      },
+    );
+
+    await act(async () => {
+      clearButton.props.onPress();
+      await clearAction?.();
+      await flushPromises();
+    });
+
+    expect(Alert.alert).toHaveBeenLastCalledWith(
+      "Could not clear anchor",
+      "Check your connection and try again.",
+    );
+    expect(requestLog.filter((request) => request.method === "DELETE").at(-1)?.status).toBe(503);
     expect(persistedAnchors).toEqual(SAVED_ANCHORS);
   });
 

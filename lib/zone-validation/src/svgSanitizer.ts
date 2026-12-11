@@ -53,6 +53,19 @@ function decodeCssEscapes(value: string): string {
   );
 }
 
+function removeUriControlCharacters(value: string): string {
+  return Array.from(value)
+    .filter((character) => {
+      const codePoint = character.codePointAt(0);
+      return (
+        codePoint !== undefined &&
+        codePoint > 0x20 &&
+        (codePoint < 0x7f || codePoint > 0x9f)
+      );
+    })
+    .join("");
+}
+
 function hasUnsafeCssResource(value: string): boolean {
   const css = decodeCssEscapes(value).replace(/\/\*[\s\S]*?\*\//g, "");
   if (/@import\b|expression\s*\(/i.test(css)) return true;
@@ -73,8 +86,7 @@ function isSafeUriAttribute(element: Element, attributeName: string, value: stri
   const normalizedName = attributeName.toLowerCase();
   const elementName = element.localName!.toLowerCase();
   // Control characters are stripped on purpose so they cannot split a scheme.
-  // eslint-disable-next-line no-control-regex
-  const compactValue = value.trim().replace(/[\u0000-\u0020\u007f-\u009f]/g, "").toLowerCase();
+  const compactValue = removeUriControlCharacters(value.trim()).toLowerCase();
 
   // Links are not needed by the warehouse map and can trigger same-document or
   // external navigation even when their target is otherwise a safe fragment.

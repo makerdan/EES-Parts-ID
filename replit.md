@@ -146,7 +146,11 @@ When a task agent finishes work:
    Verify the live validation-command list contains only the plan-selected tier.
    A different task tier requires a schema-validated configuration selection,
    not broader dispatch, deleted workloads, or weaker tier guards. The Project
-   run button continues to run only `test-fast`.
+   run button continues to run only `test-fast`. A task plan is bound to exactly
+   one tier: every other tier rejects that task, and a duplicate start of the
+   bound tier also rejects. Wrong-tier starts exit non-zero and appear as failed
+   with a “not bound to this task” message. Duplicate starts also exit
+   non-zero; no rejected start is a validation pass.
 2. Call `startValidationRun` once with the returned one-element `commandIds` array. This applies equally to `test-fast`, `test-standard`, `test-standard-plus`, and `test-heavy`.
 3. Wait for that run to become terminal. Only a run whose overall status and single selected command are both `PASSED` is completion evidence.
 4. Cite the successful run ID when calling `markTaskComplete`. Do not request or allow a second broad completion validation.
@@ -154,7 +158,13 @@ When a task agent finishes work:
    run. Input-integrity failures now report the actual active step and retain
    changed source identities (never contents) in the attempt's `input-drift.json`.
 
-Explicit ad-hoc and remote validation may select one registered tier without a task plan, but those runs are not task-plan-locked completion evidence.
+Only `test-fast` keeps an implicit no-plan fallback, for the Project workflow.
+For intentional ad-hoc checks, use `pnpm run test-standard:adhoc`,
+`pnpm run test-standard-plus:adhoc`, or `pnpm run test-heavy:adhoc` for the
+heavier tiers. Remote CI also uses its explicit ad-hoc command
+(`pnpm run test-standard-plus:adhoc`). These runs are not task-plan-locked
+completion evidence. While a completion handoff exists, no tier may fall back
+to ad-hoc mode.
 
 ### `gate-guard` check
 
@@ -338,6 +348,13 @@ do not authorize ignores. Baseline lifecycle rules are in
 Task validation and completion evidence are locked to the same plan-selected
 registered command. The successful terminal run ID is the completion gate; do
 not start a separate broad completion run.
+
+When the validation service cannot pass task context with its command ID,
+`completion "$TASK_PLAN_FILE"` creates a durable handoff. It remains `pending`,
+then `claimed` by the single accepted bound-tier run, then `finished` with that
+run's result. Other tiers and duplicate starts reject; the handoff is not
+consumed by a read or rejected start. A new completion request archives an
+eligible prior handoff before creating the next one.
 
 Explicit same-environment checkpoint resume and bounded failed-step diagnostics
 use that existing dispatch and transport, not a second runner. Only the two

@@ -20,6 +20,8 @@ import "./task-admission.test.mjs";
 import "./task-admission-history.test.mjs";
 import { contractSources, currentContracts, sha256 } from "../lib/task-admission.mjs";
 import { exerciseGateOwnerIdentity } from "./helpers/gate-owner-identity.mjs";
+import { exerciseCompletionHandoffOrdering } from "./helpers/completion-handoff-ordering.mjs";
+import { exerciseCompletionHandoffStatus } from "./helpers/completion-handoff-status.mjs";
 
 let passed = 0;
 function test(name, fn) {
@@ -35,6 +37,10 @@ function test(name, fn) {
 for (const scenario of ["previous-boot", "same-boot", "legacy"]) {
   test(`per-task owner identity: ${scenario}`, () => exerciseGateOwnerIdentity(scenario));
 }
+test("completion handoff: every four-tier start order, including truly concurrent starts, accepts only the bound tier once; stale handoffs fail closed",
+  () => exerciseCompletionHandoffOrdering());
+test("handoff-status reports none, pending, claimed, finished and fail-closed records without changing any byte",
+  () => exerciseCompletionHandoffStatus());
 function run(script, args = [], env = {}) {
   const childEnv = { ...process.env, ...env };
   for (const [key, value] of Object.entries(env)) {
@@ -412,9 +418,13 @@ try {
     writeFileSync(planPath, planWithoutBaseline());
   });
   test("no-plan tier use fails unless explicitly ad-hoc", () => {
-    assert.equal(assertTierLock({ planFile: "", requestedTier: "standard" }).ok, false);
+    for (const tier of ["standard", "standard-plus", "heavy"]) {
+      const rejected = assertTierLock({ planFile: "", requestedTier: tier });
+      assert.equal(rejected.ok, false);
+      assert.ok(rejected.error.includes(`pnpm run test-${tier}:adhoc`));
+    }
+    assert.equal(assertTierLock({ planFile: "", requestedTier: "fast" }).ok, false);
     assert.equal(assertTierLock({ planFile: "", requestedTier: "standard", allowNoPlan: true }).bypassed, true);
-    assert.equal(run("scripts/run-tier.mjs", ["standard"], { TASK_PLAN_FILE: "" }).status, 2);
   });
   test("tier mismatch is rejected before runner steps", () => {
     assert.equal(assertTierLock({ planFile: planPath, requestedTier: "heavy" }).ok, false);

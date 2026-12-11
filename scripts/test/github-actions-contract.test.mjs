@@ -606,8 +606,11 @@ function validateWorkflowContract(files, coverage) {
       );
     }
   }
-  if (validate && !/run:\s+pnpm run test-standard-plus/.test(validate.text)) {
-    errors.push("ci.yml/validate: canonical validation tier is not run exactly once");
+  if (validate && (validate.text.match(/run:\s+pnpm run test-standard-plus:adhoc\b/g) ?? []).length !== 1) {
+    errors.push("ci.yml/validate: explicit standard-plus ad-hoc command is not run exactly once");
+  }
+  if (validate && /run:\s+pnpm run test-standard-plus(?:\s|$)/m.test(validate.text)) {
+    errors.push("ci.yml/validate: registered standard-plus command must not be used without task context");
   }
   if (validate && !/artifacts\/api-server\/coverage/.test(validate.text)) {
     errors.push("ci.yml/validate: coverage diagnostics are not retained");
@@ -631,7 +634,7 @@ function validateWorkflowContract(files, coverage) {
   if (!/intentional gap|local-only|duplicate|not applicable/i.test(coverage)) {
     errors.push("coverage: table must document non-remote classifications");
   }
-  if (!/pnpm run test-standard-plus/.test(coverage)) errors.push("coverage: portable owner command is undocumented");
+  if (!/pnpm run test-standard-plus:adhoc/.test(coverage)) errors.push("coverage: portable owner ad-hoc command is undocumented");
 
   return errors;
 }

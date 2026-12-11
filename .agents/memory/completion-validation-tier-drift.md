@@ -33,3 +33,15 @@ after successful compiler execution as database setup failures.
 **How to apply:** Separate command success from overall input-integrity rejection.
 Use retained per-path drift evidence when available; a Git-clean tree does not
 establish unchanged filesystem permissions.
+
+Completion validation in this workspace does not inherit the task plan from an
+earlier shell command. A fresh one-shot completion context must be prepared for
+the platform's separately launched validation process.
+
+**Why:** The completion callback's observed command exited at the tier guard
+without a plan context. Preparing a new context immediately before the callback
+let that same command run under the sealed tier and finish successfully.
+
+**How to apply:** Before marking an admitted task complete, prepare its current
+completion context and then invoke the completion callback without consuming
+that context in another tier run first.

@@ -3,7 +3,7 @@
 ## Scope and evidence
 
 **Collection date:** 2026-12-11
-**Repository revision:** `08de3f169785e1cfac981c0616c247eb7885df62`
+**Repository revision:** `9ede584857a98ad937a358762d53902463dce96d`
 
 This report is a read-only parity analysis of the exact local revision above. The
 revision is the checkout analyzed **before this report's commit**, not the hash
@@ -26,20 +26,21 @@ The local command, workflow, and coverage mappings were rechecked on
 2026-12-11 against this revision. This is a fresh analysis, not a metadata-only
 relabel of the older report. The owner selected workspace `main` as the source
 of truth before reconciliation. The analyzed workspace revision is
-`2e0a5b10cd3d138c74f170c7b6b40cc7e09a3ba0`; published protected GitHub `main`
-is `79865dba26bcb283726fcd46e364830c07f2e151`. Their merge base is
-`5b0eedb94b711dbb6d2e8093f3c96d7f8ba95536`, with 3,610 workspace-only and
-2,511 GitHub-only commits. Their trees differ across 1,765 files
-(628,702 insertions and 4,305 deletions). No histories were merged or rewritten.
+`9ede584857a98ad937a358762d53902463dce96d`; published protected GitHub `main`
+is `79865dba26bcb283726fcd46e364830c07f2e151`. The workspace source was rebased
+onto Replit's `main` at `0563e8b7`; that local rebase did not change protected
+GitHub `main` or rewrite its history. The current tracked source is being
+presented through a child snapshot branch based on protected GitHub `main`.
 
 Fresh read-only branch-protection evidence confirms that GitHub `main` is
 protected, requires strict `CI / required`, disables force-pushes and deletions,
 enforces the rule for administrators, and requires conversation resolution.
-The required approving-review count is zero. The existing draft snapshot PR #11
-still represents an older workspace commit and is not evidence for this source.
-There is no Actions run for the analyzed workspace revision. The current
-published-`main` CI and scheduled-audit outcomes are described under Failures
-and confidence; neither is promoted to evidence for this workspace revision.
+The required approving-review count is zero. The older draft snapshot PR #11 was
+not reused. Draft PR #12 is based on protected `main`; its first exact-head run
+is described below. There is no Actions run for the analyzed workspace revision.
+The published-`main` CI and scheduled-audit outcomes are described under
+Failures and confidence; neither is promoted to evidence for this workspace
+revision.
 
 The inspected executable sources are the three workflow definitions, shared
 setup action, root and package scripts, cumulative tier registry, tier runner,
@@ -68,7 +69,7 @@ Confidence vocabulary:
 
 | Workflow/job | Events | Controls and command path | Classification | Confidence |
 |---|---|---|---|---|
-| `CI` / `Portable validation` | PR open/update/reopen/ready; `merge_group` checks; push to `main`; manual | Ubuntu 24.04, 45 minutes, PostgreSQL 16.4, read-only contents, immutable checkout, full-history and pull-ref fetch, frozen install, workflow-only database prerequisites, then exactly `pnpm run test-standard-plus`; PR and merge-group supersession cancels older runs | pull-request/merge-group candidate validation, main-branch monitoring, and manual portable validation; actual execution for this revision unknown | observed |
+| `CI` / `Portable validation` | PR open/update/reopen/ready; `merge_group` checks; push to `main`; manual | Ubuntu 24.04, 45 minutes, PostgreSQL 16.4, read-only contents, immutable checkout, full-history and pull-ref fetch, frozen install, workflow-only database prerequisites, then exactly `pnpm run test-standard-plus:adhoc`; PR and merge-group supersession cancels older runs | pull-request/merge-group candidate validation, main-branch monitoring, and manual portable validation; actual execution for this revision unknown | observed |
 | `CI` / `CI / required` | same `CI` run | five minutes; unconditional aggregator; succeeds only when `needs.validate.result` is `success` | stable fail-closed result aggregator; required by the current strict protected-main policy | observed |
 | `Scheduled security audit` / `Daily dependency audit (low+)` | daily 08:00 UTC; manual | Ubuntu 24.04, 15 minutes, read-only contents, frozen install, `pnpm audit --audit-level=low`, no exceptions | scheduled/manual maintenance; duplicate audit signal, not the portable owner | observed |
 | `Sync README from replit.md` / `Copy replit.md → README.md` | Monday 07:00 UTC; manual | Ubuntu 24.04, 10 minutes, `contents: write`; updates only `automation/sync-readme` and prints a compare URL | scheduled/manual maintenance writer; not validation | observed |
@@ -115,7 +116,7 @@ The tiers are cumulative and contain 45 `fast`, 57 `standard`, 62
 current `standard-plus` member; the workflow-only database prerequisites above
 are intentionally excluded. Except for the five task-provenance rows, the exact
 remote path is `CI` → `Portable validation` →
-`pnpm run test-standard-plus` → `scripts/run-tier.mjs` → the command registered
+`pnpm run test-standard-plus:adhoc` → `scripts/run-tier.mjs` → the command registered
 for that row in `scripts/validation-steps.mjs`.
 
 Every mapped portable row has the same event scope: PR opened, synchronize,
@@ -246,8 +247,8 @@ heavy-only command. Adding remote coverage is outside this report.
 
 ## Failures and confidence
 
-The current workspace revision has no Actions run: the exact-SHA query returned
-zero runs for `2e0a5b10cd3d138c74f170c7b6b40cc7e09a3ba0`. Do not treat this as a
+The analyzed workspace revision has no Actions run: the exact-SHA query returned
+zero runs for `9ede584857a98ad937a358762d53902463dce96d`. Do not treat this as a
 pass, a failed run, or evidence that GitHub has not activated the workflow.
 The latest read-only protection response confirms that `CI / required` is the
 strict required status on protected `main`; no workflow was dispatched or rerun.
@@ -267,8 +268,9 @@ The latest scheduled security audit is run
 [48687787500](https://github.com/makerdan/EES-Parts-ID/actions/runs/48687787500),
 created 2026-12-11 on the same published-main SHA. Its job stopped before
 `pnpm audit` because an old temporary audit exception expired on 2026-10-08.
-The current workspace scheduled workflow has no audit exceptions. The local audit
-subsequently surfaced five advisories published on 2026-12-09 and 2026-12-10:
+The current workspace scheduled workflow has no audit exceptions. The local
+audit subsequently surfaced five advisories published on 2026-12-09 and
+2026-12-10:
 `protobufjs` 7.6.5 and `css-what` 6.2.2. The selected workspace source now
 resolves `protobufjs` to 7.6.6, preserves Expo 58's required
 `react-native-svg` 15.16.0, and constrains the `css-select` parser to fixed
@@ -277,12 +279,20 @@ resolves `protobufjs` to 7.6.6, preserves Expo 58's required
 dependency-security contract rejects the vulnerable floors and checks selector
 matching and safe escaping; the workbook write/read round-trip also passes.
 
-These remote failures belong to the older published-main revision, not to the
-workspace SHA. No CI or scheduled-audit result is claimed for the analyzed
-workspace commit. The owner approved a new protected snapshot review PR; it has
-not been created yet. Its normal pull-request event will provide the first
-revision-specific remote result. Direct workflow dispatch and branch-policy
-changes remain out of scope.
+Draft PR #12 currently points at
+`f01c2c774c53f7ccfa85d420d1b0ff6fa154330f`. Its normal pull-request run
+[48700146180](https://github.com/makerdan/EES-Parts-ID/actions/runs/48700146180)
+completed with failure: `Portable validation` stopped at
+`validation-runtime-contract` because the test could not create
+`.local/tasks/tier-plan-mode-5887.md` when the ignored `.local/tasks` directory
+was absent in GitHub's checkout. The `CI / required` aggregator consequently
+failed. This is an exact-head result for PR #12, not for the analyzed workspace
+revision. The fixture fix is being prepared for a normal PR update; its result
+is not yet available. No workflow was dispatched or rerun.
+
+The GitHub push response also reported 74 Dependabot alerts on protected
+`main` (4 critical, 27 high, 30 moderate, 13 low). That alert count belongs to
+the default branch and is not an audit result for this workspace revision.
 
 ## Coverage decisions
 
@@ -315,17 +325,18 @@ changes remain out of scope.
 
 ## Gaps, risks, and next actions
 
-- The CI helper setup is fixed in the selected workspace source, but has no
-  GitHub run yet. The old published-main failures remain until the approved
-  snapshot PR is opened and reviewed.
-- The workspace source is 3,610 commits ahead and 2,511 behind published
-  `main`; its tree differs across 1,765 files. Do not merge the histories or
-  update the old draft snapshot PR #11. A new snapshot review branch will be
-  based on protected `main`, contain only the tracked workspace tree, and be
-  checked for exact tree identity before publishing.
-- After the normal review event, query that exact snapshot commit's CI run,
-  attempt, jobs, and logs. Never dispatch or rerun a workflow to manufacture
-  evidence.
+- **Exact workspace run — owner: CI maintainer.** The analyzed workspace
+  revision `9ede584857a98ad937a358762d53902463dce96d` has no Actions run.
+  Review the next normal PR update's exact-head run, attempt, jobs, and logs.
+  Never dispatch or rerun a workflow to manufacture evidence.
+- **PR #12 validation failure — owner: CI maintainer.** The existing draft
+  head's run `48700146180` failed when the runtime contract tried to write into
+  the absent ignored `.local/tasks` directory. The workspace fix must pass
+  locally and on a subsequent normal PR update before the check can be called
+  green.
+- **Protected-main maintenance — owner: repository maintainer.** GitHub
+  reports 74 default-branch Dependabot alerts. Inspect and prioritize the exact
+  alert records separately; the workspace audit does not clear them.
 - GitHub runs the workflow-only database prerequisites and then
   `standard-plus`, not `heavy`; protected-map concurrency therefore has no
   remote owner.

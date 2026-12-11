@@ -37,7 +37,10 @@ export interface UpsertAnchorPayload {
 
 export type ReplaceAnchorSetPayload = AdminMapAnchorSetBody;
 
-export type AnchorMutationResult = { ok: boolean };
+export type AnchorMutationResult =
+  | { ok: true }
+  | { ok: false; kind: "retryable" }
+  | { ok: false; kind: "rejected"; message: string };
 
 /**
  * Save-all outcome. A "rejected" failure is a server validation response that
@@ -66,6 +69,22 @@ function serverErrorMessage(error: unknown): string | null {
 
 function isValidationRejection(status: number | null): status is number {
   return status !== null && status >= 400 && status < 500 && !RETRYABLE_CLIENT_STATUSES.has(status);
+}
+
+async function mutationFailureResult(res: Response): Promise<AnchorMutationResult> {
+  if (!isValidationRejection(res.status)) return { ok: false, kind: "retryable" };
+
+  let data: unknown;
+  try {
+    data = await res.json();
+  } catch {
+    // Keep the status fallback for non-JSON validation responses.
+  }
+  return {
+    ok: false,
+    kind: "rejected",
+    message: serverErrorMessage({ data }) ?? `The server rejected the anchors (HTTP ${res.status}).`,
+  };
 }
 
 export function useMapAnchors(adminToken: string | null) {
@@ -136,7 +155,7 @@ export function useMapAnchors(adminToken: string | null) {
 
   const upsertAnchor = useCallback(
     async (slot: 1 | 2 | 3, payload: UpsertAnchorPayload): Promise<AnchorMutationResult> => {
-      if (!adminToken || !API_BASE || !accessRef.current) return { ok: false };
+      if (!adminToken || !API_BASE || !accessRef.current) return { ok: false, kind: "retryable" };
       try {
         const res = await request(`${API_BASE}/admin/map-anchors/${slot}`, {
           method: "PUT",
@@ -151,16 +170,18 @@ export function useMapAnchors(adminToken: string | null) {
           accessRef.current = false;
           controllersRef.current.forEach(controller => controller.abort());
           if (mountedRef.current) { setAnchors([]); setLoading(false); }
-          return { ok: false };
+          return { ok: false, kind: "retryable" };
         }
         if (!res.ok) {
-          return { ok: false };
+          return mutationFailureResult(res);
         }
-        if (!mountedRef.current || !accessRef.current) return { ok: false };
+        if (!mountedRef.current || !accessRef.current) return { ok: false, kind: "retryable" };
         await refetch();
-        return { ok: mountedRef.current && accessRef.current };
+        return mountedRef.current && accessRef.current
+          ? { ok: true }
+          : { ok: false, kind: "retryable" };
       } catch {
-        return { ok: false };
+        return { ok: false, kind: "retryable" };
       }
     },
     [adminToken, refetch, request],
@@ -209,7 +230,7 @@ export function useMapAnchors(adminToken: string | null) {
 
   const deleteAnchor = useCallback(
     async (slot: 1 | 2 | 3): Promise<AnchorMutationResult> => {
-      if (!adminToken || !API_BASE || !accessRef.current) return { ok: false };
+      if (!adminToken || !API_BASE || !accessRef.current) return { ok: false, kind: "retryable" };
       try {
         const res = await request(`${API_BASE}/admin/map-anchors/${slot}`, {
           method: "DELETE",
@@ -220,16 +241,18 @@ export function useMapAnchors(adminToken: string | null) {
           accessRef.current = false;
           controllersRef.current.forEach(controller => controller.abort());
           if (mountedRef.current) { setAnchors([]); setLoading(false); }
-          return { ok: false };
+          return { ok: false, kind: "retryable" };
         }
         if (!res.ok) {
-          return { ok: false };
+          return mutationFailureResult(res);
         }
-        if (!mountedRef.current || !accessRef.current) return { ok: false };
+        if (!mountedRef.current || !accessRef.current) return { ok: false, kind: "retryable" };
         await refetch();
-        return { ok: mountedRef.current && accessRef.current };
+        return mountedRef.current && accessRef.current
+          ? { ok: true }
+          : { ok: false, kind: "retryable" };
       } catch {
-        return { ok: false };
+        return { ok: false, kind: "retryable" };
       }
     },
     [adminToken, refetch, request],

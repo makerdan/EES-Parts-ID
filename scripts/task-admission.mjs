@@ -5,6 +5,7 @@
  * restore <sealed-plan>
  * check <sealed-plan>
  * focused <sealed-plan> -- <API package test arguments>
+ * handoff-status   (read-only; prints the completion handoff state as JSON)
  *
  * Writers and focused runs use a per-task kernel lock. The validation resource
  * also excludes amendments while a broad tier runs. No native admission hook.
@@ -14,8 +15,8 @@ import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node
 import { dirname, join, relative, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
 import {
-  ADMISSION_ROOT, admissionId, checkAdmission, checkProvisionRecovery, COMPLETION_CONTEXT, contractSources, currentContracts,
-  latestRevision, sha256,
+  ADMISSION_ROOT, admissionId, checkAdmission, checkProvisionRecovery, contractSources, currentContracts,
+  completionHandoffStatus, latestRevision, publishCompletionHandoff, sha256,
 } from "./lib/task-admission.mjs";
 import { parsePlanTier, validatePlanPath } from "./lib/tier-lock-check.mjs";
 
@@ -78,8 +79,19 @@ function snapshotContracts(contracts) {
 }
 
 admission: try {
+  if (operation === "handoff-status") {
+    // Read-only: no locks, directories or records are created or changed.
+    if (args.length !== 1) throw new Error("Usage: node scripts/task-admission.mjs handoff-status");
+    const status = completionHandoffStatus();
+    console.log(JSON.stringify(status, null, 2));
+    if (status.failClosed) {
+      console.error(`[task-admission] Completion handoff fails closed: ${status.reason}. Preserve every record; do not delete or edit it by hand.`);
+      process.exitCode = 3;
+    }
+    break admission;
+  }
   if (!["provision", "amend", "restore", "check", "focused", "completion", "retry"].includes(operation) || !suppliedPath) {
-    throw new Error("Usage: node scripts/task-admission.mjs provision|amend|restore|check|focused <plan> [options]");
+    throw new Error("Usage: node scripts/task-admission.mjs provision|amend|restore|check|focused|completion|retry <plan> [options] | handoff-status");
   }
   const checked = validatePlanPath(suppliedPath);
   if (!checked.ok) throw new Error(checked.error);
@@ -220,12 +232,12 @@ admission: try {
       if (completionOptions.length && (completionOptions.length !== 2 || completionOptions[0] !== "--resume")) {
         throw new Error("completion accepts only --resume; diagnostics cannot use completion transport");
       }
-      // No authority is conveyed by this file. The runner rechecks the seal,
-      // context and tier under the existing validation lock before consuming it.
-      writeFileSync(COMPLETION_CONTEXT, JSON.stringify({
+      // No authority is conveyed by this record. Every tier rechecks the seal,
+      // revision and tier; only the bound tier may claim it, exactly once.
+      publishCompletionHandoff({
         planPath, id: admitted.id, revision: admitted.revision, tier: admitted.boundTier,
         ...(args.includes("--resume") ? { resume: value("--resume") } : {}),
-      }), { flag: "wx" });
+      });
     }
     if (operation === "retry") {
       const forwarded = args.slice(2).filter((arg) => arg !== "--under-lock");

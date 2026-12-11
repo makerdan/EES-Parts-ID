@@ -50,6 +50,8 @@ import {
 import { stampApiServerResult } from "../../artifacts/api-server/scripts/run-tests.mjs";
 import { stampPartsIdResult } from "../../artifacts/parts-id/scripts/run-tests.mjs";
 import { exerciseValidationAttempts } from "./helpers/validation-attempt-fixtures.mjs";
+import { inspectCompletionHandoff } from "../lib/task-admission.mjs";
+import { selectExplicitValidation } from "../lib/tier-lock-check.mjs";
 
 await exerciseValidationAttempts();
 
@@ -336,10 +338,43 @@ assert.match(
   /const planFlag = lock\.bypassed \? " --allow-no-plan" : "";/,
   "the no-plan bypass must affect plan checks only when the tier lock actually resolved an ad-hoc run",
 );
+const tierPlanFixtureContent = [
+  "# Tier plan mode fixture",
+  "",
+  "## Validation",
+  "**Command:** `test-standard`",
+  "**Why:** Exercise task-scoped validation command construction.",
+  "**Do not escalate:** Run exactly this command.",
+  "",
+  "## Validation tier",
+  "standard",
+  "",
+].join("\n");
+const createTierPlanFixture = (fixtureRoot, filename) => {
+  const taskDir = resolve(fixtureRoot, ".local/tasks");
+  mkdirSync(taskDir, { recursive: true });
+  const taskPlanPath = resolve(taskDir, filename);
+  writeFileSync(taskPlanPath, tierPlanFixtureContent);
+  return taskPlanPath;
+};
+{
+  const emptyWorkspace = mkdtempSync(join(tmpdir(), "tier-plan-no-archive-"));
+  try {
+    const taskPlanPath = createTierPlanFixture(emptyWorkspace, "fixture.md");
+    assert.ok(
+      existsSync(taskPlanPath),
+      "task-plan fixtures must create the ignored task archive directory when CI has no local archive",
+    );
+  } finally {
+    rmSync(emptyWorkspace, { recursive: true, force: true });
+  }
+}
 {
   const fixtureDir = mkdtempSync(join(tmpdir(), "tier-plan-mode-"));
-  const taskDir = resolve(root, ".local/tasks");
-  const taskPlanPath = resolve(taskDir, `tier-plan-mode-${process.pid}.md`);
+  const taskPlanPath = createTierPlanFixture(
+    root,
+    `tier-plan-mode-${process.pid}.md`,
+  );
   const commandsPath = join(fixtureDir, "commands.log");
   const fakeBin = join(fixtureDir, "bin");
   mkdirSync(fakeBin);
@@ -347,21 +382,6 @@ assert.match(
     join(fakeBin, "bash"),
     '#!/bin/sh\nprintf "%s\\n" "$2" >> "$TIER_PLAN_MODE_COMMANDS"\nexit 0\n',
     { mode: 0o755 },
-  );
-  writeFileSync(
-    taskPlanPath,
-    [
-      "# Tier plan mode fixture",
-      "",
-      "## Validation",
-      "**Command:** `test-standard`",
-      "**Why:** Exercise task-scoped validation command construction.",
-      "**Do not escalate:** Run exactly this command.",
-      "",
-      "## Validation tier",
-      "standard",
-      "",
-    ].join("\n"),
   );
   const runTier = (args, planFile) => spawnSync(
     process.execPath,
@@ -411,10 +431,63 @@ assert.match(
 for (const tier of ALL_VALIDATION_TIERS) {
   const { priority, budgetMs } = runnerContracts[tier];
   const budgetPrefix = budgetMs === null ? "" : `SERIAL_LOCK_BUDGET_MS=${budgetMs} `;
+  const allowNoPlan = tier === "fast" ? " --allow-no-plan" : "";
   assert.equal(
     packageJson.scripts?.[`test-${tier}`],
-    `${budgetPrefix}node scripts/serial-lock.mjs --resource validation --priority ${priority} -- node scripts/run-tier.mjs ${tier} --allow-no-plan`,
+    `${budgetPrefix}node scripts/serial-lock.mjs --resource validation --priority ${priority} -- node scripts/run-tier.mjs ${tier}${allowNoPlan}`,
     `test-${tier} must keep its documented lock priority and post-acquisition budget`,
+  );
+  if (tier !== "fast") {
+    assert.equal(
+      packageJson.scripts?.[`test-${tier}:adhoc`],
+      `${budgetPrefix}node scripts/serial-lock.mjs --resource validation --priority ${priority} -- node scripts/run-tier.mjs ${tier} --allow-no-plan`,
+      `test-${tier}:adhoc must preserve the registered tier's lock and workload settings`,
+    );
+  }
+}
+assert.equal(
+  packageJson.scripts?.["test-fast"],
+  "SERIAL_LOCK_BUDGET_MS=900000 node scripts/serial-lock.mjs --resource validation --priority 1 -- node scripts/run-tier.mjs fast --allow-no-plan",
+  "test-fast must retain its Project-workflow ad-hoc fallback",
+);
+{
+  const isolatedCwd = mkdtempSync(join(tmpdir(), "tier-no-context-"));
+  try {
+    for (const tier of ["standard", "standard-plus", "heavy"]) {
+      const result = spawnSync(
+        process.execPath,
+        [resolve(root, "scripts/run-tier.mjs"), tier],
+        {
+          cwd: isolatedCwd,
+          encoding: "utf8",
+          env: {
+            ...process.env,
+            TASK_PLAN_FILE: "",
+            TASK_LOCAL_ID: "",
+            TASK_PLAN_REVISION: "",
+          },
+        },
+      );
+      assert.equal(result.status, 2, `test-${tier} without context must reject: ${result.stderr}`);
+      assert.ok(
+        result.stderr.includes(`pnpm run test-${tier}:adhoc`),
+        `test-${tier} rejection must explain its explicit ad-hoc route`,
+      );
+      assert.doesNotMatch(
+        `${result.stdout}\n${result.stderr}`,
+        /━━━ \[run-tier\] step:/,
+        `test-${tier} without context must reject before any workload step`,
+      );
+    }
+  } finally {
+    rmSync(isolatedCwd, { recursive: true, force: true });
+  }
+}
+for (const tier of ["test-standard:adhoc", "test-standard-plus:adhoc", "test-heavy:adhoc"]) {
+  assert.equal(
+    selectExplicitValidation(tier).ok,
+    false,
+    `${tier} must not be selectable as completion evidence`,
   );
 }
 // A tier can time out before its summary is printed; the wrapper must still
@@ -1420,8 +1493,8 @@ assert.match(
 );
 assert.match(
   parityReport,
-  /`CI` → `Portable validation` →\s*`pnpm run test-standard-plus`/,
-  "the parity report must name standard-plus as the single remote validation path",
+  /`CI` → `Portable validation` →\s*`pnpm run test-standard-plus:adhoc`/,
+  "the parity report must name the explicit standard-plus ad-hoc command as the single remote validation path",
 );
 assert.match(
   parityReport,
@@ -1467,9 +1540,14 @@ assert.match(
     "sealed task runs must replace fix-stub commands with strict checks");
 }
 assert.equal(
-  (ciWorkflow.match(/pnpm run test-standard-plus/g) ?? []).length,
+  ciWorkflow.split("pnpm run test-standard-plus:adhoc").length - 1,
   1,
-  "CI must invoke the canonical standard-plus tier exactly once",
+  "CI must invoke the explicit standard-plus ad-hoc command exactly once",
+);
+assert.doesNotMatch(
+  ciWorkflow,
+  /pnpm run test-standard-plus(?:\s|$)/m,
+  "CI must not invoke the registered standard-plus command without task context",
 );
 
 assert.match(
@@ -3266,6 +3344,11 @@ writeFileSync(
 function runCanonicalTierSetupFixture(mode) {
   // This is an ad-hoc standard-tier fixture, not the enclosing fast-tier task run.
   const fixtureEnv = { ...process.env };
+  // While a completion handoff exists this plan-less runner must be nested in a
+  // supervised tier run; never let a direct invocation claim or consume it.
+  const handoffDecision = inspectCompletionHandoff("standard", fixtureEnv).decision;
+  assert.notEqual(handoffDecision, "accept",
+    "run validation-runtime-contract through its registered tier while a completion handoff is pending");
   // Strip every inherited task/recovery selector, not only the plan path.
   for (const name of ["TASK_PLAN_FILE", "TASK_LOCAL_ID", "TASK_PLAN_REVISION", "VALIDATION_RESUME_ATTEMPT"]) {
     delete fixtureEnv[name];

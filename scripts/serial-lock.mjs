@@ -743,6 +743,23 @@ async function acquireWithTimeout() {
   }
 }
 
+// Read-only completion-handoff pre-check: wrong-tier and duplicate starts are
+// rejected before waiting behind the active validation run. The runner repeats
+// the decision authoritatively under the lock before any workload starts.
+if (!ownerRecoveryMode && lockResource === "validation" && !process.env.TASK_PLAN_FILE) {
+  const tierIndex = command.findIndex((argument) => argument.endsWith("run-tier.mjs"));
+  if (tierIndex >= 0) {
+    try {
+      // Loaded lazily: only validation tier dispatch depends on task admission,
+      // so isolated lock fixtures without the admission library keep working.
+      const { inspectCompletionHandoff } = await import("./lib/task-admission.mjs");
+      inspectCompletionHandoff(command[tierIndex + 1]);
+    } catch (error) {
+      console.error(`[serial-lock] ADMISSION BLOCKED before queueing: ${error.message}`);
+      process.exit(2);
+    }
+  }
+}
 if (!ownerRecoveryMode && lockResource === "validation" && !ensureValidationHostTools()) {
   process.exit(2);
 }

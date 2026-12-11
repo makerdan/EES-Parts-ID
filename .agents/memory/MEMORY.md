@@ -90,6 +90,7 @@
 - [Managed worker standard input](managed-worker-stdin.md) — pass inline programs as arguments or files; zero exit without workload markers can mean nothing ran.
 - [Full standard validation duration](full-standard-validation-duration.md) — the standard tier may exceed a foreground call limit; run the exact command in the background and wait for its terminal report.
 - [Failure Gate package synchronization](failure-gate-package-sync.md) — refresh the tracked validation archive after changing tier membership or packaged support files.
+- [Completion handoff lifecycle](completion-handoff-lifecycle.md) — handoff persists pending→claimed→finished; plan-less tier starts are rejected while any record exists.
 - [Owner-selected Failure Gate source](failure-gate-source-selection.md) — the owner designated the December 5 supplied archive as latest; selection is separate from adoption.
 - [Auth-scoped durable drafts](auth-scoped-durable-drafts.md) — tie readiness to the exact user, clear UI state on identity changes, and serialize saves with logout deletion.
 - [OpenAPI integer Zod enforcement](openapi-integer-zod-enforcement.md) — generated Zod schemas may accept fractions for OpenAPI integer fields; enforce safe integers at write boundaries.
@@ -164,3 +165,4 @@
 - [Dependency security contract floors](dependency-security-contract-floors.md) — audit fixes that raise override floors must update the exact-range security contract in the same change.
 - [Bash test child-status capture](bash-test-status-capture.md) — reset rc=0 before each captured child; `${rc:-0}` keeps stale failures and hides unexpected successes.
 - [ESM main-module detection through symlinks](esm-main-symlink-detection.md) — compare real paths in argv[1]-vs-import.meta.url checks or a symlinked CLI silently exits 0.
+- [Real run-tier fixtures](real-run-tier-fixtures.md) — accepted runs need a committed Git repo, dependency identity stubs and the validation file bootstrap before steps dispatch.

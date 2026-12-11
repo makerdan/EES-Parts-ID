@@ -3,12 +3,17 @@
  * are retained under .local/failure-gate; native references are retry keys only.
  * This is cooperative local enforcement, not native approval authentication.
  */
-import { createHash } from "node:crypto";
-import { existsSync, readFileSync, readdirSync, renameSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import {
+  closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, writeSync,
+} from "node:fs";
 import { join, resolve } from "node:path";
 
 export const ADMISSION_ROOT = resolve(".local/failure-gate");
 export const COMPLETION_CONTEXT = join(ADMISSION_ROOT, "completion-context.json");
+export const COMPLETION_CLAIM = join(ADMISSION_ROOT, "completion-context.claim.json");
+export const COMPLETION_RESULT = join(ADMISSION_ROOT, "completion-context.result.json");
+export const COMPLETION_HISTORY = join(ADMISSION_ROOT, "completion-history");
 export const CONTRACT_FILES = {
   failureGate: [
     ".agents/skills/failure-gate-unified/SKILL.md",
@@ -178,22 +183,332 @@ export function isReservedPlan(planPath) {
   });
 }
 
-/** One-shot transport for validation services that accept IDs but no env map. */
-export function consumeCompletionContext(requestedTier) {
-  if (!existsSync(COMPLETION_CONTEXT)) return null;
-  const context = JSON.parse(readFileSync(COMPLETION_CONTEXT, "utf8"));
-  if (context.tier !== requestedTier) throw new Error("Pending completion context is bound to another tier");
-  const content = readFileSync(context.planPath, "utf8");
-  const checked = checkAdmission(context.planPath, content);
-  if (!checked.ok || checked.id !== context.id || checked.revision !== context.revision ||
-      checked.boundTier !== context.tier) {
-    throw new Error(checked.error ?? "Pending completion context is stale");
+/*
+ * Durable completion handoff for validation services that accept command IDs
+ * but no environment map. The platform may start every registered tier, in
+ * any order. Decisions therefore depend only on the handoff lifecycle and the
+ * sealed binding, never on which tier reached the validation lock first:
+ *
+ *   pending  — completion-context.json only; the bound tier may claim it.
+ *   claimed  — plus completion-context.claim.json (exclusive create under the
+ *              validation lock); exactly one run owns the handoff.
+ *   finished — plus completion-context.result.json recording that run's outcome.
+ *
+ * Readers never delete or rename records. Every start while any handoff record
+ * exists is either the single bound claim or a non-passing rejection; no start
+ * falls back to ad-hoc mode. Only a new completion request archives a finished
+ * (or superseded, never-claimed) handoff. No authority is conveyed by the
+ * files: the runner rechecks the seal, revision and tier before claiming.
+ */
+const HANDOFF_TIERS = ["fast", "standard", "standard-plus", "heavy"];
+const HANDOFF_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const HANDOFF_OUTCOMES = ["PASSED", "FAILED", "INTERRUPTED"];
+
+export class CompletionHandoffRejection extends Error {}
+const reject = (message) => { throw new CompletionHandoffRejection(message); };
+
+function readHandoffRecord(path, label) {
+  let raw;
+  try { raw = readFileSync(path, "utf8"); }
+  catch (error) {
+    if (error.code === "ENOENT") return null;
+    reject(`${label} is unreadable (${error.code ?? "error"}); preserve it, no tier may run until it is reviewed`);
   }
-  renameSync(COMPLETION_CONTEXT, join(ADMISSION_ROOT, `completion-context.${context.id}.${context.revision}.${Date.now()}.used.json`));
-  return {
-    TASK_PLAN_FILE: context.planPath,
-    TASK_LOCAL_ID: context.id,
-    TASK_PLAN_REVISION: String(context.revision),
-    ...(context.resume ? { VALIDATION_RESUME_ATTEMPT: context.resume } : {}),
+  try {
+    const value = JSON.parse(raw);
+    if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("not an object");
+    return value;
+  } catch {
+    return reject(`${label} is corrupt or incomplete; preserve it, no tier may run until it is reviewed`);
+  }
+}
+
+function publishHandoffRecord(path, value) {
+  mkdirSync(ADMISSION_ROOT, { recursive: true });
+  const fd = openSync(path, "wx", 0o600);
+  try { writeSync(fd, JSON.stringify(value)); fsyncSync(fd); } finally { closeSync(fd); }
+}
+
+function processTicks(pid) {
+  try {
+    const raw = readFileSync(`/proc/${pid}/stat`, "utf8");
+    const fields = raw.slice(raw.lastIndexOf(")") + 2).trim().split(/\s+/);
+    return fields[0] === "Z" ? null : fields[19];
+  } catch (error) {
+    if (error.code === "ENOENT" || error.code === "ESRCH") return null;
+    throw error;
+  }
+}
+function bootId() {
+  try { return readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim(); } catch { return null; }
+}
+
+/** Structural read of the whole lifecycle; any inconsistency fails closed. */
+export function readCompletionHandoff() {
+  const handoff = readHandoffRecord(COMPLETION_CONTEXT, "Completion handoff");
+  const claim = readHandoffRecord(COMPLETION_CLAIM, "Completion handoff claim");
+  const result = readHandoffRecord(COMPLETION_RESULT, "Completion handoff result");
+  if (!handoff) {
+    if (claim || result) {
+      reject("Completion handoff claim or result exists without its handoff; archival was interrupted or records were altered — preserve them");
+    }
+    return null;
+  }
+  if (handoff.version !== 2) {
+    reject("Completion handoff uses the retired one-shot format; preserve it and request owner review before validating");
+  }
+  if (!HANDOFF_UUID.test(handoff.handoffId ?? "") || !/^[0-9a-f-]{36}$/.test(handoff.id ?? "") ||
+      !Number.isSafeInteger(handoff.revision) || handoff.revision < 1 ||
+      !HANDOFF_TIERS.includes(handoff.tier) || typeof handoff.planPath !== "string" || !handoff.planPath ||
+      (handoff.resume !== undefined && !/^[a-f0-9-]{36}$/.test(handoff.resume))) {
+    reject("Completion handoff is malformed or tampered; preserve it, no tier may run until it is reviewed");
+  }
+  if (claim && (claim.handoffId !== handoff.handoffId || !HANDOFF_UUID.test(claim.runToken ?? "") ||
+      claim.tier !== handoff.tier || !Number.isSafeInteger(claim.pid) || typeof claim.ticks !== "string")) {
+    reject("Completion handoff claim does not match its handoff; preserve records, no tier may run");
+  }
+  if (result && (!claim || result.handoffId !== handoff.handoffId || result.runToken !== claim.runToken ||
+      !HANDOFF_OUTCOMES.includes(result.outcome))) {
+    reject("Completion handoff result does not match its claim; preserve records, no tier may run");
+  }
+  return { handoff, claim, result, state: result ? "finished" : claim ? "claimed" : "pending" };
+}
+
+/** True while the recorded claimant process (same boot, same start ticks) still runs. */
+function claimantAlive(claim) {
+  const sameBoot = !claim.bootId || claim.bootId === bootId();
+  return sameBoot && processTicks(claim.pid) === claim.ticks;
+}
+
+/**
+ * Operator status of the completion handoff. Strictly read-only: it never
+ * creates, claims, finishes, archives or repairs a record. Every condition the
+ * runner fails closed on (corrupt, unreadable, tampered, orphaned or stale
+ * records) is reported as state "rejected" with the runner's own reason.
+ */
+export function completionHandoffStatus() {
+  let current;
+  try { current = readCompletionHandoff(); }
+  catch (error) {
+    if (!(error instanceof CompletionHandoffRejection)) throw error;
+    return { state: "rejected", failClosed: true, reason: `ADMISSION BLOCKED: ${error.message}` };
+  }
+  if (!current) return { state: "none", failClosed: false };
+  const { handoff, claim, result, state } = current;
+  const status = {
+    state, failClosed: false, lifecycle: state, handoffId: handoff.handoffId, taskId: handoff.id,
+    revision: handoff.revision, boundTier: `test-${handoff.tier}`, planPath: handoff.planPath,
+    createdAt: handoff.createdAt ?? null, resume: handoff.resume ?? null,
+    claimant: claim ? {
+      pid: claim.pid, claimedAt: claim.claimedAt ?? null,
+      // A recorded result ends the claim; liveness only matters while claimed.
+      liveness: claimantAlive(claim) ? "alive" : "gone",
+    } : null,
+    outcome: result ? { result: result.outcome, finishedAt: result.finishedAt ?? null } : null,
   };
+  try { assertSealed(handoff); }
+  catch (error) {
+    if (!(error instanceof CompletionHandoffRejection)) throw error;
+    return { ...status, state: "rejected", failClosed: true, reason: `ADMISSION BLOCKED: ${error.message}` };
+  }
+  return status;
+}
+
+function describe(handoff) {
+  return `task ${handoff.id} revision ${handoff.revision}`;
+}
+
+function assertSealed(handoff) {
+  let content;
+  try { content = readFileSync(handoff.planPath, "utf8"); }
+  catch { reject(`Completion handoff for ${describe(handoff)} names an unreadable plan; the handoff is stale`); }
+  const checked = checkAdmission(handoff.planPath, content);
+  if (!checked.ok || checked.id !== handoff.id || checked.revision !== handoff.revision ||
+      checked.boundTier !== handoff.tier) {
+    reject(`Completion handoff for ${describe(handoff)} is stale or no longer matches its sealed binding` +
+      `${checked.ok ? "" : ` (${checked.error})`}; request a new completion for the current revision`);
+  }
+}
+
+function parentPid(pid) {
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+    return Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[1]);
+  } catch {
+    return 0;
+  }
+}
+
+/**
+ * True only when env names a live run-tier process that is a strict ancestor
+ * of this process. A top-level start has no such ancestor, and an unrelated
+ * process cannot satisfy it by copying the variable.
+ */
+function insideSupervisedTierRun(env) {
+  const runner = Number(env.TASK_TIER_RUN_PID);
+  if (!Number.isSafeInteger(runner) || runner <= 1 || runner === process.pid) return false;
+  let cmdline;
+  try {
+    cmdline = readFileSync(`/proc/${runner}/cmdline`, "utf8").split("\0");
+  } catch {
+    return false;
+  }
+  if (!cmdline.some((argument) => argument.endsWith("run-tier.mjs"))) return false;
+  for (let pid = parentPid(process.pid), depth = 0; pid > 1 && depth < 64; pid = parentPid(pid), depth++) {
+    if (pid === runner) return true;
+  }
+  return false;
+}
+
+/**
+ * Read-only decision. Returns { decision: "none" } without a handoff,
+ * { decision: "nested" } for runners inside the claimed or another supervised tier run, or
+ * { decision: "accept" } for the bound tier of a pending handoff. Every other
+ * start throws CompletionHandoffRejection and must exit non-zero.
+ */
+export function inspectCompletionHandoff(requestedTier, env = process.env) {
+  const current = readCompletionHandoff();
+  if (!current) return { decision: "none" };
+  const { handoff, claim, result, state } = current;
+  // Steps of the claimed run inherit its private token; nested fixture runners
+  // are part of that one accepted workload, not separate platform starts.
+  if (state === "claimed" && env.TASK_HANDOFF_CLAIM && env.TASK_HANDOFF_CLAIM === claim.runToken) {
+    return { decision: "nested", handoff, claim };
+  }
+  // Runners started by a step of an already-supervised tier run (for example
+  // a plan-bound task run's ad-hoc fixture) are part of that run's workload,
+  // not platform tier starts: they neither claim nor are rejected.
+  if (insideSupervisedTierRun(env)) return { decision: "nested", handoff, claim };
+  const bound = `test-${handoff.tier}`;
+  if (requestedTier !== handoff.tier) {
+    reject(`test-${requestedTier ?? ""} is not bound to this task: the completion handoff for ${describe(handoff)} ` +
+      `is bound to ${bound}; this run is rejected and is not a pass`);
+  }
+  assertSealed(handoff);
+  if (state === "claimed") {
+    reject(`Duplicate start: ${bound} for ${describe(handoff)} is already claimed by an active run; this run is not bound to this task`);
+  }
+  if (state === "finished") {
+    reject(`Duplicate start: ${bound} for ${describe(handoff)} already produced its terminal result (${result.outcome}); ` +
+      "a new completion request is required to validate again");
+  }
+  return { decision: "accept", handoff };
+}
+
+/** Authoritative recheck and exclusive claim; caller must hold the validation lock. */
+export function claimCompletionHandoff(requestedTier, env = process.env) {
+  const decision = inspectCompletionHandoff(requestedTier, env);
+  if (decision.decision !== "accept") return decision;
+  if (!env.SERIAL_LOCK_HELD_RESOURCES?.split(",").includes("validation")) {
+    reject("Completion handoff claims require the existing validation lock; start the registered tier command");
+  }
+  const { handoff } = decision;
+  const ticks = processTicks(process.pid);
+  if (!ticks) reject("Completion handoff claimant identity is unavailable");
+  const claim = {
+    version: 2, handoffId: handoff.handoffId, runToken: randomUUID(), tier: handoff.tier,
+    pid: process.pid, ticks, bootId: bootId(), claimedAt: new Date().toISOString(),
+  };
+  try { publishHandoffRecord(COMPLETION_CLAIM, claim); }
+  catch (error) {
+    if (error.code === "EEXIST") {
+      reject(`Duplicate start: test-${handoff.tier} for ${describe(handoff)} was claimed by another run; this run is not bound to this task`);
+    }
+    throw error;
+  }
+  const after = readCompletionHandoff();
+  if (after?.state !== "claimed" || after.claim.runToken !== claim.runToken) {
+    reject("Completion handoff claim could not be confirmed; preserve records");
+  }
+  return {
+    decision: "accept", handoff, claim,
+    env: {
+      TASK_PLAN_FILE: handoff.planPath,
+      TASK_LOCAL_ID: handoff.id,
+      TASK_PLAN_REVISION: String(handoff.revision),
+      TASK_HANDOFF_CLAIM: claim.runToken,
+      ...(handoff.resume ? { VALIDATION_RESUME_ATTEMPT: handoff.resume } : {}),
+    },
+  };
+}
+
+/** Records the claimed run's terminal outcome; the handoff stays in place. */
+export function finishCompletionHandoff(claim, outcome) {
+  if (!HANDOFF_OUTCOMES.includes(outcome)) throw new Error("unsupported completion handoff outcome");
+  const current = readCompletionHandoff();
+  if (current?.state !== "claimed" || current.claim.runToken !== claim.runToken) {
+    reject("Completion handoff is no longer claimed by this run; outcome not recorded");
+  }
+  publishHandoffRecord(COMPLETION_RESULT, {
+    version: 2, handoffId: claim.handoffId, runToken: claim.runToken, outcome,
+    finishedAt: new Date().toISOString(),
+  });
+}
+
+function archiveHandoff(current, reason) {
+  const directory = join(COMPLETION_HISTORY, current.handoff.handoffId);
+  mkdirSync(directory, { recursive: true });
+  const marker = join(directory, "archive.json");
+  if (!existsSync(marker)) publishHandoffRecord(marker, { reason, archivedAt: new Date().toISOString() });
+  // The handoff moves first: an interruption leaves orphan claim/result
+  // records, which every reader rejects until the producer finishes archival.
+  renameSync(COMPLETION_CONTEXT, join(directory, "handoff.json"));
+  if (current.claim) renameSync(COMPLETION_CLAIM, join(directory, "claim.json"));
+  if (current.result) renameSync(COMPLETION_RESULT, join(directory, "result.json"));
+}
+
+function finishInterruptedArchival() {
+  if (existsSync(COMPLETION_CONTEXT)) return;
+  const claim = readHandoffRecord(COMPLETION_CLAIM, "Completion handoff claim");
+  const result = readHandoffRecord(COMPLETION_RESULT, "Completion handoff result");
+  if (!claim && !result) return;
+  const handoffId = claim?.handoffId ?? result?.handoffId;
+  const directory = HANDOFF_UUID.test(handoffId ?? "") ? join(COMPLETION_HISTORY, handoffId) : null;
+  if (!directory || !existsSync(join(directory, "handoff.json")) || !existsSync(join(directory, "archive.json")) ||
+      (claim && result && result.handoffId !== claim.handoffId)) {
+    reject("Completion handoff claim or result has no archived handoff; preserve records and request owner review");
+  }
+  if (claim) renameSync(COMPLETION_CLAIM, join(directory, "claim.json"));
+  if (result) renameSync(COMPLETION_RESULT, join(directory, "result.json"));
+}
+
+/**
+ * Producer. Runs under the validation lock and the per-task lock. A new
+ * request is allowed only when no handoff is pending or actively claimed;
+ * conflicts are rejected without changing any record.
+ */
+export function publishCompletionHandoff({ planPath, id, revision, tier, resume }) {
+  finishInterruptedArchival();
+  const current = readCompletionHandoff();
+  if (current) {
+    const { handoff, claim, state } = current;
+    if (state === "claimed") {
+      if (claimantAlive(claim)) {
+        reject(`A completion handoff for ${describe(handoff)} is claimed by an active test-${handoff.tier} run; ` +
+          "wait for its terminal result before requesting another completion");
+      }
+      // The claimant ended without recording a result (killed). Record that
+      // non-passing outcome before archival; it never becomes a pass.
+      publishHandoffRecord(COMPLETION_RESULT, {
+        version: 2, handoffId: claim.handoffId, runToken: claim.runToken, outcome: "INTERRUPTED",
+        finishedAt: new Date().toISOString(),
+      });
+      archiveHandoff(readCompletionHandoff(), "claimant-terminated-without-result");
+    } else if (state === "pending") {
+      if (handoff.id === id && handoff.revision < revision) {
+        archiveHandoff(current, "superseded-revision");
+      } else {
+        reject(`A completion handoff for ${describe(handoff)} is already pending and unclaimed; ` +
+          "refusing to overwrite it (EEXIST)");
+      }
+    } else {
+      archiveHandoff(current, "finished");
+    }
+  }
+  const handoff = {
+    version: 2, handoffId: randomUUID(), planPath, id, revision, tier,
+    ...(resume ? { resume } : {}), createdAt: new Date().toISOString(),
+  };
+  publishHandoffRecord(COMPLETION_CONTEXT, handoff);
+  return handoff;
 }
