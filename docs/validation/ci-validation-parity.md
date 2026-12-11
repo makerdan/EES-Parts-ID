@@ -3,7 +3,7 @@
 ## Scope and evidence
 
 **Collection date:** 2026-12-11
-**Repository revision:** `2e0a5b10cd3d138c74f170c7b6b40cc7e09a3ba0`
+**Repository revision:** `08de3f169785e1cfac981c0616c247eb7885df62`
 
 This report is a read-only parity analysis of the exact local revision above. The
 revision is the checkout analyzed **before this report's commit**, not the hash
