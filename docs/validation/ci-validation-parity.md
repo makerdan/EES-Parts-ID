@@ -3,7 +3,7 @@
 ## Scope and evidence
 
 **Collection date:** 2026-12-11
-**Repository revision:** `c784ca1c7276d1da4eac0668b07d6b4c732e5d65`
+**Repository revision:** `cb319cafc8e2d985ecd0dc063f5693b27a6b3269`
 
 This report is a read-only parity analysis of the exact local revision above. The
 revision is the checkout analyzed **before this report's commit**, not the hash
@@ -26,7 +26,7 @@ The local command, workflow, and coverage mappings were rechecked on
 2026-12-11 against this revision. This is a fresh analysis, not a metadata-only
 relabel of the older report. The owner selected workspace `main` as the source
 of truth before reconciliation. The analyzed workspace revision is
-`c784ca1c7276d1da4eac0668b07d6b4c732e5d65`; published protected GitHub `main`
+`cb319cafc8e2d985ecd0dc063f5693b27a6b3269`; published protected GitHub `main`
 is `79865dba26bcb283726fcd46e364830c07f2e151`. The workspace source was rebased
 onto Replit's `main` at `0563e8b7`; that local rebase did not change protected
 GitHub `main` or rewrite its history. The current tracked source is being
@@ -248,7 +248,7 @@ heavy-only command. Adding remote coverage is outside this report.
 ## Failures and confidence
 
 The analyzed workspace revision has no Actions run: the exact-SHA query returned
-zero runs for `c784ca1c7276d1da4eac0668b07d6b4c732e5d65`. Do not treat this as a
+zero runs for `cb319cafc8e2d985ecd0dc063f5693b27a6b3269`. Do not treat this as a
 pass, a failed run, or evidence that GitHub has not activated the workflow.
 The latest read-only protection response confirms that `CI / required` is the
 strict required status on protected `main`; no workflow was dispatched or rerun.
@@ -354,7 +354,7 @@ the default branch and is not an audit result for this workspace revision.
 ## Gaps, risks, and next actions
 
 - **Exact workspace run — owner: CI maintainer.** The analyzed workspace
-  revision `c784ca1c7276d1da4eac0668b07d6b4c732e5d65` has no Actions run.
+  revision `cb319cafc8e2d985ecd0dc063f5693b27a6b3269` has no Actions run.
   Review the next normal PR update's exact-head run, attempt, jobs, and logs.
   Never dispatch or rerun a workflow to manufacture evidence.
 - **PR #12 validation — owner: CI maintainer.** The exact run on current head
