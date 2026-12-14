@@ -233,6 +233,7 @@ export default function AdminDashboardScreen() {
     statsControllerRef.current?.abort();
   }, [adminToken]);
 
+  const retryMapToolRef = useRef<(label: string, url: string) => Promise<void>>(async () => {});
   const handleMapTool = useCallback(async (label: string, url: string) => {
     if (openingMapTool) return;
     setOpeningMapTool(label);
@@ -254,7 +255,7 @@ export default function AdminDashboardScreen() {
               });
             },
           },
-          { text: "Retry", onPress: () => void handleMapTool(label, url) },
+          { text: "Retry", onPress: () => void retryMapToolRef.current(label, url) },
           { text: "Cancel", style: "cancel" },
         ],
       );
@@ -262,6 +263,7 @@ export default function AdminDashboardScreen() {
       if (mountedRef.current) setOpeningMapTool(null);
     }
   }, [openingMapTool]);
+  React.useLayoutEffect(() => { retryMapToolRef.current = handleMapTool; }, [handleMapTool]);
 
   const copyExportLocation = useCallback(async () => {
     if (!exportNotice?.uri) return;
@@ -348,39 +350,30 @@ export default function AdminDashboardScreen() {
 
   const fetchStats = useCallback(async (isRefresh = false) => {
     if (!adminToken) return;
-    if (!API_BASE) {
-      setError("Dashboard API is not configured.");
-      if (isRefresh) setRefreshing(false);
-      else setLoading(false);
-      return;
-    }
     statsControllerRef.current?.abort();
     const controller = new AbortController();
     statsControllerRef.current = controller;
     const generation = ++statsGenerationRef.current;
-    if (isRefresh) setRefreshing(true);
-    else setLoading(true);
-    setError(null);
-    try {
-      const res = await fetch(`${API_BASE}/admin/dashboard-stats`, {
+    const request = API_BASE ? fetch(`${API_BASE}/admin/dashboard-stats`, {
         headers: { Authorization: `Bearer ${adminToken}` },
         signal: controller.signal,
-      });
+      }) : Promise.reject(new Error("Dashboard API is not configured."));
+    await request.then(async (res) => {
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = (await res.json()) as DashboardStats;
       if (mountedRef.current && generation === statsGenerationRef.current && !controller.signal.aborted) {
         setStats(data);
       }
-    } catch (err) {
+    }).catch((err: unknown) => {
       if (controller.signal.aborted || !mountedRef.current || generation !== statsGenerationRef.current) return;
       if (err instanceof TypeError) reportNetworkFailure();
       setError(err instanceof Error ? err.message : "Failed to load stats");
-    } finally {
+    }).finally(() => {
       if (mountedRef.current && generation === statsGenerationRef.current) {
         if (isRefresh) setRefreshing(false);
         else setLoading(false);
       }
-    }
+    });
   }, [adminToken, reportNetworkFailure]);
 
   let readinessMessage: string | null = null;
@@ -396,9 +389,22 @@ export default function AdminDashboardScreen() {
         : "Application startup did not complete. Try again shortly.";
   }
 
+  const [statsScope, setStatsScope] = useState({ adminToken: null as string | null, isLoading: !isLoading });
+  if (statsScope.adminToken !== adminToken || statsScope.isLoading !== isLoading) {
+    setStatsScope({ adminToken, isLoading });
+    setLoading(Boolean(adminToken));
+    setRefreshing(false);
+    setError(null);
+  }
+  const requestStats = (isRefresh = false) => {
+    if (isRefresh) setRefreshing(true);
+    else setLoading(true);
+    setError(null);
+    void fetchStats(isRefresh);
+  };
   useEffect(() => {
     if (!isLoading && adminToken) {
-      fetchStats();
+      void fetchStats();
     }
   }, [isLoading, adminToken, fetchStats]);
 
@@ -447,7 +453,7 @@ export default function AdminDashboardScreen() {
           />
         </Pressable>
         <Pressable
-          onPress={() => fetchStats()}
+          onPress={() => requestStats()}
           style={styles.refreshBtn}
           hitSlop={8}
           disabled={loading || refreshing}
@@ -489,7 +495,7 @@ export default function AdminDashboardScreen() {
       ) : !stats && error ? (
         <View style={styles.centered}>
           <Text style={[styles.errorText, { color: colors.destructive }]}>{error}</Text>
-          <Pressable onPress={() => fetchStats()} style={[styles.retryBtn, { backgroundColor: colors.primary }]}>
+          <Pressable onPress={() => requestStats()} style={[styles.retryBtn, { backgroundColor: colors.primary }]}>
             <Text style={[styles.retryBtnText, { color: colors.primaryForeground }]}>Retry</Text>
           </Pressable>
         </View>
@@ -500,7 +506,7 @@ export default function AdminDashboardScreen() {
           refreshControl={
             <RefreshControl
               refreshing={refreshing}
-              onRefresh={() => fetchStats(true)}
+              onRefresh={() => requestStats(true)}
               tintColor={colors.primary}
               colors={[colors.primary]}
             />
@@ -516,7 +522,7 @@ export default function AdminDashboardScreen() {
                 Showing the last successful snapshot. Refresh failed: {error}
               </Text>
               <Pressable
-                onPress={() => fetchStats()}
+                onPress={() => requestStats()}
                 style={[styles.statusAction, { backgroundColor: colors.primary }]}
                 accessibilityRole="button"
                 accessibilityLabel="Retry dashboard refresh"
@@ -636,9 +642,11 @@ export default function AdminDashboardScreen() {
           </Text>
 
           {/* Admin tools */}
-          <SectionHeader title="Map Calibration" colors={colors} />
+          <SectionHeader title="Map Tools" colors={colors} />
           <Pressable
             onPress={() => router.push("/admin-map-calibration")}
+            accessibilityRole="button"
+            accessibilityLabel="Open Map Calibration"
             style={({ pressed }) => [
               styles.calibrationBtn,
               { backgroundColor: colors.card, borderColor: colors.border, opacity: pressed ? 0.7 : 1 },
@@ -654,7 +662,6 @@ export default function AdminDashboardScreen() {
           {/* Map Tools — only shown when EXPO_PUBLIC_DOMAIN is configured */}
           {(zoneEditorUrl !== null || warehouseMapUrl !== null) && (
             <>
-              <SectionHeader title="Map Tools" colors={colors} />
               {mapToolFailure ? (
                 <View
                   style={[styles.statusBanner, { backgroundColor: colors.muted, borderColor: colors.destructive }]}

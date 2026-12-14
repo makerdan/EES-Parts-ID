@@ -1,6 +1,8 @@
 // React 19 requires this flag for act() to flush layout-driven updates.
 (global as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import React from "react";
 import { act, render } from "@testing-library/react-native";
 
@@ -86,6 +88,10 @@ const WEB_SCENE_XML =
   '<script>alert(1)</script>' +
   '<path id="floor-plan" d="M100 200H5100V3200Z"/>' +
   '<foreignObject><div>bad</div></foreignObject>' +
+  "<a href='java&#x73;cript:bad()'><path id='linked-floor-plan' d='M0 0'/></a>" +
+  '<use href="java&#x09;script:bad()"/>' +
+  '<image href="data&#x3a;text/html,bad"/>' +
+  '<path id="unsafe-presentation-url" fill="url&#x28;https://example.invalid/pixel&#x29;"/>' +
   '</svg>';
 const WEB_SCENE_CACHE = {
   xml: WEB_SCENE_XML,
@@ -127,7 +133,9 @@ jest.mock("@/utils/floorPlanCache", () => ({
   }),
 }));
 
+import { WAREHOUSE_MAP_SVG } from "@/assets/warehouse-map-raw";
 import { WarehouseMapView } from "@/components/WarehouseMapView";
+import { normalizeZones } from "@/hooks/useWarehouseZones";
 import {
   createWebSvgScene,
   normalizeSvgViewBoxOrigin,
@@ -195,20 +203,67 @@ describe("web SVG scene contract", () => {
       '<script>alert(2)</script>' +
       '<foreignObject><div>bad</div></foreignObject>' +
       '<rect id="valid-rect" width="10" height="10" onclick="alert(3)"/>' +
-      '<a href="javascript:alert(4)"><path id="valid-path" d="M0 0"/></a>' +
-      '<image href="data:text/html,bad"/>' +
+      "<a href='java&#x73;cript:alert(4)'><path id='valid-path' d='M0 0'/></a>" +
+      '<use href="java&#x09;script:alert(5)"/>' +
+      '<image href="data&#x3a;text/html,bad"/>' +
+      '<path id="unsafe-presentation-url" fill="url&#x28;https://example.invalid/pixel&#x29;"/>' +
+      '<rect id="safe-reference" fill="url(#safe-gradient)"/>' +
       '</svg>';
 
     const safe = createWebSvgScene(unsafe, 200, 100).svgMarkup;
 
     expect(safe).toContain('id="valid-rect"');
     expect(safe).toContain('id="valid-path"');
+    expect(safe).toContain('id="safe-reference"');
+    expect(safe).toContain('fill="url(#safe-gradient)"');
     expect(safe).not.toMatch(/<script\b/i);
     expect(safe).not.toMatch(/foreignObject/i);
     expect(safe).not.toMatch(/\bonload\s*=/i);
     expect(safe).not.toMatch(/\bonclick\s*=/i);
     expect(safe).not.toMatch(/javascript:/i);
     expect(safe).not.toMatch(/data:text\/html/i);
+    expect(safe).not.toMatch(/href\s*=/i);
+    expect(safe).toMatch(/<path id="unsafe-presentation-url"[^>]*\/>/);
+    expect(safe).not.toMatch(/<path id="unsafe-presentation-url"[^>]*fill=/i);
+  });
+
+  it("keeps the bundled warehouse drawing intact through the parser-aware scene", () => {
+    // gen:map deliberately strips the unused ICC blob for low-memory devices.
+    // Exercise preservation against the original bundled SVG, not that output.
+    const source = readFileSync(join(__dirname, "../assets/warehouse-map.svg"), "utf8");
+    expect(source).toMatch(/<color-profile\b/i);
+    const scene = createWebSvgScene(source, 390, 260);
+
+    expect(scene.viewBox).toBe("0 0 3592.55 2457.41");
+    expect(scene.svgMarkup).toContain('id="svg1"');
+    expect(scene.svgMarkup).toMatch(/<color-profile\b/i);
+    expect(scene.svgMarkup.match(/<path\b/g)?.length).toBeGreaterThan(100);
+    expect(scene.svgMarkup).not.toMatch(/<script\b|<foreignObject\b|\bon[a-z]+\s*=/i);
+  });
+
+  it("also renders the size-optimized bundled fallback without a print profile", () => {
+    expect(WAREHOUSE_MAP_SVG).not.toMatch(/<color-profile\b/i);
+    const scene = createWebSvgScene(WAREHOUSE_MAP_SVG, 390, 260);
+
+    expect(scene.viewBox).toBe("0 0 3592.55 2457.41");
+    expect(scene.svgMarkup).toContain('id="svg1"');
+    expect(scene.svgMarkup.match(/<path\b/g)?.length).toBeGreaterThan(100);
+    expect(scene.svgMarkup).not.toMatch(/<script\b|<foreignObject\b|\bon[a-z]+\s*=/i);
+  });
+
+  it("preserves ICC profile data but strips non-ICC hrefs when removing active content", () => {
+    const source =
+      '<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 200 100">' +
+      '<color-profile id="safe-profile" xlink:href="data:application/vnd.iccprofile;base64,QUJD"/>' +
+      '<color-profile id="unsafe-profile" xlink:href="data:text/html;base64,QUJD"/>' +
+      '<script>bad()</script><path id="floor" onclick="bad()" d="M0 0H10"/>' +
+      '</svg>';
+    const scene = createWebSvgScene(source, 200, 100);
+
+    expect(scene.svgMarkup).toMatch(/<color-profile id="safe-profile" xlink:href="data:application\/vnd\.iccprofile;base64,QUJD"/);
+    expect(scene.svgMarkup).toMatch(/<color-profile id="unsafe-profile"\s*\/>/);
+    expect(scene.svgMarkup).toContain('id="floor"');
+    expect(scene.svgMarkup).not.toMatch(/data:text\/html|<script\b|\bonclick\s*=/i);
   });
 });
 
@@ -241,8 +296,133 @@ describe("WarehouseMapView — unified web floor-plan scene", () => {
   });
 
   afterEach(() => {
+    jest.restoreAllMocks();
     jest.useRealTimers();
     require("react-native").Platform.OS = originalPlatform;
+  });
+
+  it("renders and targets normalized repeated zones without duplicate-key diagnostics", async () => {
+    const rawRepeatedZones = [
+      {
+        ...zone,
+        id: undefined,
+        aisleId: "JEST-W",
+        sectionNum: null,
+        svgX: 0,
+        svgY: 0,
+        svgWidth: 10,
+        svgHeight: 10,
+        sortOrder: 0,
+        updatedAt: "2024-01-01T00:00:00.000Z",
+      },
+      {
+        ...zone,
+        id: undefined,
+        aisleId: "JEST-W",
+        sectionNum: null,
+        svgX: 0,
+        svgY: 0,
+        svgWidth: 10,
+        svgHeight: 10,
+        sortOrder: 0,
+        updatedAt: "2024-02-01T00:00:00.000Z",
+      },
+    ];
+    const normalizedZones = normalizeZones(rawRepeatedZones);
+    expect(normalizedZones).toHaveLength(2);
+    expect(new Set(normalizedZones.map((item) => String(item.id))).size).toBe(2);
+
+    const consoleError = jest.spyOn(console, "error").mockImplementation(() => {});
+    const onZoneTap = jest.fn();
+    const result = await render(
+      <WarehouseMapView
+        zones={normalizedZones}
+        zonesLoading={false}
+        zonesError={false}
+        onZonesRetry={jest.fn()}
+        onZoneTap={onZoneTap}
+        selectMode
+        selectedZoneId={normalizedZones[0]!.id}
+        pinnedZoneIds={new Set([normalizedZones[1]!.id])}
+      />,
+    );
+    const layoutNode = result.root!.queryAll(
+      (node) => typeof node.props.onLayout === "function",
+      { includeSelf: true },
+    )[0]!;
+    await act(async () => {
+      layoutNode.props.onLayout({
+        nativeEvent: { layout: { width: 500, height: 800 } },
+      });
+    });
+
+    const scene = result.root!.queryAll(
+      (node) => node.type === "svg-svg" && node.props.viewBox !== undefined,
+      { includeSelf: true },
+    )[0]!;
+    const zoneRects = scene.queryAll(
+      (node) => node.type === "svg-rect",
+      { includeSelf: true },
+    );
+    expect(zoneRects).toHaveLength(2);
+    expect(zoneRects.filter((node) => node.props.fill === "rgba(0, 112, 255, 0.22)"))
+      .toHaveLength(1);
+    expect(zoneRects.filter((node) => node.props.fill === "rgba(245, 158, 11, 0.28)"))
+      .toHaveLength(1);
+
+    const tappableGroups = result.root!.queryAll(
+      (node) => node.type === "svg-g" && typeof node.props.onClick === "function",
+      { includeSelf: true },
+    );
+    expect(tappableGroups).toHaveLength(2);
+    await act(async () => { tappableGroups[1]!.props.onClick(); });
+    expect(onZoneTap).toHaveBeenCalledTimes(1);
+    expect(onZoneTap).toHaveBeenCalledWith(normalizedZones[1]);
+    expect(consoleError.mock.calls.flat().join(" ")).not.toMatch(/same key|duplicate key/i);
+    await result.unmount();
+
+    const onZoneLongPress = jest.fn();
+    const cycleResult = await render(
+      <WarehouseMapView
+        zones={normalizedZones}
+        zonesLoading={false}
+        zonesError={false}
+        onZonesRetry={jest.fn()}
+        onZoneTap={jest.fn()}
+        onZoneLongPress={onZoneLongPress}
+        cycleMode
+        countedZoneIds={new Set([normalizedZones[1]!.id])}
+      />,
+    );
+    const cycleLayout = cycleResult.root!.queryAll(
+      (node) => typeof node.props.onLayout === "function",
+      { includeSelf: true },
+    )[0]!;
+    await act(async () => {
+      cycleLayout.props.onLayout({
+        nativeEvent: { layout: { width: 500, height: 800 } },
+      });
+    });
+    const cycleScene = cycleResult.root!.queryAll(
+      (node) => node.type === "svg-svg" && node.props.viewBox !== undefined,
+      { includeSelf: true },
+    )[0]!;
+    const cycleRects = cycleScene.queryAll(
+      (node) => node.type === "svg-rect",
+      { includeSelf: true },
+    );
+    expect(cycleRects).toHaveLength(2);
+    expect(cycleRects.filter((node) => node.props.fill === "#22c55ecc")).toHaveLength(1);
+    const countedZoneGroup = cycleResult.root!.queryAll(
+      (node) => node.type === "svg-g" && typeof node.props.onClick === "function",
+      { includeSelf: true },
+    );
+    expect(countedZoneGroup).toHaveLength(2);
+    await act(async () => { countedZoneGroup[1]!.props.onClick(); });
+    expect(onZoneLongPress).toHaveBeenCalledWith(normalizedZones[1]);
+    expect(consoleError.mock.calls.flat().join(" ")).not.toMatch(/same key|duplicate key/i);
+    await cycleResult.unmount();
+    consoleError.mockRestore();
   });
 
   it("renders the floor plan and zones under one normalized SVG viewport", async () => {
@@ -341,6 +521,10 @@ describe("WarehouseMapView — unified web floor-plan scene", () => {
 
     expect(html).toContain('id="floor-plan"');
     expect(html).not.toMatch(/<script\b|<foreignObject\b|onload\s*=/i);
+    expect(html).toContain('id="linked-floor-plan"');
+    expect(html).not.toMatch(/javascript:|data:text\/html|href\s*=/i);
+    expect(html).toMatch(/<path id="unsafe-presentation-url"[^>]*\/>/);
+    expect(html).not.toMatch(/<path id="unsafe-presentation-url"[^>]*fill=/i);
 
     await result.unmount();
   });

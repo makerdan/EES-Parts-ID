@@ -35,6 +35,18 @@ export interface InventoryItem {
   imageUrl2?: string | null;
   /** URL of the second thumbnail photo (Detail / Wire Frame slot), served via the API proxy */
   thumbnailUrl2?: string | null;
+  /** URL of the third full-size photo (second Detail slot), served via the API proxy */
+  imageUrl3?: string | null;
+  /** URL of the third thumbnail photo (second Detail slot), served via the API proxy */
+  thumbnailUrl3?: string | null;
+  /** URL of the fourth full-size photo (first Box / Label slot), served via the API proxy */
+  imageUrl4?: string | null;
+  /** URL of the fourth thumbnail photo (first Box / Label slot), served via the API proxy */
+  thumbnailUrl4?: string | null;
+  /** URL of the fifth full-size photo (second Box / Label slot), served via the API proxy */
+  imageUrl5?: string | null;
+  /** URL of the fifth thumbnail photo (second Box / Label slot), served via the API proxy */
+  thumbnailUrl5?: string | null;
   /** AI-expanded plain-English version of the abbreviated description (admin enrichment, never replaces the original) */
   expandedDescription?: string | null;
   /** Human-readable size label manually entered by an admin (e.g. 1/2", 3/4", 4" x 2") — max 100 chars */

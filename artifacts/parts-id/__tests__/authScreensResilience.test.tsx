@@ -13,12 +13,25 @@ global.IS_REACT_ACT_ENVIRONMENT = true;
 
 // ── expo-router ──────────────────────────────────────────────────────────────
 const mockReplace = jest.fn();
+const mockPush = jest.fn();
 jest.mock("expo-router", () => ({
-  Link: ({ children }: { children: unknown }) => {
+  Link: ({
+    children,
+    href,
+  }: {
+    children: unknown;
+    href: string;
+  }) => {
     const React = require("react");
-    return React.createElement(React.Fragment, null, children);
+    const { Pressable } = require("react-native");
+    const onPress = () => mockPush(href);
+    return React.createElement(
+      Pressable,
+      { accessibilityRole: "link", onPress },
+      children,
+    );
   },
-  useRouter: () => ({ replace: mockReplace }),
+  useRouter: () => ({ replace: mockReplace, push: mockPush }),
 }));
 
 // ── @clerk/expo ──────────────────────────────────────────────────────────────
@@ -48,15 +61,44 @@ const mockSignUp = {
 };
 const mockUseSignUp = jest.fn();
 
-jest.mock("@clerk/expo", () => ({
-  useSignIn: () => mockUseSignIn(),
-  useSignUp: () => mockUseSignUp(),
-}));
+const mockColors = {
+  background: "#fff",
+  foreground: "#000",
+  card: "#fff",
+  border: "#ccc",
+  input: "#ccc",
+  muted: "#f8fafc",
+  primary: "#3b82f6",
+  primaryForeground: "#fff",
+  mutedForeground: "#64748b",
+  destructive: "#ef4444",
+  accentForeground: "#92400e",
+  accent: "#fef3c7",
+  radius: 8,
+};
+
+jest.mock("@clerk/expo", () => {
+  const {
+    assertClerkMockContract,
+    createClerkExpoMock,
+  } = jest.requireActual("../__mocks__/clerk-expo");
+  const clerkMock = createClerkExpoMock({
+    useSignIn: () => mockUseSignIn(),
+    useSignUp: () => mockUseSignUp(),
+  });
+  return assertClerkMockContract(
+    clerkMock,
+    ["useSignIn", "useSignUp"],
+    "authScreensResilience",
+  );
+});
 
 // ── @/contexts/AppContext ────────────────────────────────────────────────────
 const mockLogout = jest.fn();
 const mockShowToast = jest.fn();
 const mockUseApp = jest.fn();
+const mockOAuthGoogle = jest.fn();
+const mockOAuthApple = jest.fn();
 
 jest.mock("@/contexts/AppContext", () => ({
   useApp: () => mockUseApp(),
@@ -64,26 +106,29 @@ jest.mock("@/contexts/AppContext", () => ({
 
 // ── @/components/OAuthButtons ────────────────────────────────────────────────
 jest.mock("@/components/OAuthButtons", () => ({
-  OAuthButtons: () => null,
+  OAuthButtons: () => {
+    const React = require("react");
+    const { Pressable, Text, View } = require("react-native");
+    return React.createElement(
+      View,
+      { testID: "oauth-buttons-region" },
+      React.createElement(
+        Pressable,
+        { accessibilityLabel: "Continue with Google", onPress: mockOAuthGoogle },
+        React.createElement(Text, null, "Continue with Google"),
+      ),
+      React.createElement(
+        Pressable,
+        { accessibilityLabel: "Continue with Apple", onPress: mockOAuthApple },
+        React.createElement(Text, null, "Continue with Apple"),
+      ),
+    );
+  },
 }));
 
 // ── @/hooks/useColors ────────────────────────────────────────────────────────
 jest.mock("@/hooks/useColors", () => ({
-  useColors: () => ({
-    background: "#fff",
-    foreground: "#000",
-    card: "#fff",
-    border: "#ccc",
-    input: "#ccc",
-    muted: "#f8fafc",
-    primary: "#3b82f6",
-    primaryForeground: "#fff",
-    mutedForeground: "#64748b",
-    destructive: "#ef4444",
-    accentForeground: "#000",
-    accent: "#f1f5f9",
-    radius: 8,
-  }),
+  useColors: () => mockColors,
 }));
 
 import React from "react";
@@ -144,6 +189,13 @@ async function press(result: RenderResult, label: string) {
 
 beforeEach(() => {
   mockReplace.mockClear();
+  mockPush.mockClear();
+  mockOAuthGoogle.mockReset();
+  mockOAuthApple.mockReset();
+  Object.assign(mockColors, {
+    accentForeground: "#92400e",
+    accent: "#fef3c7",
+  });
 
   mockSignInPassword.mockReset().mockResolvedValue({ error: null });
   mockSignInFinalize.mockReset().mockResolvedValue(undefined);
@@ -180,6 +232,123 @@ beforeEach(() => {
 // ── Tests ─────────────────────────────────────────────────────────────────────
 
 describe("LoginScreen — password error recovery", () => {
+  it("keeps email signup directly below Sign In and before OAuth without submitting login", async () => {
+    const login = await render(<LoginScreen />);
+    const signupButton = login.getByTestId("email-signup-button");
+
+    expect(signupButton.props.accessibilityRole).toBe("link");
+    expect(signupButton.props.accessibilityLabel).toBe(
+      "Create account with email",
+    );
+    expect(signupButton.props.focusable).toBe(true);
+
+    const buttonStyle = signupButton.props.style;
+    expect(buttonStyle).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          width: "100%",
+          minHeight: 48,
+          marginTop: 12,
+          backgroundColor: "#fef3c7",
+          borderColor: "#92400e",
+        }),
+      ]),
+    );
+
+    await act(async () => signupButton.props.onFocus());
+    expect(login.getByTestId("email-signup-button").props.style).toEqual(
+      expect.arrayContaining([expect.objectContaining({ borderWidth: 2 })]),
+    );
+    await act(async () =>
+      login.getByTestId("email-signup-button").props.onBlur(),
+    );
+    expect(
+      login.getByText("Create account with email").props.style,
+    ).toMatchObject({ fontSize: 16, color: "#92400e" });
+
+    const treeOrder = login.root!.queryAll(() => true, { includeSelf: true });
+    expect(treeOrder.indexOf(signupButton)).toBeGreaterThan(
+      treeOrder.indexOf(findTextInput(login, "Enter your email")),
+    );
+    expect(treeOrder.indexOf(signupButton)).toBeGreaterThan(
+      treeOrder.indexOf(findTextInput(login, "Enter your password")),
+    );
+    expect(treeOrder.indexOf(signupButton)).toBeGreaterThan(
+      treeOrder.indexOf(login.getByTestId("login-submit-button")),
+    );
+    expect(treeOrder.indexOf(signupButton)).toBeLessThan(
+      treeOrder.indexOf(login.getByTestId("oauth-buttons-region")),
+    );
+    expect(login.queryByText("Don't have an account?")).toBeNull();
+    expect(login.queryByText("Sign up")).toBeNull();
+
+    await press(login, "Create account with email");
+
+    expect(mockPush).toHaveBeenCalledWith("/sign-up");
+    expect(mockSignInPassword).not.toHaveBeenCalled();
+    expect(mockOAuthGoogle).not.toHaveBeenCalled();
+    expect(mockOAuthApple).not.toHaveBeenCalled();
+    await login.unmount();
+
+    const signup = await render(<SignUpScreen />);
+    expect(signup.getByText("Email")).toBeTruthy();
+    expect(signup.getByText("Password")).toBeTruthy();
+    expect(signup.getByText("Create Account →")).toBeTruthy();
+
+    await press(signup, "Sign in");
+    expect(mockPush).toHaveBeenLastCalledWith("/login");
+    expect(mockSignUpPassword).not.toHaveBeenCalled();
+    await signup.unmount();
+
+    Object.assign(mockColors, {
+      accentForeground: "#f59e0b",
+      accent: "#30363d",
+    });
+    const darkLogin = await render(<LoginScreen />);
+    const darkSignupButton = darkLogin.getByTestId("email-signup-button");
+    expect(darkSignupButton.props.style).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          backgroundColor: "#30363d",
+          borderColor: "#f59e0b",
+        }),
+      ]),
+    );
+    expect(
+      darkLogin.getByText("Create account with email").props.style,
+    ).toMatchObject({ color: "#f59e0b" });
+    await darkLogin.unmount();
+  });
+
+  it("exposes Sign In as a named button with busy and disabled state", async () => {
+    const result = await render(<LoginScreen />);
+    const signInButton = result.getByTestId("login-submit-button");
+
+    expect(signInButton.props.accessibilityRole).toBe("button");
+    expect(signInButton.props.accessibilityLabel).toBe("Sign In");
+    expect(signInButton.props.disabled).toBe(false);
+    expect(signInButton.props.accessibilityState).toEqual({
+      disabled: false,
+      busy: false,
+    });
+    expect(signInButton.props["aria-busy"]).toBe(false);
+
+    mockUseSignIn.mockReturnValue({
+      signIn: mockSignIn,
+      errors: { fields: {} },
+      fetchStatus: "fetching",
+    });
+    const busyResult = await render(<LoginScreen />);
+    const busySignInButton = busyResult.getByTestId("login-submit-button");
+
+    expect(busySignInButton.props.disabled).toBe(true);
+    expect(busySignInButton.props.accessibilityState).toEqual({
+      disabled: true,
+      busy: true,
+    });
+    expect(busySignInButton.props["aria-busy"]).toBe(true);
+  });
+
   it("renders a readable message when password sign-in throws", async () => {
     mockSignInPassword.mockRejectedValue(new Error("Incorrect password"));
 
@@ -190,6 +359,40 @@ describe("LoginScreen — password error recovery", () => {
     await press(result, "Sign In →");
 
     expect(result.queryByText("Incorrect password")).toBeTruthy();
+  });
+
+  it.each([
+    ["needs_identifier", "another verification step is required"],
+    ["needs_first_factor", "another verification step is required"],
+    ["needs_second_factor", "requires an additional verification step"],
+    ["needs_client_trust", "additional device security check"],
+    ["needs_new_password", "must update its password"],
+    ["needs_protect_check", "another verification step is required"],
+    ["unrecognized_status", "another verification step is required"],
+  ])("shows recovery guidance when Clerk returns %s", async (status, message) => {
+    mockSignIn.status = status;
+
+    const result = await render(<LoginScreen />);
+    await changeText(result, "Enter your email", "worker@example.com");
+    await changeText(result, "Enter your password", "correct-password");
+
+    await press(result, "Sign In →");
+
+    expect(result.queryByText(new RegExp(message))).toBeTruthy();
+    expect(mockSignInFinalize).not.toHaveBeenCalled();
+  });
+
+  it("finalizes and navigates when password sign-in completes", async () => {
+    mockSignIn.status = "complete";
+
+    const result = await render(<LoginScreen />);
+    await changeText(result, "Enter your email", "worker@example.com");
+    await changeText(result, "Enter your password", "correct-password");
+
+    await press(result, "Sign In →");
+
+    expect(mockSignInFinalize).toHaveBeenCalledTimes(1);
+    expect(result.queryByText(/another verification step is required/i)).toBeNull();
   });
 
   it("renders a readable message when finalizing a successful sign-in throws", async () => {

@@ -51,6 +51,7 @@ const mockIdentifyMutateAsync = jest.fn();
 const mockSearchMutateAsync   = jest.fn();
 
 jest.mock("@workspace/api-client-react", () => ({
+  ...jest.requireActual("@workspace/api-client-react"),
   useAiIdentifyPart: jest.fn(() => ({
     mutateAsync:  mockIdentifyMutateAsync,
     isPending:    false,
@@ -280,6 +281,7 @@ jest.mock("@/utils/mapViewport", () => ({
   makeTileViewBox:      jest.fn(),
   tileGridSize:         jest.fn().mockReturnValue(1),
   zoomStopForScale:     jest.fn().mockReturnValue(0),
+  tileLevelForScale:    jest.fn().mockReturnValue(0),
 }));
 
 // ─── AppContext (via moduleNameMapper → __mocks__/contexts/AppContext.js) ─────

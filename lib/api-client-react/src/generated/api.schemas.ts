@@ -5,6 +5,59 @@
  * API specification
  * OpenAPI spec version: 0.1.0
  */
+export interface UserHistoryViewedEntry {
+  /** @minimum 1 */
+  id: number;
+  catalog: string;
+  name: string;
+  vendor: string;
+  timestamp: string;
+}
+
+export type UserHistoryScanEntryAdminAction = typeof UserHistoryScanEntryAdminAction[keyof typeof UserHistoryScanEntryAdminAction];
+
+
+export const UserHistoryScanEntryAdminAction = {
+  linked: 'linked',
+  created: 'created',
+} as const;
+
+export interface UserHistoryScanEntry {
+  /** @minLength 1 */
+  barcode: string;
+  found: boolean;
+  /** @minimum 1 */
+  itemId?: number;
+  catalog?: string;
+  vendor?: string;
+  timestamp: string;
+  adminAction?: UserHistoryScanEntryAdminAction;
+}
+
+export interface UserHistory {
+  /**
+     * @maxItems 10
+     * @items.minLength 1
+     */
+  queryHistory: string[];
+  /** @maxItems 10 */
+  viewedHistory: UserHistoryViewedEntry[];
+  /** @maxItems 50 */
+  scanHistory: UserHistoryScanEntry[];
+}
+
+export interface UserHistoryPatch {
+  /**
+     * @maxItems 10
+     * @items.minLength 1
+     */
+  queryHistory?: string[];
+  /** @maxItems 10 */
+  viewedHistory?: UserHistoryViewedEntry[];
+  /** @maxItems 50 */
+  scanHistory?: UserHistoryScanEntry[];
+}
+
 export interface InventorySnapshotSummary {
   formatVersion: number;
   snapshotId: string;
@@ -18,6 +71,72 @@ export interface InventorySnapshotSummary {
   lastKnownGood: boolean;
   /** @nullable */
   anomaly: string | null;
+}
+
+export type ManualInventoryBackupStatusStatus = typeof ManualInventoryBackupStatusStatus[keyof typeof ManualInventoryBackupStatusStatus];
+
+
+export const ManualInventoryBackupStatusStatus = {
+  running: 'running',
+  completed: 'completed',
+  failed: 'failed',
+} as const;
+
+export type ManualInventoryBackupStatusPersistence = typeof ManualInventoryBackupStatusPersistence[keyof typeof ManualInventoryBackupStatusPersistence];
+
+
+export const ManualInventoryBackupStatusPersistence = {
+  saved: 'saved',
+  unavailable: 'unavailable',
+} as const;
+
+export interface ManualInventoryBackupStatus {
+  status: ManualInventoryBackupStatusStatus;
+  persistence: ManualInventoryBackupStatusPersistence;
+  startedAt: string;
+  /** @nullable */
+  finishedAt: string | null;
+  /**
+     * @minimum 0
+     * @nullable
+     */
+  rowCount: number | null;
+  /** @nullable */
+  snapshotId: string | null;
+  /** @nullable */
+  error: string | null;
+  /** @nullable */
+  warning: string | null;
+}
+
+export type ManualInventoryBackupHistoryEntryOutcome = typeof ManualInventoryBackupHistoryEntryOutcome[keyof typeof ManualInventoryBackupHistoryEntryOutcome];
+
+
+export const ManualInventoryBackupHistoryEntryOutcome = {
+  completed: 'completed',
+  failed: 'failed',
+} as const;
+
+export interface ManualInventoryBackupHistoryEntry {
+  id: number;
+  adminClerkUserId: string;
+  snapshotId: string;
+  /**
+     * @minimum 0
+     * @nullable
+     */
+  rowCount: number | null;
+  outcome: ManualInventoryBackupHistoryEntryOutcome;
+  createdAt: string;
+}
+
+export interface ManualInventoryBackupHistoryPage {
+  rows: ManualInventoryBackupHistoryEntry[];
+  /**
+     * Pass as before_id to fetch the next page.
+     * @nullable
+     */
+  nextCursor: number | null;
 }
 
 export type InventorySnapshotHealthStatus = typeof InventorySnapshotHealthStatus[keyof typeof InventorySnapshotHealthStatus];
@@ -142,7 +261,7 @@ export const HealthStatusStatus = {
 /**
  * Per-bot Poe reachability results from the startup probe
  */
-export type HealthStatusBots = {[key: string]: 'ok' | 'timeout' | '404' | 'error'};
+export type HealthStatusBots = {[key: string]: 'ok' | 'timeout' | '404' | 'error' | 'budget_limited'};
 
 export interface HealthStatus {
   status: HealthStatusStatus;
@@ -222,6 +341,18 @@ export interface InventoryItem {
   imageUrl2?: string | null;
   /** URL of the second thumbnail photo (Detail / Wire Frame slot), served via the API proxy */
   thumbnailUrl2?: string | null;
+  /** URL of the third full-size photo (second Detail slot), served via the API proxy */
+  imageUrl3?: string | null;
+  /** URL of the third thumbnail photo (second Detail slot), served via the API proxy */
+  thumbnailUrl3?: string | null;
+  /** URL of the fourth full-size photo (first Box / Label slot), served via the API proxy */
+  imageUrl4?: string | null;
+  /** URL of the fourth thumbnail photo (first Box / Label slot), served via the API proxy */
+  thumbnailUrl4?: string | null;
+  /** URL of the fifth full-size photo (second Box / Label slot), served via the API proxy */
+  imageUrl5?: string | null;
+  /** URL of the fifth thumbnail photo (second Box / Label slot), served via the API proxy */
+  thumbnailUrl5?: string | null;
   /** AI-expanded plain-English version of the abbreviated description (admin enrichment, never replaces the original) */
   expandedDescription?: string | null;
   /** Human-readable size label manually entered by an admin (e.g. 1/2", 3/4", 4" x 2") — max 100 chars */
@@ -237,6 +368,11 @@ export interface InventoryListResponse {
   total: number;
   page: number;
   limit: number;
+  /**
+     * Highest id eligible for this export, present only on after_id requests.
+     * @minimum 0
+     */
+  throughId?: number;
 }
 
 export interface SearchInventoryBody {
@@ -352,7 +488,7 @@ export interface UpdateDimensionsBody {
 }
 
 /**
- * Which photo slot to target (1 = Box / Label, 2 = Detail / Wire Frame). Defaults to 1.
+ * Which of the five photo slots to target. Defaults to 1 for existing clients.
  */
 export type UploadPhotoBodySlot = typeof UploadPhotoBodySlot[keyof typeof UploadPhotoBodySlot];
 
@@ -360,6 +496,9 @@ export type UploadPhotoBodySlot = typeof UploadPhotoBodySlot[keyof typeof Upload
 export const UploadPhotoBodySlot = {
   NUMBER_1: 1,
   NUMBER_2: 2,
+  NUMBER_3: 3,
+  NUMBER_4: 4,
+  NUMBER_5: 5,
 } as const;
 
 export interface UploadPhotoBody {
@@ -369,7 +508,7 @@ export interface UploadPhotoBody {
   mimeType?: string;
   /** Set to true to remove the current photo and clear both imageUrl and thumbnailUrl for the given slot */
   remove?: boolean;
-  /** Which photo slot to target (1 = Box / Label, 2 = Detail / Wire Frame). Defaults to 1. */
+  /** Which of the five photo slots to target. Defaults to 1 for existing clients. */
   slot?: UploadPhotoBodySlot;
 }
 
@@ -382,6 +521,18 @@ export interface UploadPhotoResponse {
   imageUrl2: string | null;
   /** URL of the slot-2 thumbnail image after upload, or null after removal */
   thumbnailUrl2: string | null;
+  /** URL of the slot-3 full-size image after upload, or null after removal */
+  imageUrl3: string | null;
+  /** URL of the slot-3 thumbnail image after upload, or null after removal */
+  thumbnailUrl3: string | null;
+  /** URL of the slot-4 full-size image after upload, or null after removal */
+  imageUrl4: string | null;
+  /** URL of the slot-4 thumbnail image after upload, or null after removal */
+  thumbnailUrl4: string | null;
+  /** URL of the slot-5 full-size image after upload, or null after removal */
+  imageUrl5: string | null;
+  /** URL of the slot-5 thumbnail image after upload, or null after removal */
+  thumbnailUrl5: string | null;
 }
 
 export interface EstimateDimensionsBody {
@@ -464,6 +615,87 @@ export interface CsvUploadBody {
   csv: string;
 }
 
+export type AdminUploadInputUpdateFieldsItem = typeof AdminUploadInputUpdateFieldsItem[keyof typeof AdminUploadInputUpdateFieldsItem];
+
+
+export const AdminUploadInputUpdateFieldsItem = {
+  opoq: 'opoq',
+  binLocations: 'binLocations',
+  description: 'description',
+  barcodes: 'barcodes',
+} as const;
+
+export interface AdminUploadKey {
+  /** @minLength 1 */
+  vendor: string;
+  /** @minLength 1 */
+  catalog: string;
+}
+
+export interface AdminUploadInput {
+  /** @minLength 1 */
+  csv: string;
+  /**
+     * Omit for the existing full catalog import behavior.
+     * @minItems 1
+     */
+  updateFields?: AdminUploadInputUpdateFieldsItem[];
+  /** Explicitly reviewed unknown rows to add in selective mode. */
+  addUnknown?: AdminUploadKey[];
+}
+
+export type AdminUploadPreviewRowStatus = typeof AdminUploadPreviewRowStatus[keyof typeof AdminUploadPreviewRowStatus];
+
+
+export const AdminUploadPreviewRowStatus = {
+  replace: 'replace',
+  add: 'add',
+  preserve: 'preserve',
+  none: 'none',
+} as const;
+
+export type AdminUploadPreviewRowBarcodeStatus = typeof AdminUploadPreviewRowBarcodeStatus[keyof typeof AdminUploadPreviewRowBarcodeStatus];
+
+
+export const AdminUploadPreviewRowBarcodeStatus = {
+  replace: 'replace',
+  add: 'add',
+  preserve: 'preserve',
+  none: 'none',
+  conflict: 'conflict',
+} as const;
+
+export interface AdminUploadPreviewRow {
+  vendor: string;
+  catalog: string;
+  known: boolean;
+  status: AdminUploadPreviewRowStatus;
+  existingBins: string[];
+  incomingBins: string[];
+  barcodeStatus: AdminUploadPreviewRowBarcodeStatus;
+  existingBarcodes: string[];
+  conflictingItem?: AdminUploadKey;
+}
+
+export interface AdminUploadPreview {
+  willReplaceBins: number;
+  willAddBins: number;
+  willPreserveBins: number;
+  noChange: number;
+  willReplaceBarcodes: number;
+  willAddBarcodes: number;
+  willPreserveBarcodes: number;
+  willBarcodeConflicts: number;
+  rows: AdminUploadPreviewRow[];
+}
+
+export interface AdminUploadResult {
+  inserted: number;
+  updated: number;
+  unknownSkipped?: number;
+  total: number;
+}
+
 export interface DictionaryLookupResponse {
   abbreviations: string[];
   synonyms: string[];
@@ -526,6 +758,41 @@ export interface PublicMapAnchorItem {
 
 export interface PublicMapAnchorListResponse {
   anchors: PublicMapAnchorItem[];
+}
+
+export type AdminMapAnchorSetItemId = typeof AdminMapAnchorSetItemId[keyof typeof AdminMapAnchorSetItemId];
+
+
+export const AdminMapAnchorSetItemId = {
+  NUMBER_1: 1,
+  NUMBER_2: 2,
+  NUMBER_3: 3,
+} as const;
+
+export interface AdminMapAnchorSetItem {
+  id: AdminMapAnchorSetItemId;
+  /** @maxLength 80 */
+  name: string;
+  svgX: number;
+  svgY: number;
+  worldX: number;
+  worldY: number;
+}
+
+export interface AdminMapAnchorSetBody {
+  /**
+     * @minItems 3
+     * @maxItems 3
+     */
+  anchors: AdminMapAnchorSetItem[];
+}
+
+export interface AdminMapAnchorSetResponse {
+  /**
+     * @minItems 3
+     * @maxItems 3
+     */
+  anchors: AdminMapAnchorSetItem[];
 }
 
 export interface WarehouseZoneItem {
@@ -605,11 +872,80 @@ export interface PoeModelCapabilities {
   structuredOutput: boolean | null;
 }
 
+export type PoeRegistryModelApprovedRoutesItem = typeof PoeRegistryModelApprovedRoutesItem[keyof typeof PoeRegistryModelApprovedRoutesItem];
+
+
+export const PoeRegistryModelApprovedRoutesItem = {
+  identify: 'identify',
+  dimensions: 'dimensions',
+  enrich: 'enrich',
+  catalog: 'catalog',
+} as const;
+
+export type PoeRegistryModelCapabilityConfidence = typeof PoeRegistryModelCapabilityConfidence[keyof typeof PoeRegistryModelCapabilityConfidence];
+
+
+export const PoeRegistryModelCapabilityConfidence = {
+  verified: 'verified',
+  inferred: 'inferred',
+  unknown: 'unknown',
+} as const;
+
+export type PoeRegistryModelVerificationSource = typeof PoeRegistryModelVerificationSource[keyof typeof PoeRegistryModelVerificationSource];
+
+
+export const PoeRegistryModelVerificationSource = {
+  configured_registry: 'configured_registry',
+} as const;
+
+export type PoeRegistryModelVerification = {
+  source: PoeRegistryModelVerificationSource;
+  verifiedAt: string | null;
+  /** @maxLength 128 */
+  reviewTrigger: string;
+};
+
+export type PoeRegistryModelPrivacyClass = typeof PoeRegistryModelPrivacyClass[keyof typeof PoeRegistryModelPrivacyClass];
+
+
+export const PoeRegistryModelPrivacyClass = {
+  prompt_not_persisted: 'prompt_not_persisted',
+} as const;
+
+export type PoeRegistryModelBudgetClass = typeof PoeRegistryModelBudgetClass[keyof typeof PoeRegistryModelBudgetClass];
+
+
+export const PoeRegistryModelBudgetClass = {
+  low: 'low',
+  medium: 'medium',
+  high: 'high',
+} as const;
+
+export type PoeRegistryModelLimits = {
+  /** @minimum 0 */
+  maxOutputTokens: number;
+  /** @minimum 0 */
+  maxImages: number;
+  /** @minimum 0 */
+  maxImageBytes: number;
+  /** @minimum 0 */
+  maxRequestBytes: number;
+  /** @minimum 0 */
+  maxResponseBytes: number;
+};
+
 export interface PoeRegistryModel {
   id: string;
   name: string;
   modalities: string[];
   capabilities: PoeModelCapabilities;
+  /** @maxItems 4 */
+  approvedRoutes: PoeRegistryModelApprovedRoutesItem[];
+  capabilityConfidence: PoeRegistryModelCapabilityConfidence;
+  verification: PoeRegistryModelVerification;
+  privacyClass: PoeRegistryModelPrivacyClass;
+  budgetClass: PoeRegistryModelBudgetClass;
+  limits: PoeRegistryModelLimits;
 }
 
 export type PoeRegistrySource = typeof PoeRegistrySource[keyof typeof PoeRegistrySource];
@@ -750,6 +1086,21 @@ export type ListInventoryParams = {
 page?: number;
 limit?: number;
 /**
+ * Reuse the exact total returned on the first page during a paginated sync; omit to request a fresh count.
+ * @minimum 0
+ */
+total?: number;
+/**
+ * Start a bounded export after this id (0 for the first page); cannot be combined with a non-first page.
+ * @minimum 0
+ */
+after_id?: number;
+/**
+ * Highest inventory id returned as throughId on the first export page; required on subsequent export pages.
+ * @minimum 0
+ */
+through_id?: number;
+/**
  * Filter items to those stored in bins starting with this prefix
  */
 binPrefix?: string;
@@ -766,6 +1117,9 @@ export type GetItemPhotoSlot = typeof GetItemPhotoSlot[keyof typeof GetItemPhoto
 export const GetItemPhotoSlot = {
   NUMBER_1: 1,
   NUMBER_2: 2,
+  NUMBER_3: 3,
+  NUMBER_4: 4,
+  NUMBER_5: 5,
 } as const;
 
 export type GetItemPhotoVariant = typeof GetItemPhotoVariant[keyof typeof GetItemPhotoVariant];
@@ -816,6 +1170,20 @@ export type DeleteUserMe400 = {
 
 export type DeleteUserMe502 = {
   error: string;
+};
+
+export type ListAdminManualInventoryBackupHistoryParams = {
+/**
+ * Maximum number of entries to return (default 50, max 200)
+ * @minimum 1
+ * @maximum 200
+ */
+limit?: number;
+/**
+ * Cursor — return only rows with id strictly less than this value (use nextCursor from the previous page)
+ * @minimum 1
+ */
+before_id?: number;
 };
 
 export type DryRunAdminInventorySnapshotRestoreBody = {

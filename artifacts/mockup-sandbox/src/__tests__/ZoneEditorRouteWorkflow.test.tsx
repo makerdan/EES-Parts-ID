@@ -90,6 +90,7 @@ function makeApiFetch(options: {
 } = {}) {
   let zones = [{ ...INITIAL_ZONE }];
   const calls: FetchCall[] = [];
+  const unexpectedRequests: string[] = [];
   const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     calls.push([input, init]);
     const path = requestPath(input);
@@ -109,7 +110,16 @@ function makeApiFetch(options: {
       return jsonResponse(200, { unsortedCount: 0, uncoveredAisles: [] });
     }
 
-    if (method === "GET" && path.endsWith("/warehouse-zones")) {
+    if (method === "GET" && path.endsWith("/warehouse-zones/anchors")) {
+      return jsonResponse(200, { anchors: [] });
+    }
+
+    if (method === "GET" && path.endsWith("/warehouse-zones/alignment")) {
+      return jsonResponse(200, { translateX: 0, translateY: 0, scale: 1 });
+    }
+
+    // The editor reads geometry only from the protected editor listing.
+    if (method === "GET" && path.endsWith("/warehouse-zones/editor")) {
       return jsonResponse(200, { zones: zones.map((zone) => ({ ...zone })) });
     }
 
@@ -125,12 +135,14 @@ function makeApiFetch(options: {
       return jsonResponse(200, { zone: { ...zone } });
     }
 
+    unexpectedRequests.push(`${method} ${path}`);
     throw new Error(`Unexpected ${method} request: ${path}`);
   });
 
   return {
     fetchMock,
     calls,
+    unexpectedRequests,
     get zones() {
       return zones;
     },
@@ -170,15 +182,25 @@ function setSvgBounds(container: HTMLElement) {
   return svg as SVGSVGElement;
 }
 
-async function renderRoute() {
+async function renderRoute(api: ReturnType<typeof makeApiFetch>) {
   let result!: ReturnType<typeof render>;
   await act(async () => {
     result = render(<App />);
   });
   await waitFor(() => {
+    // Diagnose fixture/consumer URL drift before the downstream overlay count.
+    // In particular, the former public listing must not replace /editor.
+    expect(api.unexpectedRequests).toEqual([]);
+    expect(api.calls.some(([input, init]) =>
+      requestMethod(init) === "GET" && requestPath(input).endsWith("/warehouse-zones/editor"),
+    )).toBe(true);
+    expect(api.calls.some(([input]) => requestPath(input).endsWith("/warehouse-zones"))).toBe(false);
     expect(screen.getByText("Admin — Zone Editor")).toBeTruthy();
     expect(result.container.querySelector("#zone-route-floor-plan")).not.toBeNull();
     expect(getZoneRects(result.container)).toHaveLength(1);
+    expect(result.container.querySelector('[data-testid="zone-editor-calibrated-layer"] rect')).toBe(
+      getZoneRects(result.container)[0],
+    );
   });
   const svg = setSvgBounds(result.container);
   return { ...result, svg };
@@ -226,6 +248,7 @@ describe("web Zone Editor route workflow", () => {
 
   afterEach(() => {
     cleanup();
+    vi.unstubAllGlobals();
     vi.restoreAllMocks();
     window.history.replaceState({}, "", "/");
     localStorage.clear();
@@ -233,8 +256,8 @@ describe("web Zone Editor route workflow", () => {
 
   it("lets an admin move and relabel a zone, persists both changes, and renders them after reload", async () => {
     const api = makeApiFetch();
-    global.fetch = api.fetchMock as unknown as typeof global.fetch;
-    const firstRender = await renderRoute();
+    vi.stubGlobal("fetch", api.fetchMock);
+    const firstRender = await renderRoute(api);
     const { container, svg } = firstRender;
 
     await selectZone(container);
@@ -296,7 +319,7 @@ describe("web Zone Editor route workflow", () => {
 
     cleanup();
     window.history.replaceState({}, "", "/zone-editor");
-    const reloaded = await renderRoute();
+    const reloaded = await renderRoute(api);
     expect(reloaded.svg).not.toBe(svg);
     expect(getZoneRects(reloaded.container)[0]?.getAttribute("x")).toBe("150");
     expect(getZoneRects(reloaded.container)[0]?.getAttribute("y")).toBe("150");
@@ -307,7 +330,7 @@ describe("web Zone Editor route workflow", () => {
 
   it("keeps the editor protected for a signed-in non-admin and never requests zone data", async () => {
     const api = makeApiFetch({ admin: false });
-    global.fetch = api.fetchMock as unknown as typeof global.fetch;
+    vi.stubGlobal("fetch", api.fetchMock);
 
     await act(async () => {
       render(<App />);
@@ -327,7 +350,7 @@ describe("web Zone Editor route workflow", () => {
     const api = makeApiFetch({
       floorPlanResponses: [olderFloorPlan.promise, latestFloorPlan.promise],
     });
-    global.fetch = api.fetchMock as unknown as typeof global.fetch;
+    vi.stubGlobal("fetch", api.fetchMock);
 
     const result = render(<App key="older-zone-editor-session" />);
     await waitFor(() => {
@@ -370,7 +393,7 @@ describe("web Zone Editor route workflow", () => {
   it("aborts and ignores a rejected floor-plan response after the editor unmounts", async () => {
     const pendingFloorPlan = deferred<Response>();
     const api = makeApiFetch({ floorPlanResponses: [pendingFloorPlan.promise] });
-    global.fetch = api.fetchMock as unknown as typeof global.fetch;
+    vi.stubGlobal("fetch", api.fetchMock);
 
     const result = render(<App />);
     await waitFor(() => {
@@ -397,8 +420,8 @@ describe("web Zone Editor route workflow", () => {
 
   it("shows an actionable save error and does not report success when the API rejects an edit", async () => {
     const api = makeApiFetch({ patchOk: false });
-    global.fetch = api.fetchMock as unknown as typeof global.fetch;
-    const { container } = await renderRoute();
+    vi.stubGlobal("fetch", api.fetchMock);
+    const { container } = await renderRoute(api);
 
     await selectZone(container);
     await act(async () => {
@@ -420,5 +443,11 @@ describe("web Zone Editor route workflow", () => {
     expect(getSaveStatus(container)).not.toBe("All changes saved");
     expect(api.zones[0]!.aisleId).toBe("12");
     expect(container.querySelector("[data-testid='save-status-row'] button")?.textContent).toBe("Retry");
+    expect(getMutationCalls(api.fetchMock)).toHaveLength(1);
+    expect(JSON.parse(String(getMutationCalls(api.fetchMock)[0]?.[1]?.body))).toMatchObject({
+      aisleId: "22",
+      sectionNum: 1,
+      sortOrder: 3,
+    });
   });
 });

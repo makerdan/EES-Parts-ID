@@ -26,21 +26,17 @@ export default function PendingScreen() {
   const safeRecheck = React.useCallback(async () => {
     if (inFlight.current) return;
     inFlight.current = true;
-    try {
-      await recheckApprovalStatus();
-      setCheckError(false);
-    } catch {
-      setCheckError(true);
-    } finally {
-      inFlight.current = false;
-    }
+    await Promise.resolve().then(recheckApprovalStatus).then(
+      () => setCheckError(false),
+      () => setCheckError(true),
+    ).finally(() => { inFlight.current = false; });
   }, [recheckApprovalStatus]);
 
   // F-049: Fire one immediate check on mount (shown via the existing "loading"
   // approvalStatus indicator), then poll every 30s.
   React.useEffect(() => {
     // Immediate check on mount.
-    safeRecheck();
+    void safeRecheck();
 
     const id = setInterval(() => {
       safeRecheck();

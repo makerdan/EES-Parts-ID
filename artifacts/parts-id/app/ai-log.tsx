@@ -120,7 +120,7 @@ export default function AiLogScreen() {
     return rows;
   }, [rows, viewCleared]);
 
-  const fetchLog = useCallback(async (
+  const loadLog = useCallback(async (
     isRefresh = false,
     requestedPage = 1,
     requestedSearch = activeSearchRef.current,
@@ -132,12 +132,7 @@ export default function AiLogScreen() {
     const controller = new AbortController();
     requestControllerRef.current = controller;
 
-    if (isRefresh) setRefreshing(true);
-    else setLoading(true);
-    setError(null);
-    setExportFeedback(null);
-
-    try {
+    await Promise.resolve().then(async () => {
       const params = new URLSearchParams({
         page: String(requestedPage),
         limit: String(AI_LOG_PAGE_SIZE),
@@ -167,7 +162,7 @@ export default function AiLogScreen() {
       setHasMore(parsed.data.hasMore);
       currentPageRef.current = parsed.data.page;
       setViewCleared(false);
-    } catch (err) {
+    }).catch((err: unknown) => {
       if (
         !mountedRef.current ||
         generation !== requestGenerationRef.current ||
@@ -177,7 +172,7 @@ export default function AiLogScreen() {
       }
       if (err instanceof TypeError) reportNetworkFailure();
       setError(err instanceof Error ? err.message : "Failed to load log");
-    } finally {
+    }).finally(() => {
       if (
         mountedRef.current &&
         generation === requestGenerationRef.current
@@ -185,15 +180,35 @@ export default function AiLogScreen() {
         if (isRefresh) setRefreshing(false);
         else setLoading(false);
       }
-    }
+    });
   }, [adminToken, isAdmin, reportNetworkFailure]);
 
+  const fetchLog = useCallback((isRefresh = false, page = 1, search = activeSearchRef.current) => {
+    if (isRefresh) setRefreshing(true);
+    else setLoading(true);
+    setError(null);
+    setExportFeedback(null);
+    return loadLog(isRefresh, page, search);
+  }, [loadLog]);
+  const [logScope, setLogScope] = useState({ adminToken: null as typeof adminToken, isAdmin: false, isLoading: !isLoading });
+  if (logScope.adminToken !== adminToken || logScope.isAdmin !== isAdmin || logScope.isLoading !== isLoading) {
+    setLogScope({ adminToken, isAdmin, isLoading });
+    setRows([]);
+    setViewCleared(false);
+    setSearchQuery("");
+    setActiveSearch("");
+    setTotalRows(0);
+    setHasMore(false);
+    setError(null);
+    setExportFeedback(null);
+    setLoading(!isLoading && isAdmin && Boolean(adminToken));
+    setRefreshing(false);
+  }
   useEffect(() => {
     mountedRef.current = true;
     if (shouldRedirectNonAdmin(isLoading, isAdmin)) {
       requestGenerationRef.current += 1;
       requestControllerRef.current?.abort();
-      setRows([]);
       router.replace("/(tabs)");
       return;
     }
@@ -201,37 +216,21 @@ export default function AiLogScreen() {
     if (!isLoading && isAdmin && adminToken) {
       requestGenerationRef.current += 1;
       requestControllerRef.current?.abort();
-      setRows([]);
-      setViewCleared(false);
-      setSearchQuery("");
-      setActiveSearch("");
       activeSearchRef.current = "";
-      setTotalRows(0);
-      setHasMore(false);
       currentPageRef.current = 1;
-      setError(null);
-      void fetchLog();
+      void loadLog();
     } else if (!isLoading && (!isAdmin || !adminToken)) {
       requestGenerationRef.current += 1;
       requestControllerRef.current?.abort();
-      setRows([]);
-      setViewCleared(false);
-      setSearchQuery("");
-      setActiveSearch("");
       activeSearchRef.current = "";
-      setTotalRows(0);
-      setHasMore(false);
       currentPageRef.current = 1;
-      setError(null);
-      setLoading(false);
-      setRefreshing(false);
     }
 
     return () => {
       requestGenerationRef.current += 1;
       requestControllerRef.current?.abort();
     };
-  }, [adminToken, fetchLog, isAdmin, isLoading, router]);
+  }, [adminToken, loadLog, isAdmin, isLoading, router]);
 
   useEffect(() => {
     return () => {

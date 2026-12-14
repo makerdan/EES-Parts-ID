@@ -20,19 +20,22 @@ import type { TestInstance } from "test-renderer";
 // useApiStatus waits for the screen to be focused before it requests /healthz.
 // Capture that callback so this rendered test can enter the focused state without
 // replacing the production health provider or hook.
-let capturedFocusCallback: (() => (() => void) | void) | null = null;
+const capturedFocusCallbacks = new Set<() => (() => void) | void>();
 
 const mockRouterPush = jest.fn();
 
 jest.mock("expo-router", () => ({
+  useNavigation: () => ({ addListener: jest.fn(() => jest.fn()) }),
   useRouter: () => ({ push: mockRouterPush, replace: jest.fn(), navigate: jest.fn() }),
+  useLocalSearchParams: () => ({}),
   useFocusEffect: (callback: () => (() => void) | void) => {
-    capturedFocusCallback = callback;
+    capturedFocusCallbacks.add(callback);
   },
 }));
 
 // ── App/API mocks ──────────────────────────────────────────────────────────────
 jest.mock("@workspace/api-client-react", () => ({
+  ...jest.requireActual("@workspace/api-client-react"),
   useListInventory: jest.fn(() => ({
     data: null,
     isLoading: false,
@@ -42,6 +45,9 @@ jest.mock("@workspace/api-client-react", () => ({
   setAuthTokenGetter: jest.fn(),
   setBaseUrl: jest.fn(),
 }));
+
+const { assertUploadScreenClerkMock } = jest.requireActual("../__mocks__/clerk-expo");
+assertUploadScreenClerkMock(jest.requireMock("@clerk/expo"), "adminAiStatusE2E");
 
 jest.mock("@/contexts/ApiHealthContext", () =>
   jest.requireActual("../contexts/ApiHealthContext"),
@@ -230,8 +236,6 @@ function makeAppMock() {
     setPendingInventorySearch: jest.fn(),
     textFontScale: 1,
     pinnedParts: [],
-    pendingLidarDims: null,
-    setPendingLidarDims: jest.fn(),
     approvalStatus: "approved" as const,
   };
 }
@@ -267,6 +271,7 @@ function responseFor(url: string): Response | Promise<Response> {
   if (url.includes("/inventory/bulk-enrich/status")) {
     return jsonResponse({
       job: {
+        status: "idle",
         running: false,
         stopRequested: false,
         force: false,
@@ -362,7 +367,13 @@ async function renderAdminUpload(app = makeAppMock()) {
   );
 
   // The real health hook now starts its focused polling lifecycle.
-  const blur = capturedFocusCallback?.();
+  let blurCallbacks: Array<() => void> = [];
+  await act(async () => {
+    blurCallbacks = [...capturedFocusCallbacks]
+      .map((callback) => callback())
+      .filter((cleanup): cleanup is () => void => typeof cleanup === "function");
+  });
+  const blur = () => blurCallbacks.forEach((cleanup) => cleanup());
   await flushPromises();
   return { tree, blur };
 }
@@ -373,7 +384,7 @@ function callsFor(path: string): FetchCall[] {
 
 // ── Setup / teardown ───────────────────────────────────────────────────────────
 beforeEach(() => {
-  capturedFocusCallback = null;
+  capturedFocusCallbacks.clear();
   fetchCalls.length = 0;
   statusResponses = [
     jsonResponse({
@@ -399,6 +410,12 @@ beforeEach(() => {
 let activeTree: Awaited<ReturnType<typeof render>> | null = null;
 let activeBlur: (() => void) | void;
 
+async function openAiSetup(card: Inst) {
+  await act(async () => { await fireEvent.press(card); });
+  const setup = findPressable(activeTree!.root!, "AI Setup");
+  await act(async () => { await fireEvent.press(setup!); });
+}
+
 afterEach(async () => {
   activeBlur?.();
   activeBlur = undefined;
@@ -420,7 +437,7 @@ describe("UploadScreen — rendered admin AI Status workflow", () => {
 
     const enrichmentCard = findPressable(rendered.tree.root!, "AI & Enrichment");
     expect(enrichmentCard).not.toBeNull();
-    await act(async () => { fireEvent.press(enrichmentCard!); });
+    await openAiSetup(enrichmentCard!);
     await flushPromises();
 
     const aiCard = findPressable(rendered.tree.root!, "Verify active models");
@@ -452,7 +469,7 @@ describe("UploadScreen — rendered admin AI Status workflow", () => {
 
     const enrichmentCard = findPressable(rendered.tree.root!, "AI & Enrichment");
     expect(enrichmentCard).not.toBeNull();
-    await act(async () => { fireEvent.press(enrichmentCard!); });
+    await openAiSetup(enrichmentCard!);
     await flushPromises();
 
     expect(instText(rendered.tree.root!)).toContain("AI Status");
@@ -529,7 +546,7 @@ describe("UploadScreen — rendered admin AI Status workflow", () => {
     activeBlur = rendered.blur;
 
     const enrichmentCard = findPressable(rendered.tree.root!, "AI & Enrichment");
-    await act(async () => { fireEvent.press(enrichmentCard!); });
+    await openAiSetup(enrichmentCard!);
     await flushPromises();
 
     const probeButton = findPressable(rendered.tree.root!, "Verify active models");
@@ -553,7 +570,7 @@ describe("UploadScreen — rendered admin AI Status workflow", () => {
     expect(instText(rendered.tree.root!)).toContain("HTTP 400");
     expect(instText(rendered.tree.root!)).toContain(FIRST_BOT);
 
-    await act(async () => { fireEvent.press(probeButton!); });
+    await act(async () => { await fireEvent.press(findPressable(rendered.tree.root!, "Verify active models")!); });
     await flushPromises();
 
     expect(instText(rendered.tree.root!)).toContain("HTTP 503");
@@ -605,7 +622,13 @@ describe("UploadScreen — rendered admin AI Status workflow", () => {
       </ApiHealthProvider>,
     );
     activeTree = tree;
-    const blur = capturedFocusCallback?.();
+    let blurCallbacks: Array<() => void> = [];
+    await act(async () => {
+      blurCallbacks = [...capturedFocusCallbacks]
+        .map((callback) => callback())
+        .filter((cleanup): cleanup is () => void => typeof cleanup === "function");
+    });
+    const blur = () => blurCallbacks.forEach((cleanup) => cleanup());
     activeBlur = blur;
     await flushPromises();
 
@@ -626,7 +649,7 @@ describe("UploadScreen — rendered admin AI Status workflow", () => {
 
     const enrichmentCard = findPressable(tree.root!, "AI & Enrichment");
     expect(enrichmentCard).not.toBeNull();
-    await act(async () => { fireEvent.press(enrichmentCard!); });
+    await openAiSetup(enrichmentCard!);
     await flushPromises();
     expect(instText(tree.root!)).toContain("new-token-bot");
 
@@ -651,7 +674,7 @@ describe("UploadScreen — rendered admin AI Status workflow", () => {
 
     const enrichmentCard = findPressable(rendered.tree.root!, "AI & Enrichment");
     expect(enrichmentCard).not.toBeNull();
-    await act(async () => { fireEvent.press(enrichmentCard!); });
+    await openAiSetup(enrichmentCard!);
     await flushPromises();
 
     const probeButton = findPressable(rendered.tree.root!, "Verify active models");
@@ -690,7 +713,7 @@ describe("UploadScreen — rendered admin AI Status workflow", () => {
 
     const enrichmentCard = findPressable(rendered.tree.root!, "AI & Enrichment");
     expect(enrichmentCard).not.toBeNull();
-    await act(async () => { fireEvent.press(enrichmentCard!); });
+    await openAiSetup(enrichmentCard!);
     await flushPromises();
 
     const addFallbackButton = findPressable(rendered.tree.root!, "+ Add Fallback Bot");
@@ -727,7 +750,7 @@ describe("UploadScreen — rendered admin AI Status workflow", () => {
 
     const enrichmentCard = findPressable(rendered.tree.root!, "AI & Enrichment");
     expect(enrichmentCard).not.toBeNull();
-    await act(async () => { fireEvent.press(enrichmentCard!); });
+    await openAiSetup(enrichmentCard!);
     await flushPromises();
 
     const addFallbackButton = findPressable(rendered.tree.root!, "+ Add Fallback Bot");
@@ -769,7 +792,7 @@ describe("UploadScreen — rendered admin AI Status workflow", () => {
 
     const enrichmentCard = findPressable(rendered.tree.root!, "AI & Enrichment");
     expect(enrichmentCard).not.toBeNull();
-    await act(async () => { fireEvent.press(enrichmentCard!); });
+    await openAiSetup(enrichmentCard!);
     await flushPromises();
 
     const resetButton = findPressable(rendered.tree.root!, "Reset fallbacks");
@@ -809,7 +832,7 @@ describe("UploadScreen — rendered admin AI Status workflow", () => {
 
     const enrichmentCard = findPressable(rendered.tree.root!, "AI & Enrichment");
     expect(enrichmentCard).not.toBeNull();
-    await act(async () => { fireEvent.press(enrichmentCard!); });
+    await openAiSetup(enrichmentCard!);
     await flushPromises();
 
     const resetButton = findPressable(rendered.tree.root!, "Reset fallbacks");
@@ -854,7 +877,7 @@ describe("UploadScreen — rendered admin AI Status workflow", () => {
 
     const enrichmentCard = findPressable(rendered.tree.root!, "AI & Enrichment");
     expect(enrichmentCard).not.toBeNull();
-    await act(async () => { fireEvent.press(enrichmentCard!); });
+    await openAiSetup(enrichmentCard!);
     await flushPromises();
 
     const openAiButton = findPressableByAccessibilityLabel(
@@ -903,7 +926,7 @@ describe("UploadScreen — rendered admin AI Status workflow", () => {
     activeBlur = rendered.blur;
 
     const enrichmentCard = findPressable(rendered.tree.root!, "AI & Enrichment");
-    await act(async () => { fireEvent.press(enrichmentCard!); });
+    await openAiSetup(enrichmentCard!);
     await flushPromises();
 
     const openAiButton = findPressableByAccessibilityLabel(
@@ -930,7 +953,7 @@ describe("UploadScreen — rendered admin AI Status workflow", () => {
     activeBlur = rendered.blur;
 
     const enrichmentCard = findPressable(rendered.tree.root!, "AI & Enrichment");
-    await act(async () => { fireEvent.press(enrichmentCard!); });
+    await openAiSetup(enrichmentCard!);
     await flushPromises();
 
     const openAiButton = findPressableByAccessibilityLabel(
@@ -963,7 +986,7 @@ describe("UploadScreen — rendered admin AI Status workflow", () => {
     activeBlur = rendered.blur;
 
     const enrichmentCard = findPressable(rendered.tree.root!, "AI & Enrichment");
-    await act(async () => { fireEvent.press(enrichmentCard!); });
+    await openAiSetup(enrichmentCard!);
     await flushPromises();
 
     const openAiButton = findPressableByAccessibilityLabel(
@@ -1008,7 +1031,7 @@ describe("UploadScreen — rendered admin AI Status workflow", () => {
     activeBlur = rendered.blur;
 
     const enrichmentCard = findPressable(rendered.tree.root!, "AI & Enrichment");
-    await act(async () => { fireEvent.press(enrichmentCard!); });
+    await openAiSetup(enrichmentCard!);
     await flushPromises();
 
     const openAiButton = findPressableByAccessibilityLabel(
@@ -1042,7 +1065,7 @@ describe("UploadScreen — rendered admin AI Status workflow", () => {
     activeBlur = rendered.blur;
 
     const enrichmentCard = findPressable(rendered.tree.root!, "AI & Enrichment");
-    await act(async () => { fireEvent.press(enrichmentCard!); });
+    await openAiSetup(enrichmentCard!);
     await flushPromises();
 
     const removeButton = findPressableByAccessibilityLabel(
@@ -1071,7 +1094,7 @@ describe("UploadScreen — rendered admin AI Status workflow", () => {
     activeBlur = rendered.blur;
 
     const enrichmentCard = findPressable(rendered.tree.root!, "AI & Enrichment");
-    await act(async () => { fireEvent.press(enrichmentCard!); });
+    await openAiSetup(enrichmentCard!);
     await flushPromises();
 
     const resetButton = findPressableByAccessibilityLabel(rendered.tree.root!, "Reset fallbacks");
@@ -1104,7 +1127,7 @@ describe("UploadScreen — rendered admin AI Status workflow", () => {
     activeBlur = rendered.blur;
 
     const enrichmentCard = findPressable(rendered.tree.root!, "AI & Enrichment");
-    await act(async () => { fireEvent.press(enrichmentCard!); });
+    await openAiSetup(enrichmentCard!);
     await flushPromises();
 
     expect(instText(rendered.tree.root!)).not.toContain("+ Add Text Only");
@@ -1128,7 +1151,7 @@ describe("UploadScreen — rendered admin AI Status workflow", () => {
     activeBlur = rendered.blur;
 
     const enrichmentCard = findPressable(rendered.tree.root!, "AI & Enrichment");
-    await act(async () => { fireEvent.press(enrichmentCard!); });
+    await openAiSetup(enrichmentCard!);
     await flushPromises();
 
     expect(instText(rendered.tree.root!)).toContain("Registry: static-v1");

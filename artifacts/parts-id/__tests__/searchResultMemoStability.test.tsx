@@ -35,6 +35,7 @@ jest.mock("expo-router", () => ({
 const mockUseSearchInventory = jest.fn();
 
 jest.mock("@workspace/api-client-react", () => ({
+  ...jest.requireActual("@workspace/api-client-react"),
   useSearchInventory:  (...args: unknown[]) => mockUseSearchInventory(...args),
   useAiIdentifyPart:   jest.fn(() => ({ mutateAsync: jest.fn(), isPending: false, isSuccess: false, isError: false, reset: jest.fn() })),
   setAuthTokenGetter:  jest.fn(),
@@ -154,17 +155,23 @@ jest.mock("@/utils/searchHelpers", () => ({
 
 jest.mock("@/utils/useTrackScreen", () => ({ useTrackScreen: jest.fn() }));
 
-jest.mock("@/utils/searchHistory", () => ({
-  appendQueryHistory:  jest.fn().mockResolvedValue(undefined),
-  appendViewedHistory: jest.fn().mockResolvedValue(undefined),
-  clearQueryHistory:   jest.fn().mockResolvedValue(undefined),
-  clearViewedHistory:  jest.fn().mockResolvedValue(undefined),
-  loadQueryHistory:    jest.fn().mockResolvedValue([]),
-  loadViewedHistory:   jest.fn().mockResolvedValue([]),
-}));
+jest.mock("@/contexts/UserHistoryContext", () => {
+  const value = {
+    history: { queryHistory: [], viewedHistory: [], scanHistory: [] },
+    status: "ready",
+    recordQuery: jest.fn().mockResolvedValue(undefined),
+    clearQueries: jest.fn().mockResolvedValue(undefined),
+    recordViewed: jest.fn().mockResolvedValue(undefined),
+    clearViewed: jest.fn().mockResolvedValue(undefined),
+    recordScan: jest.fn().mockResolvedValue(undefined),
+    clearScans: jest.fn().mockResolvedValue(undefined),
+  };
+  return { useUserHistory: () => value };
+});
 
 jest.mock("@/utils/searchResetEvent", () => ({
   searchResetEvent: { subscribe: jest.fn(() => jest.fn()), emit: jest.fn() },
+  searchRefreshEvent: { subscribe: jest.fn(() => jest.fn()), emit: jest.fn() },
 }));
 
 jest.mock("@/utils/translateQuery", () => ({
@@ -262,6 +269,7 @@ jest.mock("@/utils/mapViewport", () => ({
   makeTileViewBox:     jest.fn(),
   tileGridSize:        jest.fn().mockReturnValue(1),
   zoomStopForScale:    jest.fn().mockReturnValue(0),
+  tileLevelForScale:   jest.fn().mockReturnValue(0),
 }));
 
 jest.mock("@/hooks/useScanHistory", () => ({

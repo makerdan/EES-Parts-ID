@@ -9,7 +9,7 @@ import {
 import { and, count, eq, gte, lt, sql } from "drizzle-orm";
 import { Router } from "express";
 
-import { logger } from "../lib/logger";
+import { boundedErrorDiagnostic, getLogger } from "../lib/logger";
 import { getScreenViewPrivacyReadiness } from "../lib/screenViewPrivacy";
 import {
   getSupportAnalyticsWindow,
@@ -139,7 +139,7 @@ router.get("/dashboard-stats", requireAdminAuth, async (_req, res) => {
       },
     });
   } catch (err) {
-    logger.error({ err }, "admin.dashboard-stats failed");
+    getLogger(res).error(boundedErrorDiagnostic(err), "admin.dashboard-stats failed");
     res.status(500).json({ error: "Failed to load dashboard stats" });
   }
 });

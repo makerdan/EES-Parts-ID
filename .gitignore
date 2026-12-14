@@ -25,6 +25,7 @@ node_modules/
 /backup/
 /dumps/
 /exports/
+/validation-runs/
 *_export.csv
 *_export.json
 *_backup.csv
@@ -75,6 +76,9 @@ testem.log
 # OS files
 .DS_Store
 Thumbs.db
+
+# Generated validation evidence is not source.
+/generated-artifacts/
 
 # Replit internals
 .cache/

@@ -45,18 +45,22 @@ jest.mock("@workspace/integrations-openai-ai-server/batch", () => ({
 
 // ── Imports ───────────────────────────────────────────────────────────────────
 import supertest from "supertest";
+import { clerkClient } from "@clerk/express";
 
 import app from "../app";
+import { logger } from "../lib/logger";
 import { ADMIN_TEST_USER_ID } from "../../__tests__/helpers/adminAuth";
 import {
   cleanupTestUser,
   seedTestUser,
   workerQualifiedUserId,
 } from "../../__tests__/helpers/testDb";
+import { setTestEnv } from "../../__tests__/helpers/testEnv";
 
 // ── Worker-owned test Clerk user ids ──────────────────────────────────────────
 const PROMOTED_ADMIN = workerQualifiedUserId("jest-selfaction-promoted");
 const TARGET_USER = workerQualifiedUserId("jest-selfaction-target");
+let restoreTestEnv: (() => void) | undefined;
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 /** Bearer header for the bootstrap admin. */
@@ -71,6 +75,9 @@ function promotedAdminBearer(): string {
 
 // ── Seed / teardown ───────────────────────────────────────────────────────────
 beforeAll(async () => {
+  restoreTestEnv = setTestEnv({
+    CLERK_SECRET_KEY: "jest-self-action-clerk-secret",
+  });
   // seedTestUser derives each email from the clerkUserId (collision-safe).
   await seedTestUser({ clerkUserId: PROMOTED_ADMIN, status: "approved", role: "admin" });
   await seedTestUser({ clerkUserId: TARGET_USER, status: "approved", role: "user" });
@@ -79,6 +86,7 @@ beforeAll(async () => {
 afterAll(async () => {
   await cleanupTestUser(PROMOTED_ADMIN);
   await cleanupTestUser(TARGET_USER);
+  restoreTestEnv?.();
 }, 15_000);
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -257,6 +265,35 @@ describe("DELETE /api/admin/users/:id — delete guards", () => {
       .expect(200);
 
     expect(res.body).toEqual({ deleted: true, clerkDeleted: true });
+  });
+
+  it("returns a safe partial-success warning if Clerk deletion fails after DB deletion", async () => {
+    const deleteSpy = jest.spyOn(clerkClient.users, "deleteUser")
+      .mockRejectedValueOnce(Object.assign(new Error("SECRET_CLERK_SENTINEL"), {
+        stack: "SECRET_CLERK_STACK",
+      }));
+    const warnSpy = jest.spyOn(logger, "warn").mockImplementation(() => logger);
+    const childSpy = jest.spyOn(logger, "child").mockReturnValue(logger);
+    try {
+      const res = await supertest(app)
+        .delete(`/api/admin/users/${DELETABLE_USER}`)
+        .set("Authorization", promotedAdminBearer())
+        .expect(200);
+      expect(res.body).toEqual({
+        deleted: true,
+        clerkDeleted: false,
+        clerkError: "Clerk account could not be removed; it may still be active",
+      });
+      expect(warnSpy.mock.calls).toContainEqual([
+        { errorName: "Error" },
+        "[admin] DB row deleted but Clerk deletion failed",
+      ]);
+      expect(JSON.stringify(warnSpy.mock.calls)).not.toMatch(/SECRET_CLERK_SENTINEL|SECRET_CLERK_STACK/);
+    } finally {
+      childSpy.mockRestore();
+      warnSpy.mockRestore();
+      deleteSpy.mockRestore();
+    }
   });
 });
 

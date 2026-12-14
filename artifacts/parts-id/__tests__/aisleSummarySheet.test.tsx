@@ -15,6 +15,7 @@ global.IS_REACT_ACT_ENVIRONMENT = true;
 
 import React from "react";
 import { render, act } from "@testing-library/react-native";
+import { Platform } from "react-native";
 import type { RenderResult } from "@testing-library/react-native";
 import type { TestInstance } from "test-renderer";
 
@@ -85,6 +86,9 @@ function makeItem(id: number, binLocations: string[]): InventoryItem {
 describe("AisleSummarySheet", () => {
   const onClose = jest.fn();
   const onBrowse = jest.fn();
+  const originalPlatform = Platform.OS;
+
+  afterEach(() => { Platform.OS = originalPlatform; });
 
   beforeEach(() => {
     onClose.mockReset();
@@ -96,6 +100,32 @@ describe("AisleSummarySheet", () => {
       <AisleSummarySheet zone={null} inventory={[]} onClose={onClose} onBrowse={onBrowse} />,
     );
     expect(result.toJSON()).toBeNull();
+  });
+
+  it("scrolls long web sheet details separately from the close and browse actions", async () => {
+    Platform.OS = "web";
+    const zone: WarehouseZone = { aisleNum: 9, sectionNumbers: Array.from({ length: 100 }, (_, i) => i + 1) };
+    const result = await render(
+      <AisleSummarySheet zone={zone} inventory={[makeItem(1, ["09-01-001"])]} onClose={onClose} onBrowse={onBrowse} />,
+    );
+    const body = result.root!.queryAll(n => n.props.testID === "aisle-sheet-body", { includeSelf: true })[0];
+    expect(body?.props.style).toEqual({ minHeight: 0, flexShrink: 1 });
+    const panel = result.root!.queryAll(n => n.props.testID === "aisle-summary-panel", { includeSelf: true })[0];
+    expect(panel?.props.style).toEqual(expect.arrayContaining([expect.objectContaining({ maxHeight: "100%", minHeight: 0 })]));
+    expect(body!.queryAll(n => n.props.accessibilityLabel === "Close aisle summary", { includeSelf: true })).toHaveLength(0);
+    const close = result.root!.queryAll(n => n.props.accessibilityLabel === "Close aisle summary", { includeSelf: true })[0];
+    expect(close).toBeDefined();
+    await act(async () => { close!.props.onPress(); });
+    expect(onClose).toHaveBeenCalledTimes(1);
+    await result.unmount();
+  });
+
+  it("does not add web scroll regions to native sheets", async () => {
+    Platform.OS = "ios";
+    const result = await render(<AisleSummarySheet zone={{ aisleNum: 9 }} inventory={[makeItem(1, ["09-01-001"])]} onClose={onClose} onBrowse={onBrowse} />);
+    expect(result.root!.queryAll(n => n.props.testID === "aisle-sheet-body", { includeSelf: true })).toHaveLength(0);
+    expect(result.root!.queryAll(n => n.props.accessibilityLabel === "Close aisle summary", { includeSelf: true })).toHaveLength(0);
+    await result.unmount();
   });
 
   it("shows a friendly empty-inventory sheet when no items match the zone's aisle", async () => {

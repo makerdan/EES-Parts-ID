@@ -37,6 +37,7 @@ jest.mock("@react-native-async-storage/async-storage", () => ({
 // ── api-client-react mock (getListInventoryQueryKey) ──────────────────────────
 
 jest.mock("@workspace/api-client-react", () => ({
+  ...jest.requireActual("@workspace/api-client-react"),
   getListInventoryQueryKey: jest.fn(() => ["/api/inventory"]),
 }));
 

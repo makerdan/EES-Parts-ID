@@ -90,6 +90,7 @@ jest.mock("@expo/vector-icons", () => ({ Feather: () => null }));
 
 import React from "react";
 import { render, act } from "@testing-library/react-native";
+import { Platform } from "react-native";
 import { ReferenceModal } from "../components/ReferenceModal";
 
 const flushPromises = () =>
@@ -118,6 +119,23 @@ afterEach(async () => {
 // =============================================================================
 
 describe("ReferenceModal — prefetch failure (F-057)", () => {
+  it("reflows the web reference header while keeping Back and Contact outside its scroll body", async () => {
+    const previous = Platform.OS;
+    Platform.OS = "web";
+    try {
+      mockPrefetchQuickLookups.mockResolvedValue(undefined);
+      const result = await render(<ReferenceModal open={true} onClose={jest.fn()} />);
+      activeTree = result;
+      await flushPromises();
+      const back = result.root!.queryAll(n => n.props.accessibilityLabel === "Back", { includeSelf: true })[0];
+      expect(back).toBeDefined();
+      const header = result.root!.queryAll(n => n.props.testID === "reference-header", { includeSelf: true })[0];
+      expect(header?.props.style).toEqual(expect.arrayContaining([expect.objectContaining({ flexWrap: "wrap", gap: 8 })]));
+    } finally {
+      Platform.OS = previous;
+    }
+  });
+
   it("does NOT show '(tap to load)' when prefetch succeeds", async () => {
     mockPrefetchQuickLookups.mockResolvedValue(undefined); // success
 

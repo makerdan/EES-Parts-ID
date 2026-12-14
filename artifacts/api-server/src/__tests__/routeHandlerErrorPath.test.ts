@@ -8,7 +8,7 @@
  *   route handler catches error → calls next(err)
  *   → global error handler in app.ts
  *   → { error: "Internal server error" } (no internal detail leaked)
- *   → logger.error() records the error (not silently swallowed)
+ *   → logger.error() records bounded diagnostics (not the raw error)
  *
  * The route under test is GET /api/admin/ai-status (adminAiStatus.ts), which
  * calls getProbeSummary() and forwards any exception to next(err). The bootstrap
@@ -147,7 +147,16 @@ import supertest from "supertest";
 import app from "../app";
 import { logger } from "../lib/logger";
 
-const ROUTE_ERROR = new Error("simulated DB failure inside route handler");
+const ROUTE_ERROR = Object.assign(new Error("SECRET_DB_CONNECTION_STRING_EXPOSED"), {
+  code: "23505",
+  stack: "SECRET_STACK_TRACE_EXPOSED",
+});
+const AUTH = `Bearer ${BOOTSTRAP_ADMIN_ID}`;
+const REQUEST_ID = "middleware-error-path-test";
+
+function loggedPayloads(spy: jest.SpyInstance): string {
+  return JSON.stringify(spy.mock.calls);
+}
 
 beforeEach(() => {
   jest.clearAllMocks();
@@ -171,24 +180,23 @@ describe("route handler error path — global error handler (app.ts)", () => {
     try {
       const response = await supertest(app)
         .get("/api/admin/ai-status")
-        .set("Authorization", `Bearer ${BOOTSTRAP_ADMIN_ID}`)
+        .set("Authorization", AUTH)
+        .set("X-Request-Id", REQUEST_ID)
         .expect(500);
 
       // Body must be clean JSON — no stack trace, no Express HTML default.
-      expect(response.body).toMatchObject({ error: "Internal server error" });
+      expect(response.body).toEqual({ error: "Internal server error", requestId: REQUEST_ID });
+      expect(response.headers["x-request-id"]).toBe(REQUEST_ID);
 
       // Content-Type must be JSON (not text/html that Express sends by default).
       expect(response.headers["content-type"]).toMatch(/application\/json/);
 
-      // The structured logger must have recorded the error so it is not
-      // silently swallowed.
-      const handlerCall = errorSpy.mock.calls.find(
-        ([payload]) =>
-          typeof payload === "object" &&
-          payload !== null &&
-          (payload as { err?: unknown }).err === ROUTE_ERROR,
+      expect(errorSpy).toHaveBeenCalledWith(
+        { requestId: REQUEST_ID, errorName: "Error", errorCode: "23505" },
+        "Unhandled error reached the global error handler",
       );
-      expect(handlerCall).toBeDefined();
+      expect(loggedPayloads(errorSpy)).not.toContain(ROUTE_ERROR.message);
+      expect(loggedPayloads(errorSpy)).not.toContain(ROUTE_ERROR.stack);
     } finally {
       errorSpy.mockRestore();
     }
@@ -204,14 +212,192 @@ describe("route handler error path — global error handler (app.ts)", () => {
     try {
       const response = await supertest(app)
         .get("/api/admin/ai-status")
-        .set("Authorization", `Bearer ${BOOTSTRAP_ADMIN_ID}`)
+        .set("Authorization", AUTH)
         .expect(500);
 
       const bodyText = JSON.stringify(response.body);
       expect(bodyText).not.toContain("SECRET_DB_CONNECTION_STRING_EXPOSED");
       expect(response.body).toHaveProperty("error", "Internal server error");
+      expect(loggedPayloads(errorSpy)).not.toContain("SECRET_DB_CONNECTION_STRING_EXPOSED");
     } finally {
       errorSpy.mockRestore();
+    }
+  });
+
+  it("records a bounded diagnostic when enrich-summary fails", async () => {
+    mockSelect.mockImplementationOnce(() => { throw ROUTE_ERROR; });
+    const errorSpy = jest.spyOn(logger, "error").mockImplementation(() => logger);
+    const childSpy = jest.spyOn(logger, "child").mockReturnValue(logger);
+    try {
+      const response = await supertest(app)
+        .get("/api/inventory/enrich-summary")
+        .set("Authorization", AUTH)
+        .expect(500);
+      expect(response.body).toEqual({ error: "Failed to fetch enrichment summary" });
+      expect(errorSpy.mock.calls).toContainEqual([
+        { errorName: "Error", errorCode: "23505" },
+        "[inventory/enrich-summary] failed",
+      ]);
+      expect(loggedPayloads(errorSpy)).not.toMatch(/SECRET_DB_CONNECTION_STRING_EXPOSED|SECRET_STACK_TRACE_EXPOSED/);
+    } finally {
+      childSpy.mockRestore();
+      errorSpy.mockRestore();
+    }
+  });
+
+  it("returns a safe 400 for malformed JSON without logging the input", async () => {
+    const warning = jest.spyOn(logger, "warn").mockImplementation(() => logger);
+    const error = jest.spyOn(logger, "error").mockImplementation(() => logger);
+    const sentinel = "SECRET_BAD_JSON_BODY";
+    try {
+      const response = await supertest(app)
+        .post("/api/inventory/search")
+        .set("Authorization", AUTH)
+        .set("X-Request-Id", REQUEST_ID)
+        .set("Content-Type", "application/json")
+        .send(`{"query":"${sentinel}"`)
+        .expect(400);
+
+      expect(response.body).toEqual({ error: "Invalid request body", requestId: REQUEST_ID });
+      expect(response.headers["x-request-id"]).toBe(REQUEST_ID);
+      expect(warning).toHaveBeenCalledWith(
+        { requestId: REQUEST_ID, errorCategory: "invalid_body" },
+        "Request rejected by middleware",
+      );
+      expect(error).not.toHaveBeenCalled();
+      expect(loggedPayloads(warning)).not.toContain(sentinel);
+    } finally {
+      warning.mockRestore();
+      error.mockRestore();
+    }
+  });
+
+  it("returns a safe 413 for a supported route body over its limit", async () => {
+    const warning = jest.spyOn(logger, "warn").mockImplementation(() => logger);
+    const error = jest.spyOn(logger, "error").mockImplementation(() => logger);
+    try {
+      const response = await supertest(app)
+        .post("/api/inventory/search")
+        .set("Authorization", AUTH)
+        .set("X-Request-Id", REQUEST_ID)
+        .send({ query: "x".repeat(1024 * 1024) })
+        .expect(413);
+
+      expect(response.body).toEqual({ error: "Request body too large", requestId: REQUEST_ID });
+      expect(warning).toHaveBeenCalledWith(
+        { requestId: REQUEST_ID, errorCategory: "body_too_large" },
+        "Request rejected by middleware",
+      );
+      expect(error).not.toHaveBeenCalled();
+    } finally {
+      warning.mockRestore();
+      error.mockRestore();
+    }
+  });
+
+  it.each([
+    [
+      "unsupported JSON charset",
+      (request: ReturnType<typeof supertest>) =>
+        request.set("Content-Type", "application/json; charset=iso-8859-1"),
+      "unsupported_body_charset",
+    ],
+    [
+      "unsupported JSON content encoding",
+      (request: ReturnType<typeof supertest>) =>
+        request.set("Content-Type", "application/json").set("Content-Encoding", "compress"),
+      "unsupported_body_encoding",
+    ],
+  ])("returns a safe 415 for %s and preserves request-ID tracing", async (_description, setHeaders, category) => {
+    const warning = jest.spyOn(logger, "warn").mockImplementation(() => logger);
+    const error = jest.spyOn(logger, "error").mockImplementation(() => logger);
+    try {
+      const response = await setHeaders(
+        supertest(app)
+          .post("/api/inventory/search")
+          .set("Authorization", AUTH)
+          .set("X-Request-Id", REQUEST_ID),
+      )
+        .send("{}")
+        .expect(415);
+
+      expect(response.body).toEqual({
+        error: expect.stringMatching(/^Unsupported request body/),
+        requestId: REQUEST_ID,
+      });
+      expect(response.headers["x-request-id"]).toBe(REQUEST_ID);
+      expect(warning).toHaveBeenCalledWith(
+        { requestId: REQUEST_ID, errorCategory: category },
+        "Request rejected by middleware",
+      );
+      expect(error).not.toHaveBeenCalled();
+    } finally {
+      warning.mockRestore();
+      error.mockRestore();
+    }
+  });
+
+  it("keeps strict top-level JSON null as a safe 400 parser rejection", async () => {
+    const response = await supertest(app)
+      .post("/api/inventory/search")
+      .set("Authorization", AUTH)
+      .set("X-Request-Id", REQUEST_ID)
+      .set("Content-Type", "application/json")
+      .send("null")
+      .expect(400);
+
+    expect(response.body).toEqual({ error: "Invalid request body", requestId: REQUEST_ID });
+    expect(response.headers["x-request-id"]).toBe(REQUEST_ID);
+  });
+
+  it("classifies a denied origin as policy rejection without reflecting its value", async () => {
+    const warning = jest.spyOn(logger, "warn").mockImplementation(() => logger);
+    const error = jest.spyOn(logger, "error").mockImplementation(() => logger);
+    const origin = "https://SECRET_DENIED_ORIGIN.example";
+    try {
+      const response = await supertest(app)
+        .get("/api/livez")
+        .set("Origin", origin)
+        .set("X-Request-Id", REQUEST_ID)
+        .expect(403);
+
+      expect(response.body).toEqual({ error: "Origin not allowed", requestId: REQUEST_ID });
+      expect(response.headers["access-control-allow-origin"]).toBeUndefined();
+      expect(warning).toHaveBeenCalledWith(
+        { requestId: REQUEST_ID, errorCategory: "cors_denied" },
+        "Request rejected by middleware",
+      );
+      expect(error).not.toHaveBeenCalled();
+      expect(loggedPayloads(warning)).not.toContain(origin);
+    } finally {
+      warning.mockRestore();
+      error.mockRestore();
+    }
+  });
+
+  it("continues to allow an origin on the development allowlist", async () => {
+    const response = await supertest(app)
+      .get("/api/livez")
+      .set("Origin", "http://localhost:3000")
+      .expect(200);
+
+    expect(response.headers["access-control-allow-origin"]).toBe("http://localhost:3000");
+  });
+
+  it("does not trust an unexpected route error's status or message", async () => {
+    const routeError = Object.assign(new Error("SECRET_ROUTE_ERROR"), { status: 400 });
+    mockGetProbeSummary.mockImplementation(() => { throw routeError; });
+    const error = jest.spyOn(logger, "error").mockImplementation(() => logger);
+    try {
+      const response = await supertest(app)
+        .get("/api/admin/ai-status")
+        .set("Authorization", AUTH)
+        .set("X-Request-Id", REQUEST_ID)
+        .expect(500);
+      expect(response.body).toEqual({ error: "Internal server error", requestId: REQUEST_ID });
+      expect(loggedPayloads(error)).not.toContain("SECRET_ROUTE_ERROR");
+    } finally {
+      error.mockRestore();
     }
   });
 });

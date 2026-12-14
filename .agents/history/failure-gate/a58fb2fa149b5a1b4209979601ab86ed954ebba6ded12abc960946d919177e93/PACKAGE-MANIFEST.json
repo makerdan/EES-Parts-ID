@@ -1,0 +1,53 @@
+{
+  "schemaVersion": 1,
+  "skill": "failure-gate-unified",
+  "revision": "single-intermittent-failure",
+  "canonicalSkillSha256": "9a6c7e6ed047aa80143ebcdfe896e113849ebf64e5b2a5ec254c4f4c0acf11d4",
+  "normativeFiles": [
+    "SKILL.md",
+    "references/gate-maintenance.md",
+    "references/planning-and-publication.md",
+    "references/resumable-validation.md"
+  ],
+  "normativeContractSha256": "adf23227add37a8fe513f7907baacfbe63cc9c5cf1eb1bed1b6aaa27401657b5",
+  "normativeContractEncoding": "UTF-8; sorted relative path + NUL + lowercase file SHA-256 + LF per normative file",
+  "files": [
+    {
+      "path": "README.md",
+      "role": "explanatory",
+      "bytes": 3073,
+      "sha256": "8cb6b10169e09121cf8abe595e5d698c593d387415bef5a07c65bff164e30428"
+    },
+    {
+      "path": "REVISION-NOTES.md",
+      "role": "explanatory",
+      "bytes": 2357,
+      "sha256": "c06fc93d86bd7209a9d8992c1a48fb61380a6f069f5a352023b257093b48be81"
+    },
+    {
+      "path": "SKILL.md",
+      "role": "normative",
+      "bytes": 29839,
+      "sha256": "9a6c7e6ed047aa80143ebcdfe896e113849ebf64e5b2a5ec254c4f4c0acf11d4"
+    },
+    {
+      "path": "references/gate-maintenance.md",
+      "role": "normative",
+      "bytes": 9519,
+      "sha256": "2a4bbeabf8405739d4102fcb916da1b9e5f2b3af7a748fdc6005087f703a840e"
+    },
+    {
+      "path": "references/planning-and-publication.md",
+      "role": "normative",
+      "bytes": 6377,
+      "sha256": "526f42b25b952f44a72c20145b605a61f21058d77a20e0a124e29c6ab0adade2"
+    },
+    {
+      "path": "references/resumable-validation.md",
+      "role": "normative",
+      "bytes": 4479,
+      "sha256": "9df7ece9ee93dffd3b0ed03e69ce4e32ba6c410ad86462424a5e985bb3c268ff"
+    }
+  ],
+  "previousNormativeContractSha256": "72de1ae11bf1c8c4fdb1e936a754e3765a675c8daeaabc88b1187dd1418cae15"
+}

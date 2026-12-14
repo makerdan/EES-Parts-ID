@@ -494,6 +494,8 @@ cat > "$MOCK_BIN_DIR_ORDER/git" << 'MOCKEOF'
 #!/bin/bash
 if [[ "$*" == *"diff --name-only"* ]]; then
   echo "pnpm-lock.yaml"
+elif [[ "$*" == *rev-parse* ]]; then
+  echo "mock-commit"
 fi
 exit 0
 MOCKEOF
@@ -639,6 +641,118 @@ rm -rf "$MOCK_BIN_DIR3"
 
 assert_exit     "db push run — exits 0 when schema changed" 0 "$SCHEMA_DB_EXIT"
 assert_contains "db push run — prints running message" "Schema changed — running db push" "$SCHEMA_DB_OUTPUT"
+
+# Full-range regression: use a real disposable repository with two commits
+# fast-forwarded at once. Only the earlier commit changes lockfile/schema.
+# Git delegates real range reads; all sync operations are harmless call logs.
+RANGE_DIR="$MOCK_DIR/merge-range"
+mkdir -p "$RANGE_DIR/bin" "$RANGE_DIR/repo/lib/db/src/schema"
+REAL_RANGE_GIT=$(command -v git)
+(
+  cd "$RANGE_DIR/repo" || exit 1
+  "$REAL_RANGE_GIT" init -q
+  "$REAL_RANGE_GIT" config user.name "Hook test"
+  "$REAL_RANGE_GIT" config user.email "hook-test@example.invalid"
+  printf 'initial\n' > pnpm-lock.yaml
+  printf 'initial\n' > lib/db/src/schema/probe.ts
+  "$REAL_RANGE_GIT" add .
+  "$REAL_RANGE_GIT" -c core.hooksPath=/dev/null commit -qm initial
+  "$REAL_RANGE_GIT" branch before-merge
+  printf 'changed\n' >> pnpm-lock.yaml
+  printf 'changed\n' >> lib/db/src/schema/probe.ts
+  "$REAL_RANGE_GIT" add .
+  "$REAL_RANGE_GIT" -c core.hooksPath=/dev/null commit -qm sync-inputs
+  printf 'unrelated\n' > README.md
+  "$REAL_RANGE_GIT" add .
+  "$REAL_RANGE_GIT" -c core.hooksPath=/dev/null commit -qm unrelated
+  "$REAL_RANGE_GIT" checkout -q before-merge
+  "$REAL_RANGE_GIT" -c core.hooksPath=/dev/null merge --ff-only -q -
+) || fail "merge-range fixture setup"
+
+cat > "$RANGE_DIR/bin/git" <<'MOCKEOF'
+#!/usr/bin/env bash
+printf 'git %s\n' "$*" >> "$RANGE_CALLS"
+case "$*" in
+  *rev-parse*)
+    [[ "$RANGE_MODE" != missing ]] || exit 128
+    exec "$REAL_RANGE_GIT" "$@" ;;
+  *"diff --name-only"*)
+    if [[ "$RANGE_MODE" == diff-error ]]; then
+      echo "fatal: synthetic merge diff error" >&2
+      exit 128
+    fi
+    exec "$REAL_RANGE_GIT" "$@" ;;
+  *) exit 0 ;;
+esac
+MOCKEOF
+cat > "$RANGE_DIR/bin/node" <<'MOCKEOF'
+#!/usr/bin/env bash
+[[ "$*" != *check-post-merge-api-active.mjs* ]] || exit 1
+exit 0
+MOCKEOF
+cat > "$RANGE_DIR/bin/pnpm" <<'MOCKEOF'
+#!/usr/bin/env bash
+printf 'pnpm %s\n' "$*" >> "$RANGE_CALLS"
+exit 0
+MOCKEOF
+cat > "$RANGE_DIR/bin/timeout" <<'MOCKEOF'
+#!/usr/bin/env bash
+shift
+case "$*" in
+  *"pnpm install"*|*"pnpm --filter db push"*) exec "$@" ;;
+  *) exit 0 ;;
+esac
+MOCKEOF
+chmod +x "$RANGE_DIR/bin/"*
+
+for RANGE_MODE in full missing diff-error unchanged; do
+  # A successful, genuinely unchanged range must still skip both operations.
+  if [[ "$RANGE_MODE" == unchanged ]]; then
+    (cd "$RANGE_DIR/repo" && "$REAL_RANGE_GIT" update-ref ORIG_HEAD HEAD)
+  fi
+  RANGE_CALLS="$RANGE_DIR/$RANGE_MODE.calls"
+  : > "$RANGE_CALLS"
+  RANGE_OUTPUT=$(
+    cd "$RANGE_DIR/repo" &&
+    env "${FAST_SPAWN_ENV[@]}" PORT= PATH="$RANGE_DIR/bin:$PATH" \
+      REAL_RANGE_GIT="$REAL_RANGE_GIT" RANGE_MODE="$RANGE_MODE" RANGE_CALLS="$RANGE_CALLS" \
+      bash "$SCRIPT_DIR/post-merge.sh" 2>&1
+  )
+  RANGE_EXIT=$?
+  RANGE_LOG=$(cat "$RANGE_CALLS")
+  case "$RANGE_MODE" in
+    full|missing)
+      assert_exit "$RANGE_MODE merge range — sync completes" 0 "$RANGE_EXIT"
+      assert_contains "$RANGE_MODE merge range — installs dependencies" \
+        "pnpm install --frozen-lockfile" "$RANGE_LOG"
+      assert_contains "$RANGE_MODE merge range — pushes schema" \
+        "pnpm --filter db push --force" "$RANGE_LOG"
+      assert_contains "$RANGE_MODE merge range — verifies FTS" \
+        "pnpm --filter @workspace/db run verify-fts" "$RANGE_LOG"
+      if [[ "$RANGE_MODE" == full ]]; then
+        assert_contains "full merge range — reports lockfile change" "Lockfile changed" "$RANGE_OUTPUT"
+        assert_contains "full merge range — reports schema change" "Schema changed" "$RANGE_OUTPUT"
+      else
+        assert_contains "unknown merge range — explains conservative sync" \
+          "Cannot determine the full pre-merge revision range" "$RANGE_OUTPUT"
+      fi
+      ;;
+    diff-error)
+      assert_exit "failed merge diff — fails closed" 1 "$RANGE_EXIT"
+      assert_contains "failed merge diff — explains failure" "Cannot read changes across the full merge range" "$RANGE_OUTPUT"
+      if [[ "$RANGE_OUTPUT" == *unchanged* ]]; then
+        fail "failed merge diff — must not report unchanged"
+      else
+        pass "failed merge diff — does not report unchanged"
+      fi
+      ;;
+    unchanged)
+      assert_exit "unchanged merge range — succeeds" 0 "$RANGE_EXIT"
+      assert_contains "unchanged merge range — skips install" "Lockfile unchanged" "$RANGE_OUTPUT"
+      assert_contains "unchanged merge range — skips schema" "Schema unchanged" "$RANGE_OUTPUT"
+      ;;
+  esac
+done
 
 # ---------------------------------------------------------------------------
 # Test 14: @workspace/api-client-react package.json resolution fields
@@ -1084,6 +1198,12 @@ else
   fail "viewbox-sync — svgViewBoxApiSync test invocation MISSING from post-merge.sh"
 fi
 
+if grep -A 25 'run_viewbox_sync_check()' "$SCRIPT_DIR/post-merge.sh" | grep -q -- '--testPathPatterns=svgViewBoxApiSync'; then
+  pass "viewbox-sync — uses the supported Jest --testPathPatterns option"
+else
+  fail "viewbox-sync — must use the supported Jest --testPathPatterns option"
+fi
+
 if grep -q 'EXPO_PUBLIC_API_BASE' "$SCRIPT_DIR/post-merge.sh"; then
   pass "viewbox-sync — EXPO_PUBLIC_API_BASE is set in post-merge.sh (check cannot be silently skipped)"
 else
@@ -1231,7 +1351,7 @@ chmod +x "$MOCK_BIN_DIR29/pnpm"
 REAL_NODE29=$(command -v node)
 cat > "$MOCK_BIN_DIR29/node" << MOCKEOF
 #!/bin/bash
-if [[ "\$*" == *"publish-failure-gate.mjs --check"* ]]; then
+if [[ "\$*" == *"publish-failure-gate.mjs --sync"* ]]; then
   exit 0
 fi
 if [[ "\${1:-}" == "scripts/serial-lock.mjs" ]]; then
@@ -1299,7 +1419,7 @@ chmod +x "$MOCK_BIN_DIR30/pnpm"
 REAL_NODE30=$(command -v node)
 cat > "$MOCK_BIN_DIR30/node" << MOCKEOF
 #!/bin/bash
-if [[ "\$*" == *"publish-failure-gate.mjs --check"* ]]; then
+if [[ "\$*" == *"publish-failure-gate.mjs --sync"* ]]; then
   exit 0
 fi
 if [[ "\${1:-}" == "scripts/serial-lock.mjs" ]]; then
@@ -1628,11 +1748,10 @@ assert_contains "cleanup-trap behavioral — prints cleanup message" "Cleaning u
 rm -rf "$MOCK_BIN_DIR36"
 
 # ---------------------------------------------------------------------------
-# Test 37: check-plan-tiers.sh exits 0 when no plan files exist
+# Test 37: real check-plan-tiers.sh discovery and aggregation
 #
-# Verifies the wrapper script handles an empty (or absent) .local/tasks/
-# directory gracefully rather than erroring out.  This is the common case
-# in most CI contexts where plan files are gitignored.
+# Verifies the wrapper handles an empty (or absent) .local/tasks/ directory
+# gracefully, and propagates any tiered plan failure as exit 1.
 # ---------------------------------------------------------------------------
 PLAN_TIERS_SCRIPT="$SCRIPT_DIR/check-plan-tiers.sh"
 
@@ -1642,69 +1761,45 @@ else
   fail "plan-tier-check — check-plan-tiers.sh NOT found at scripts/check-plan-tiers.sh"
 fi
 
-EMPTY_TASKS_DIR=$(mktemp -d)
-PLAN_TIERS_EMPTY_OUTPUT=$(PLAN_DIR_OVERRIDE="$EMPTY_TASKS_DIR" bash -c '
-  # Temporarily redirect the PLAN_DIR inside a wrapper that honours an env override.
-  SCRIPT_DIR="'"$SCRIPT_DIR"'"
-  PLAN_DIR="$PLAN_DIR_OVERRIDE"
-  shopt -s nullglob
-  PLAN_FILES=("$PLAN_DIR"/*.md)
-  shopt -u nullglob
-  if [[ "${#PLAN_FILES[@]}" -eq 0 ]]; then
-    echo "✓ No plan files found under .local/tasks/ — nothing to lint."
-    exit 0
-  fi
-  exit 1
-' 2>&1)
-PLAN_TIERS_EMPTY_EXIT=$?
-rm -rf "$EMPTY_TASKS_DIR"
-
-assert_exit     "plan-tier-check — exits 0 when no plan files exist"          0 "$PLAN_TIERS_EMPTY_EXIT"
-assert_contains "plan-tier-check — prints nothing-to-lint message"            "nothing to lint" "$PLAN_TIERS_EMPTY_OUTPUT"
+# Run the real wrapper (not an inline replica) in isolated fixture repositories:
+# empty and absent task directories, an all-valid archive, a mixed valid/
+# invalid archive, and an invalid-only archive. The fixture wrapper resolves
+# its own .local/tasks, so the live task archive is never scanned.
+# shellcheck source=test/helpers/plan-tiers-wrapper-cases.sh
+source "$SCRIPT_DIR/test/helpers/plan-tiers-wrapper-cases.sh"
+PLAN_TIERS_SCRATCH=$(mktemp -d)
+PLAN_TIERS_REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+plan_tiers_wrapper_cases "$PLAN_TIERS_SCRIPT" "$SCRIPT_DIR/check-plan-tier.sh" \
+  "$PLAN_TIERS_SCRATCH/real" "$PLAN_TIERS_REPO_ROOT"
+assert_exit "plan-tier-check — real wrapper passes every fixture case" 0 "$PLAN_TIERS_CASE_FAILURES"
+if [[ "$PLAN_TIERS_CASE_PASSES" -gt 0 ]]; then
+  pass "plan-tier-check — real wrapper fixture cases executed"
+else
+  fail "plan-tier-check — real wrapper fixture cases did not execute"
+fi
 
 # ---------------------------------------------------------------------------
-# Test 38: check-plan-tiers.sh exits 1 when a plan file fails the hard-fail check
+# Test 38: broken copies of check-plan-tiers.sh are rejected
 #
-# Creates a temporary plan file that declares tier "standard" but contains
-# the word "migration" (a hard-fail keyword).  The wrapper must:
-#   (a) invoke check-plan-tier.sh on it
-#   (b) exit 1 (not 0) to propagate the failure
-#   (c) print the UNDER-TIER ERROR message
+# Disposable copies that drop failure propagation or plan discovery must fail
+# the same fixture cases; otherwise the cases above could not detect a wrapper
+# regression. The production wrapper is never modified.
 # ---------------------------------------------------------------------------
-FAKE_TASKS_DIR=$(mktemp -d)
-FAKE_PLAN="$FAKE_TASKS_DIR/test-plan.md"
-cat > "$FAKE_PLAN" << 'PLANEOF'
-# Test Plan
-
-## Validation tier
-standard
-
-## Steps
-Run the migration.
-PLANEOF
-
-PLAN_TIERS_FAIL_OUTPUT=$(
-  bash -c '
-    SCRIPT_DIR="'"$SCRIPT_DIR"'"
-    PLAN_TIER_SCRIPT="$SCRIPT_DIR/check-plan-tier.sh"
-    PLAN_FILES=("'"$FAKE_PLAN"'")
-    FAILURES=0
-    for plan_file in "${PLAN_FILES[@]}"; do
-      if ! bash "$PLAN_TIER_SCRIPT" "$plan_file"; then
-        ((FAILURES++)) || true
-      fi
-    done
-    if [[ "$FAILURES" -gt 0 ]]; then
-      exit 1
+for PLAN_TIERS_KIND in aggregation discovery; do
+  PLAN_TIERS_BROKEN="$PLAN_TIERS_SCRATCH/broken-$PLAN_TIERS_KIND.sh"
+  if plan_tiers_make_broken_wrapper "$PLAN_TIERS_SCRIPT" "$PLAN_TIERS_BROKEN" "$PLAN_TIERS_KIND"; then
+    plan_tiers_wrapper_cases "$PLAN_TIERS_BROKEN" "$SCRIPT_DIR/check-plan-tier.sh" \
+      "$PLAN_TIERS_SCRATCH/$PLAN_TIERS_KIND" "$PLAN_TIERS_REPO_ROOT" > /dev/null
+    if [[ "$PLAN_TIERS_CASE_FAILURES" -gt 0 ]]; then
+      pass "plan-tier-check — broken $PLAN_TIERS_KIND wrapper is rejected"
+    else
+      fail "plan-tier-check — broken $PLAN_TIERS_KIND wrapper passed every fixture case"
     fi
-    exit 0
-  ' 2>&1
-)
-PLAN_TIERS_FAIL_EXIT=$?
-rm -rf "$FAKE_TASKS_DIR"
-
-assert_exit     "plan-tier-check — exits 1 when plan has hard-fail keyword at under-tier"  1 "$PLAN_TIERS_FAIL_EXIT"
-assert_contains "plan-tier-check — prints UNDER-TIER ERROR for migration keyword"          "UNDER-TIER ERROR" "$PLAN_TIERS_FAIL_OUTPUT"
+  else
+    fail "plan-tier-check — broken $PLAN_TIERS_KIND mutation did not change the wrapper"
+  fi
+done
+rm -rf "$PLAN_TIERS_SCRATCH"
 
 # ---------------------------------------------------------------------------
 # Test 39: plan-tier checks remain manual-only and do not recreate workflows
@@ -1721,7 +1816,7 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# Test 40: pre-commit hook rejects unused variables in every linted package
+# Test 40: pre-commit routing and fail-closed regression coverage
 #
 # The dedicated smoke test creates temporary violations in api-server and
 # mockup-sandbox, runs the real hook with each file presented as staged, and
@@ -1730,7 +1825,7 @@ fi
 # ---------------------------------------------------------------------------
 PRE_COMMIT_HOOK_OUTPUT=$(bash "$SCRIPT_DIR/test-pre-commit.sh" 2>&1)
 PRE_COMMIT_HOOK_EXIT=$?
-assert_exit "pre-commit smoke test — rejects api-server and mockup-sandbox violations" \
+assert_exit "pre-commit smoke test — rejects lint/codegen/index failures including renames and copies" \
   0 "$PRE_COMMIT_HOOK_EXIT"
 if [[ "$PRE_COMMIT_HOOK_EXIT" -ne 0 ]]; then
   echo "  pre-commit smoke test output:"
@@ -1796,6 +1891,62 @@ if [[ -f "$GITHUB_SYNC_SCRIPT" ]] &&
   pass "github-sync-boundary — helper cannot expose credentials, target the obsolete repository, or push main directly"
 else
   fail "github-sync-boundary — sync helper must be a protected-snapshot no-op without credential URLs or direct main pushes"
+fi
+
+# ---------------------------------------------------------------------------
+# Test 44: post-merge reports protected GitHub sync outcomes
+#
+# The helper's status codes are part of the safety boundary. A routine policy
+# refusal is expected and must be reported without blocking API recovery; a
+# verification failure must be visible and must stop post-merge rather than
+# being mistaken for successful synchronization.
+# ---------------------------------------------------------------------------
+GITHUB_SYNC_MOCK_DIR=$(mktemp -d)
+GITHUB_SYNC_REFUSAL="$GITHUB_SYNC_MOCK_DIR/refusal.sh"
+GITHUB_SYNC_FAILURE="$GITHUB_SYNC_MOCK_DIR/failure.sh"
+
+cat > "$GITHUB_SYNC_REFUSAL" <<'MOCKEOF'
+#!/bin/bash
+echo "[github-sync] POLICY_REFUSAL: direct synchronization is disabled." >&2
+exit 2
+MOCKEOF
+chmod +x "$GITHUB_SYNC_REFUSAL"
+
+cat > "$GITHUB_SYNC_FAILURE" <<'MOCKEOF'
+#!/bin/bash
+echo "[github-sync] VERIFICATION_FAILURE: approved tree does not match." >&2
+exit 3
+MOCKEOF
+chmod +x "$GITHUB_SYNC_FAILURE"
+
+GITHUB_REFUSAL_OUTPUT=$(run_github_sync "$GITHUB_SYNC_REFUSAL" 2>&1)
+GITHUB_REFUSAL_EXIT=$?
+assert_exit "github-sync-report — policy refusal does not abort recovery" 0 "$GITHUB_REFUSAL_EXIT"
+assert_contains "github-sync-report — policy refusal is surfaced" "POLICY_REFUSAL" "$GITHUB_REFUSAL_OUTPUT"
+assert_contains "github-sync-report — refusal explains missing evidence" "no synchronization evidence was produced" "$GITHUB_REFUSAL_OUTPUT"
+if [[ "$GITHUB_REFUSAL_OUTPUT" != *"verification completed"* ]]; then
+  pass "github-sync-report — refusal is not reported as successful synchronization"
+else
+  fail "github-sync-report — refusal was reported as successful synchronization"
+fi
+
+GITHUB_FAILURE_OUTPUT=$(run_github_sync "$GITHUB_SYNC_FAILURE" 2>&1)
+GITHUB_FAILURE_EXIT=$?
+assert_exit "github-sync-report — verification failure aborts recovery" 1 "$GITHUB_FAILURE_EXIT"
+assert_contains "github-sync-report — verification failure is surfaced" "VERIFICATION_FAILURE" "$GITHUB_FAILURE_OUTPUT"
+assert_contains "github-sync-report — failure requires protected snapshot flow" "protected snapshot PR flow" "$GITHUB_FAILURE_OUTPUT"
+if [[ "$GITHUB_FAILURE_OUTPUT" != *"verification completed"* ]]; then
+  pass "github-sync-report — verification failure is not reported as successful synchronization"
+else
+  fail "github-sync-report — verification failure was reported as successful synchronization"
+fi
+rm -rf "$GITHUB_SYNC_MOCK_DIR"
+
+# Keep the paused-workflow regression in the canonical post-merge test command.
+if node "$SCRIPT_DIR/test/post-merge-paused-api.test.mjs"; then
+  pass "paused API at entry defers live checks, while an unhealthy active API fails"
+else
+  fail "paused API post-merge regression"
 fi
 
 # ---------------------------------------------------------------------------

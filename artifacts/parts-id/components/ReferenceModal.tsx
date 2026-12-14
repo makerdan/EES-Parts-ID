@@ -113,9 +113,9 @@ export function ReferenceModal({ open, onClose }: Props = {}) {
   const [contactVisible, setContactVisible] = useState(false);
   const [prefetchFailed, setPrefetchFailed] = useState(false);
 
-  const scrollRef = useRef<ScrollView>(null);
-  const pulse = useRef(new Animated.Value(1)).current;
-  const askedQuestionRef = useRef("");
+  const scrollRef = useRef<React.ComponentRef<typeof ScrollView>>(null);
+  const [pulse] = useState(() => new Animated.Value(1));
+  const [askedQuestion, setAskedQuestion] = useState("");
   const answerCacheRef = useRef<Map<string, CacheEntry>>(new BoundedLruMap<string, CacheEntry>());
   const lastTapRef = useRef<number>(0);
   // Stores the full chip context needed for retry when a chip call fails
@@ -183,7 +183,7 @@ export function ReferenceModal({ open, onClose }: Props = {}) {
 
   const onChipTap = async (label: string, chipQuestion: string) => {
     if (isBusy) return;
-    askedQuestionRef.current = label;
+    setAskedQuestion(label);
     failedChipRef.current = null;
     const generation = sessionGenerationRef.current;
     const controller = new AbortController();
@@ -215,7 +215,7 @@ export function ReferenceModal({ open, onClose }: Props = {}) {
   const askQuestion = async (overrideQuestion?: string) => {
     const q = (overrideQuestion ?? question).trim();
     if (!q || isBusy) return;
-    askedQuestionRef.current = q;
+    setAskedQuestion(q);
     failedChipRef.current = null;
     const generation = sessionGenerationRef.current;
     const controller = new AbortController();
@@ -243,7 +243,7 @@ export function ReferenceModal({ open, onClose }: Props = {}) {
 
       const data: { answer: string } = await res.json();
       if (!mountedRef.current || generation !== sessionGenerationRef.current || controller.signal.aborted) return;
-      setHistory(h => [...h, { q: askedQuestionRef.current, a: data.answer }]);
+      setHistory(h => [...h, { q, a: data.answer }]);
       setAnswer("");
       setQuestion("");
       scrollRef.current?.scrollToEnd({ animated: true });
@@ -265,7 +265,7 @@ export function ReferenceModal({ open, onClose }: Props = {}) {
       onChipTap(label, chipQ);
     } else {
       // Typed question failure — replay using stored question text
-      askQuestion(askedQuestionRef.current);
+      askQuestion(askedQuestion);
     }
   };
 
@@ -365,8 +365,9 @@ export function ReferenceModal({ open, onClose }: Props = {}) {
         >
           <DismissKeyboard>
           {/* Header */}
-          <View style={[modalStyles.header, { borderBottomColor: colors.border }]}>
-            <View>
+          <View testID="reference-header" style={[modalStyles.header, { borderBottomColor: colors.border },
+            Platform.OS === "web" ? { flexWrap: "wrap", gap: 8 } : undefined]}>
+            <View style={Platform.OS === "web" ? { minWidth: 0, flexShrink: 1 } : undefined}>
               <Text style={[modalStyles.title, { color: colors.foreground }]}>
                 🤖 Ask the AI
               </Text>
@@ -423,7 +424,7 @@ export function ReferenceModal({ open, onClose }: Props = {}) {
               <Pressable onPress={handleAnswerDoubleTap} style={{ marginBottom: 16 }}>
                 <View style={[msgStyles.qBubble, { backgroundColor: colors.primary + "22" }]}>
                   <Text style={[msgStyles.qText, { color: colors.foreground }]}>
-                    Q: {askedQuestionRef.current || question}
+                    Q: {askedQuestion || question}
                   </Text>
                 </View>
                 {isError ? (

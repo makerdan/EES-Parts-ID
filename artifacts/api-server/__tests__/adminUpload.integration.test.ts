@@ -27,6 +27,7 @@ import app from "../src/app";
 import { signAdminToken } from "./helpers/adminAuth";
 import { db, inventoryTable } from "@workspace/db";
 import { sql } from "drizzle-orm";
+import { workerQualifiedUserId } from "./helpers/testDb";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -34,7 +35,8 @@ import path from "node:path";
 const ADMIN_SECRET = "jest-upload-test-secret";
 let adminToken: string;
 
-const UPLOAD_PREFIX = "JEST-UPLOAD-";
+const UPLOAD_PREFIX = `${workerQualifiedUserId("JEST-UPLOAD")}-`;
+const DECOY_UPLOAD_CATALOG = `${workerQualifiedUserId("JEST-UPLOAD", `other-${process.pid}-${process.env.JEST_WORKER_ID ?? "single"}`)}-concurrent-decoy`;
 
 describe("admin import authorization declarations", () => {
   it("uses the approved-admin exception on every preview and commit route", () => {
@@ -77,16 +79,21 @@ describe("admin import routes without an MFA claim", () => {
 async function cleanupUploads() {
   await db
     .delete(inventoryTable)
-    .where(sql`${inventoryTable.catalog} LIKE ${"JEST-UPLOAD-%"}`);
+    .where(sql`${inventoryTable.catalog} LIKE ${UPLOAD_PREFIX + "%"}`);
 }
 
 beforeAll(async () => {
   adminToken = signAdminToken(Date.now(), ADMIN_SECRET);
   await cleanupUploads();
+  await db.insert(inventoryTable).values({
+    vendor: "JEST", catalog: DECOY_UPLOAD_CATALOG, description: "concurrent decoy",
+    binLocations: [], aiKeywords: [],
+  }).onConflictDoNothing();
 }, 30_000);
 
 afterAll(async () => {
   await cleanupUploads();
+  await db.delete(inventoryTable).where(sql`${inventoryTable.catalog} = ${DECOY_UPLOAD_CATALOG}`);
   // NOTE: do NOT call cleanupFixtures() here. It deletes JEST-ITG-% rows
   // which belong to inventory.integration.test.ts. When jest runs test
   // files in parallel workers, that cleanup races with inventory's
@@ -134,6 +141,195 @@ async function seedInventoryWithBarcodes(
 // ─────────────────────────────────────────────────────────────────────────────
 
 describe("POST /api/admin/upload", () => {
+  it("updates only selected nonblank fields, preserves blank and unselected fields, and never auto-adds unknown rows", async () => {
+    const knownCatalog = `${UPLOAD_PREFIX}SELECTIVE-KNOWN`;
+    const unknownCatalog = `${UPLOAD_PREFIX}SELECTIVE-UNKNOWN`;
+    await db.insert(inventoryTable).values({
+      vendor: "JEST-VENDOR",
+      catalog: knownCatalog,
+      description: "keep description",
+      binLocations: ["OLD-PRIMARY", "OLD-SECONDARY"],
+      barcodes: ["SELECTIVE-OLD-BC"],
+      orderPurchase: 4,
+      orderQuantity: 5,
+      aiKeywords: [],
+    }).onConflictDoUpdate({
+      target: [inventoryTable.vendor, inventoryTable.catalog],
+      set: {
+        description: "keep description",
+        binLocations: ["OLD-PRIMARY", "OLD-SECONDARY"],
+        barcodes: ["SELECTIVE-OLD-BC"],
+        orderPurchase: 4,
+        orderQuantity: 5,
+      },
+    });
+
+    const csv = [
+      "Vendor,Catalog,Description,Primary Bin Location,Secondary Bin Location,Barcodes,OP,OQ",
+      `JEST-VENDOR,${knownCatalog},changed description,NEW-PRIMARY,NEW-SECONDARY,SELECTIVE-NEW-BC,,9`,
+      `JEST-VENDOR,${unknownCatalog},unknown description,U-PRIMARY,U-SECONDARY,SELECTIVE-UNKNOWN-BC,7,8`,
+    ].join("\n");
+    const updateFields = ["opoq", "binLocations"];
+    const preview = await supertest(app)
+      .post("/api/admin/upload/preview")
+      .set("Authorization", `Bearer ${adminToken}`)
+      .send({ csv, updateFields })
+      .expect(200);
+
+    expect(preview.body.rows.map((row: { known: boolean }) => row.known)).toEqual([true, false]);
+
+    const result = await supertest(app)
+      .post("/api/admin/upload")
+      .set("Authorization", `Bearer ${adminToken}`)
+      .send({ csv, updateFields })
+      .expect(200);
+    expect(result.body).toMatchObject({ inserted: 0, updated: 1, unknownSkipped: 1, total: 2 });
+
+    const knownRows = await db.select({
+      description: inventoryTable.description,
+      binLocations: inventoryTable.binLocations,
+      barcodes: inventoryTable.barcodes,
+      orderPurchase: inventoryTable.orderPurchase,
+      orderQuantity: inventoryTable.orderQuantity,
+    }).from(inventoryTable).where(sql`${inventoryTable.catalog} = ${knownCatalog}`);
+    expect(knownRows).toEqual([{
+      description: "keep description",
+      binLocations: ["NEW-PRIMARY", "NEW-SECONDARY"],
+      barcodes: ["SELECTIVE-OLD-BC"],
+      orderPurchase: 4,
+      orderQuantity: 9,
+    }]);
+    const unknownRows = await db.select({ id: inventoryTable.id }).from(inventoryTable)
+      .where(sql`${inventoryTable.catalog} = ${unknownCatalog}`);
+    expect(unknownRows).toEqual([]);
+
+    const explicitAdd = await supertest(app)
+      .post("/api/admin/upload")
+      .set("Authorization", `Bearer ${adminToken}`)
+      .send({
+        csv,
+        updateFields,
+        addUnknown: [{ vendor: "JEST-VENDOR", catalog: unknownCatalog }],
+      })
+      .expect(200);
+    expect(explicitAdd.body.inserted).toBe(1);
+    const addedRows = await db.select({
+      description: inventoryTable.description,
+      binLocations: inventoryTable.binLocations,
+    }).from(inventoryTable).where(sql`${inventoryTable.catalog} = ${unknownCatalog}`);
+    expect(addedRows).toEqual([{
+      description: "unknown description",
+      binLocations: ["U-PRIMARY", "U-SECONDARY"],
+    }]);
+  });
+
+  it("rejects selective previews and commits when a selected field has no matching header", async () => {
+    const csv = `Vendor,Catalog,Description\nJEST-VENDOR,${UPLOAD_PREFIX}NO-BARCODES,description`;
+    for (const route of ["/api/admin/upload/preview", "/api/admin/upload"]) {
+      const response = await supertest(app)
+        .post(route)
+        .set("Authorization", `Bearer ${adminToken}`)
+        .send({ csv, updateFields: ["barcodes"] })
+        .expect(400);
+      expect(response.body.error).toMatch(/barcodes.*column/i);
+    }
+  });
+
+  it("updates selected descriptions and barcodes without changing OP/OQ or bins", async () => {
+    const catalog = `${UPLOAD_PREFIX}SELECTIVE-DESC-BC`;
+    await db.insert(inventoryTable).values({
+      vendor: "JEST-VENDOR",
+      catalog,
+      description: "original description",
+      binLocations: ["KEEP-BIN"],
+      barcodes: [`${UPLOAD_PREFIX}OLD-BC`],
+      orderPurchase: 2,
+      orderQuantity: 3,
+      aiKeywords: [],
+    }).onConflictDoUpdate({
+      target: [inventoryTable.vendor, inventoryTable.catalog],
+      set: {
+        description: "original description",
+        binLocations: ["KEEP-BIN"],
+        barcodes: [`${UPLOAD_PREFIX}OLD-BC`],
+        orderPurchase: 2,
+        orderQuantity: 3,
+      },
+    });
+    const csv = [
+      "Vendor,Catalog,Description,Barcodes,OP,OQ,BinLocation",
+      `JEST-VENDOR,${catalog},updated description,${UPLOAD_PREFIX}NEW-BC,99,88,UNSELECTED-BIN`,
+    ].join("\n");
+    const updateFields = ["description", "barcodes"];
+
+    await supertest(app)
+      .post("/api/admin/upload/preview")
+      .set("Authorization", `Bearer ${adminToken}`)
+      .send({ csv, updateFields })
+      .expect(200);
+    await supertest(app)
+      .post("/api/admin/upload")
+      .set("Authorization", `Bearer ${adminToken}`)
+      .send({ csv, updateFields })
+      .expect(200);
+
+    const [updated] = await db.select({
+      description: inventoryTable.description,
+      binLocations: inventoryTable.binLocations,
+      barcodes: inventoryTable.barcodes,
+      orderPurchase: inventoryTable.orderPurchase,
+      orderQuantity: inventoryTable.orderQuantity,
+    }).from(inventoryTable).where(sql`${inventoryTable.catalog} = ${catalog}`);
+    expect(updated).toEqual({
+      description: "updated description",
+      binLocations: ["KEEP-BIN"],
+      barcodes: [`${UPLOAD_PREFIX}NEW-BC`],
+      orderPurchase: 2,
+      orderQuantity: 3,
+    });
+  });
+
+  it("blocks selective barcode writes when the previewed barcode belongs to another item", async () => {
+    const ownerCatalog = `${UPLOAD_PREFIX}SELECTIVE-BC-OWNER`;
+    const targetCatalog = `${UPLOAD_PREFIX}SELECTIVE-BC-TARGET`;
+    await seedInventoryWithBarcodes(ownerCatalog, ["SELECTIVE-CONFLICT-BC"]);
+    await db.insert(inventoryTable).values({
+      vendor: "JEST-VENDOR",
+      catalog: targetCatalog,
+      description: "target",
+      binLocations: [],
+      barcodes: [],
+      aiKeywords: [],
+    }).onConflictDoNothing();
+    const csv = [
+      "Vendor,Catalog,Barcodes",
+      `JEST-VENDOR,${targetCatalog},SELECTIVE-CONFLICT-BC`,
+    ].join("\n");
+    const updateFields = ["barcodes"];
+
+    const preview = await supertest(app)
+      .post("/api/admin/upload/preview")
+      .set("Authorization", `Bearer ${adminToken}`)
+      .send({ csv, updateFields })
+      .expect(200);
+    expect(preview.body.willBarcodeConflicts).toBe(1);
+
+    await supertest(app)
+      .post("/api/admin/upload")
+      .set("Authorization", `Bearer ${adminToken}`)
+      .send({ csv, updateFields })
+      .expect(409);
+    const [target] = await db.select({ barcodes: inventoryTable.barcodes })
+      .from(inventoryTable).where(sql`${inventoryTable.catalog} = ${targetCatalog}`);
+    expect(target?.barcodes).toEqual([]);
+  });
+
+  it("preserves a similarly-prefixed fixture owned by another invocation", async () => {
+    await cleanupUploads();
+    const rows = await db.select({ catalog: inventoryTable.catalog }).from(inventoryTable)
+      .where(sql`${inventoryTable.catalog} = ${DECOY_UPLOAD_CATALOG}`);
+    expect(rows).toEqual([{ catalog: DECOY_UPLOAD_CATALOG }]);
+  });
   // ── Auth ──
   it("returns 401 when no Authorization header is provided", async () => {
     const res = await supertest(app)
@@ -203,6 +399,84 @@ describe("POST /api/admin/upload", () => {
 
     expect(res.body).toHaveProperty("error");
     expect(res.body.error).toMatch(/malformed|vendor|catalog/i);
+  });
+
+  it("rejects malformed CSV in preview and upload without updating or inserting any rows", async () => {
+    const existingCatalog = `${UPLOAD_PREFIX}STRICT-EXISTING`;
+    const newCatalog = `${UPLOAD_PREFIX}STRICT-NEW`;
+    await db.insert(inventoryTable).values({
+      vendor: "JEST-VENDOR",
+      catalog: existingCatalog,
+      description: "unchanged description",
+      binLocations: [],
+      orderPurchase: 2,
+      orderQuantity: 3,
+      aiKeywords: [],
+    }).onConflictDoUpdate({
+      target: [inventoryTable.vendor, inventoryTable.catalog],
+      set: { description: "unchanged description", orderPurchase: 2, orderQuantity: 3 },
+    });
+
+    const malformedCsv = [
+      "Vendor,Catalog,Description,OP,OQ",
+      `JEST-VENDOR,${existingCatalog},attempted overwrite,77,88`,
+      `JEST-VENDOR,${newCatalog},"unterminated description,1,2`,
+    ].join("\n");
+    for (const path of [
+      "/api/admin/upload/preview",
+      "/api/admin/upload",
+      "/api/admin/upload/orders/preview",
+      "/api/admin/upload/orders",
+    ]) {
+      const response = await supertest(app)
+        .post(path)
+        .set("Authorization", `Bearer ${adminToken}`)
+        .send({ csv: malformedCsv })
+        .expect(400);
+      expect(response.body.error).toMatch(/quoted field|quote|malformed csv/i);
+    }
+
+    const savedRows = await db.select({
+      catalog: inventoryTable.catalog,
+      description: inventoryTable.description,
+      orderPurchase: inventoryTable.orderPurchase,
+      orderQuantity: inventoryTable.orderQuantity,
+    }).from(inventoryTable).where(
+      sql`${inventoryTable.catalog} IN (${existingCatalog}, ${newCatalog})`,
+    );
+    expect(savedRows).toEqual([{
+      catalog: existingCatalog,
+      description: "unchanged description",
+      orderPurchase: 2,
+      orderQuantity: 3,
+    }]);
+  });
+
+  it("uses the same multiline and escaped-quote parsing for preview and upload", async () => {
+    const catalog = `${UPLOAD_PREFIX}STRICT-MULTILINE`;
+    const csv = [
+      "Vendor,Catalog,Description",
+      `JEST-VENDOR,${catalog},"First line`,
+      'He said ""rated"", 20A"',
+    ].join("\n");
+
+    await supertest(app)
+      .post("/api/admin/upload/preview")
+      .set("Authorization", `Bearer ${adminToken}`)
+      .send({ csv })
+      .expect(200);
+
+    const uploadResponse = await supertest(app)
+      .post("/api/admin/upload")
+      .set("Authorization", `Bearer ${adminToken}`)
+      .send({ csv })
+      .expect(200);
+    expect(uploadResponse.body.total).toBe(1);
+
+    const [savedRow] = await db.select({
+      description: inventoryTable.description,
+    }).from(inventoryTable).where(sql`${inventoryTable.catalog} = ${catalog}`);
+    expect(savedRow?.description).toBe('First line\nHe said "rated", 20A');
   });
 
   // ── Valid CSV → 200 ──

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useState } from "react";
 import {
   Image,
   Modal,
@@ -10,20 +10,25 @@ import {
   View,
 } from "react-native";
 
+import { useCommittedCallback } from "@/hooks/useCommittedCallback";
+
 interface PhotoLightboxProps {
   uris: Array<string>;
   initialIndex?: number;
+  photoLabels?: Array<string>;
   onClose: () => void;
 }
 
-export function PhotoLightbox({ uris, initialIndex = 0, onClose }: PhotoLightboxProps) {
-  const [index, setIndex] = useState(initialIndex);
+export function PhotoLightbox({ uris, initialIndex = 0, photoLabels, onClose }: PhotoLightboxProps) {
+  const [index, setIndex] = useState(() => Math.min(Math.max(0, initialIndex), Math.max(0, uris.length - 1)));
   const [brokenSet, setBrokenSet] = useState<ReadonlySet<number>>(() => new Set());
 
-  useEffect(() => {
+  const [previousInput, setPreviousInput] = useState({ initialIndex, uris });
+  if (previousInput.initialIndex !== initialIndex || previousInput.uris !== uris) {
+    setPreviousInput({ initialIndex, uris });
     setIndex(Math.min(Math.max(0, initialIndex), Math.max(0, uris.length - 1)));
     setBrokenSet(new Set());
-  }, [initialIndex, uris]);
+  }
 
   const markBroken = useCallback((idx: number) => {
     setBrokenSet(prev => new Set([...prev, idx]));
@@ -34,24 +39,20 @@ export function PhotoLightbox({ uris, initialIndex = 0, onClose }: PhotoLightbox
   const hasPrev = index > 0;
   const hasNext = index < uris.length - 1;
 
-  // Use refs so the PanResponder closure doesn't go stale when index changes.
-  const indexRef = useRef(index);
-  useEffect(() => { indexRef.current = index; }, [index]);
-  const urisLenRef = useRef(uris.length);
-  useEffect(() => { urisLenRef.current = uris.length; }, [uris.length]);
-
-  const panResponder = useMemo(() => PanResponder.create({
-    onStartShouldSetPanResponder: () => urisLenRef.current > 1,
-    onMoveShouldSetPanResponder: (_e, gs) =>
-      Math.abs(gs.dx) > Math.abs(gs.dy) && Math.abs(gs.dx) > 8,
-    onPanResponderRelease: (_e, gs) => {
-      if (gs.dx < -50 && indexRef.current < urisLenRef.current - 1) {
+  const canStartSwipe = useCommittedCallback(() => uris.length > 1);
+  const releaseSwipe = useCommittedCallback((_e: unknown, gs: { dx: number }) => {
+      if (gs.dx < -50 && index < uris.length - 1) {
         setIndex(i => i + 1);
-      } else if (gs.dx > 50 && indexRef.current > 0) {
+      } else if (gs.dx > 50 && index > 0) {
         setIndex(i => i - 1);
       }
-    },
-  }), []);
+  });
+  const [panResponder] = useState(() => PanResponder.create({
+    onStartShouldSetPanResponder: canStartSwipe,
+    onMoveShouldSetPanResponder: (_e, gs) =>
+      Math.abs(gs.dx) > Math.abs(gs.dy) && Math.abs(gs.dx) > 8,
+    onPanResponderRelease: releaseSwipe,
+  }));
 
   return (
     <Modal
@@ -61,7 +62,7 @@ export function PhotoLightbox({ uris, initialIndex = 0, onClose }: PhotoLightbox
       statusBarTranslucent
       onRequestClose={onClose}
     >
-      <StatusBar backgroundColor="rgba(0,0,0,0.95)" barStyle="light-content" />
+      <StatusBar barStyle="light-content" />
       <Pressable style={styles.backdrop} onPress={onClose} {...panResponder.panHandlers}>
         <View style={styles.imageContainer} pointerEvents="none">
           {current ? (
@@ -74,6 +75,7 @@ export function PhotoLightbox({ uris, initialIndex = 0, onClose }: PhotoLightbox
                 source={{ uri: current }}
                 style={styles.image}
                 resizeMode="contain"
+                accessibilityLabel={photoLabels?.[index] ?? `Photo ${index + 1}`}
                 onError={() => markBroken(index)}
               />
             )
@@ -116,7 +118,7 @@ export function PhotoLightbox({ uris, initialIndex = 0, onClose }: PhotoLightbox
         {uris.length > 1 ? (
           <View style={styles.slotLabel} pointerEvents="none">
             <Text style={styles.slotLabelText}>
-              {index === 0 ? "Box / Label" : "Detail / Wire Frame"}
+              {photoLabels?.[index] ?? (index === 0 ? "Box / Label" : "Detail / Wire Frame")}
             </Text>
           </View>
         ) : null}

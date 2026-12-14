@@ -1,14 +1,17 @@
 import type { InventoryItem } from "@workspace/api-client-react";
-import React, { useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
+  Dimensions,
   Modal,
   Platform,
   Pressable,
   ScrollView,
   StyleSheet,
   Text,
+  useWindowDimensions,
   View,
 } from "react-native";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import type { useColors } from "@/hooks/useColors";
 
@@ -29,6 +32,20 @@ interface SizeVariantDropdownProps {
   fontScale?: number;
 }
 
+interface PanelPosition {
+  top: number;
+  left: number;
+  width: number;
+  maxHeight: number;
+  above: boolean;
+  triggerTop: number;
+  safeTop: number;
+}
+
+const PANEL_GAP = 4;
+const PANEL_EDGE_MARGIN = 8;
+const PANEL_MAX_HEIGHT = 220;
+
 export function SizeVariantDropdown({
   variants,
   onSelect,
@@ -36,8 +53,10 @@ export function SizeVariantDropdown({
   fontScale = 1.0,
 }: SizeVariantDropdownProps) {
   const [open, setOpen] = useState(false);
-  const [panelPos, setPanelPos] = useState<{ top: number; left: number; width: number } | null>(null);
-  const triggerRef = useRef<View>(null);
+  const [panelPos, setPanelPos] = useState<PanelPosition | null>(null);
+  const triggerRef = useRef<React.ComponentRef<typeof View>>(null);
+  const { width: viewportWidth, height: viewportHeight } = useWindowDimensions();
+  const insets = useSafeAreaInsets();
   const fs = (base: number) => Math.round(base * fontScale);
 
   // F-060: Escape key dismissal on web — must be declared before any early return
@@ -54,6 +73,69 @@ export function SizeVariantDropdown({
     };
   }, [open]);
 
+  const measureTrigger = useCallback((isCurrent: () => boolean) => {
+    // Measure the trigger and choose the side with usable room. The panel's
+    // actual height is refined in onLayout when it opens above the trigger.
+    if (triggerRef.current && typeof triggerRef.current.measure === "function") {
+      triggerRef.current.measure((
+        _x: number,
+        _y: number,
+        width: number,
+        height: number,
+        pageX: number,
+        pageY: number,
+      ) => {
+        if (!isCurrent()) return;
+        const safeLeft = insets.left + PANEL_EDGE_MARGIN;
+        const safeRight = viewportWidth - insets.right - PANEL_EDGE_MARGIN;
+        const availableWidth = Math.max(1, safeRight - safeLeft);
+        const panelWidth = Math.min(Math.max(width, 220), availableWidth);
+        const left = Math.min(
+          Math.max(pageX, safeLeft),
+          Math.max(safeLeft, safeRight - panelWidth),
+        );
+        const safeTop = insets.top + PANEL_EDGE_MARGIN;
+        const safeBottom = viewportHeight - insets.bottom - PANEL_EDGE_MARGIN;
+        const aboveSpace = Math.max(0, pageY - PANEL_GAP - safeTop);
+        const belowSpace = Math.max(0, safeBottom - (pageY + height + PANEL_GAP));
+        const above = belowSpace < PANEL_MAX_HEIGHT && aboveSpace > belowSpace;
+        const maxHeight = Math.max(
+          1,
+          Math.min(PANEL_MAX_HEIGHT, above ? aboveSpace : belowSpace),
+        );
+        const top = above
+          ? Math.max(safeTop, pageY - PANEL_GAP - maxHeight)
+          : Math.min(pageY + height + PANEL_GAP, safeBottom - maxHeight);
+
+        setPanelPos({
+          top,
+          left,
+          width: panelWidth,
+          maxHeight,
+          above,
+          triggerTop: pageY,
+          safeTop,
+        });
+      });
+    } else if (isCurrent()) {
+      setPanelPos(null);
+    }
+  }, [viewportWidth, viewportHeight, insets.left, insets.right, insets.top, insets.bottom]);
+
+  useEffect(() => {
+    if (!open) return;
+
+    let active = true;
+    const remeasure = () => measureTrigger(() => active);
+    const subscription = Dimensions.addEventListener("change", remeasure);
+    remeasure();
+
+    return () => {
+      active = false;
+      subscription.remove();
+    };
+  }, [open, measureTrigger]);
+
   // F-065: hide trigger entirely when there are no variants (after all hooks)
   if (variants.length === 0) return null;
 
@@ -67,29 +149,48 @@ export function SizeVariantDropdown({
       setOpen(false);
       return;
     }
-    // Measure trigger position so the Modal panel can be anchored below it.
-    // Falls back to a safe default if measurement is unavailable (e.g. on web).
-    if (triggerRef.current && typeof triggerRef.current.measure === "function") {
-      triggerRef.current.measure((
-        _x: number,
-        _y: number,
-        width: number,
-        height: number,
-        pageX: number,
-        pageY: number,
-      ) => {
-        setPanelPos({ top: pageY + height + 4, left: pageX, width: Math.max(width, 220) });
-        setOpen(true);
-      });
-    } else {
-      setPanelPos(null); // web fallback — centered in modal
-      setOpen(true);
-    }
+    // Open immediately; the effect measures after layout and repeats with the
+    // latest viewport bounds whenever the window dimensions change.
+    setPanelPos(null);
+    setOpen(true);
   };
 
-  const panelStyle = panelPos
-    ? [dropStyles.panel, { backgroundColor: colors.card, borderColor: colors.border, position: "absolute" as const, top: panelPos.top, left: panelPos.left, width: panelPos.width }]
-    : [dropStyles.panel, { backgroundColor: colors.card, borderColor: colors.border, alignSelf: "center" as const, width: 300 }];
+  const fallbackWidth = Math.max(
+    1,
+    Math.min(300, viewportWidth - insets.left - insets.right - PANEL_EDGE_MARGIN * 2),
+  );
+  const fallbackLeft =
+    insets.left +
+    PANEL_EDGE_MARGIN +
+    Math.max(
+      0,
+      (viewportWidth -
+        insets.left -
+        insets.right -
+        PANEL_EDGE_MARGIN * 2 -
+        fallbackWidth) /
+        2,
+    );
+  const fallbackTop = insets.top + PANEL_EDGE_MARGIN;
+  const fallbackMaxHeight = Math.max(
+    1,
+    Math.min(
+      PANEL_MAX_HEIGHT,
+      viewportHeight - insets.top - insets.bottom - PANEL_EDGE_MARGIN * 2,
+    ),
+  );
+  const panelStyle = [
+    dropStyles.panel,
+    {
+      backgroundColor: colors.card,
+      borderColor: colors.border,
+      position: "absolute" as const,
+      top: panelPos?.top ?? fallbackTop,
+      left: panelPos?.left ?? fallbackLeft,
+      width: panelPos?.width ?? fallbackWidth,
+      maxHeight: panelPos?.maxHeight ?? fallbackMaxHeight,
+    },
+  ];
 
   return (
     <View style={dropStyles.container}>
@@ -118,12 +219,26 @@ export function SizeVariantDropdown({
       >
         {/* Backdrop — tapping anywhere outside the panel closes it */}
         <Pressable
-          style={StyleSheet.absoluteFillObject}
+          style={StyleSheet.absoluteFill}
           onPress={() => setOpen(false)}
           accessibilityLabel="Close size picker"
         >
           {/* Panel — stop propagation so tapping inside doesn't close the dropdown */}
-          <Pressable onPress={(e) => e.stopPropagation?.()} style={panelStyle}>
+          <Pressable
+            testID="size-picker-panel"
+            onPress={(e) => e.stopPropagation?.()}
+            onLayout={(event) => {
+              if (!panelPos?.above) return;
+              const measuredTop = Math.max(
+                panelPos.safeTop,
+                panelPos.triggerTop - PANEL_GAP - event.nativeEvent.layout.height,
+              );
+              if (Math.abs(panelPos.top - measuredTop) > 1) {
+                setPanelPos({ ...panelPos, top: measuredTop });
+              }
+            }}
+            style={panelStyle}
+          >
             <ScrollView
               scrollEnabled
               nestedScrollEnabled
@@ -135,9 +250,12 @@ export function SizeVariantDropdown({
                   (v as unknown as { size?: string | null }).size,
                   v.description,
                 );
-                const primaryBin = v.binLocations && v.binLocations.length > 0
-                  ? v.binLocations[0]
-                  : "—";
+                const binLocations = v.binLocations ?? [];
+                const orderedBins = [
+                  ...binLocations.filter((bin) => !bin.startsWith("50-")),
+                  ...binLocations.filter((bin) => bin.startsWith("50-")),
+                ];
+                const binsLabel = orderedBins.length > 0 ? orderedBins.join(", ") : "—";
                 return (
                   <Pressable
                     key={v.id}
@@ -152,7 +270,7 @@ export function SizeVariantDropdown({
                       pressed ? { backgroundColor: colors.muted } : null,
                     ]}
                     accessibilityRole="button"
-                    accessibilityLabel={`Select ${v.catalog}, size ${sizeLabel}, bin ${primaryBin}`}
+                    accessibilityLabel={`Select ${v.catalog}, size ${sizeLabel}, bins ${binsLabel}`}
                   >
                     <Text style={[dropStyles.rowCatalog, { color: colors.primary, fontSize: fs(12) }]} numberOfLines={1}>
                       {v.catalog}
@@ -162,8 +280,8 @@ export function SizeVariantDropdown({
                       {sizeLabel}
                     </Text>
                     <Text style={[dropStyles.rowSeparator, { color: colors.mutedForeground }]}>·</Text>
-                    <Text style={[dropStyles.rowBin, { color: colors.mutedForeground, fontSize: fs(11) }]} numberOfLines={1}>
-                      {primaryBin}
+                    <Text style={[dropStyles.rowBin, { color: colors.mutedForeground, fontSize: fs(11) }]}>
+                      {binsLabel}
                     </Text>
                   </Pressable>
                 );

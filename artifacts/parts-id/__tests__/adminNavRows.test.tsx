@@ -44,9 +44,17 @@ const UPLOAD_PATH = path.resolve(__dirname, "../app/(tabs)/upload.tsx");
 // ── expo-router ───────────────────────────────────────────────────────────────
 
 const mockRouterPush = jest.fn();
+let mockTabPressListener: (() => void) | undefined;
 
 jest.mock("expo-router", () => ({
   useRouter: () => ({ push: mockRouterPush, replace: jest.fn(), navigate: jest.fn() }),
+  useNavigation: () => ({
+    addListener: (_event: string, listener: () => void) => {
+      mockTabPressListener = listener;
+      return jest.fn();
+    },
+  }),
+  useLocalSearchParams: () => ({}),
   useFocusEffect: jest.fn(),
 }));
 
@@ -62,6 +70,7 @@ jest.mock("@react-native-async-storage/async-storage", () => ({
 // ── @workspace/api-client-react ───────────────────────────────────────────────
 
 jest.mock("@workspace/api-client-react", () => ({
+  ...jest.requireActual("@workspace/api-client-react"),
   useListInventory: jest.fn(() => ({
     data: null,
     isLoading: false,
@@ -176,7 +185,9 @@ jest.mock("@/components/AddPartForm",       () => ({ AddPartForm:       () => nu
 jest.mock("@/components/BarcodeAddPart",    () => ({ BarcodeAddPart:    () => null }));
 jest.mock("@/components/BinEditor",         () => ({ BinEditor:         () => null }));
 jest.mock("@/components/BulkShelfAssign",   () => ({ BulkShelfAssign:   () => null }));
-jest.mock("@/components/CatalogPdfUpload",  () => ({ CatalogPdfUpload:  () => null }));
+jest.mock("@/components/CatalogPdfUpload",  () => ({
+  CatalogPdfUpload: () => require("react").createElement(require("react-native").Text, null, "PDF Catalog Import"),
+}));
 jest.mock("@/components/KeyboardDoneInput", () => ({ KeyboardDoneInput: ({ children }: { children: React.ReactNode }) => React.createElement(React.Fragment, null, children) }));
 jest.mock("@/components/MeasurePartScreen", () => ({ MeasurePartScreen: () => null }));
 jest.mock("@/components/ReferenceModal",    () => ({ ReferenceModal:    () => null }));
@@ -215,8 +226,6 @@ function makeAppMock(overrides: Record<string, unknown> = {}) {
     setPendingInventorySearch: jest.fn(),
     textFontScale: 1.0,
     pinnedParts: [],
-    pendingLidarDims: null,
-    setPendingLidarDims: jest.fn(),
     approvalStatus: "approved" as const,
     ...overrides,
   };
@@ -224,10 +233,43 @@ function makeAppMock(overrides: Record<string, unknown> = {}) {
 
 // ── Render helpers ────────────────────────────────────────────────────────────
 
+const ReactNativeModule = require("react-native") as typeof import("react-native");
+const originalDimensionsHook = ReactNativeModule.useWindowDimensions;
+let viewport: ReturnType<typeof originalDimensionsHook> = {
+  width: 1024,
+  height: 800,
+  scale: 1,
+  fontScale: 1,
+  densityDpi: 160,
+};
+
+beforeAll(() => {
+  ReactNativeModule.useWindowDimensions = () => viewport;
+});
+
+afterAll(() => {
+  ReactNativeModule.useWindowDimensions = originalDimensionsHook;
+});
+
 async function renderComponent(ui: React.ReactElement) {
   const result = await render(ui);
   await act(async () => { await Promise.resolve(); });
   return result;
+}
+
+function flattenTestStyle(style: unknown): Record<string, unknown> {
+  const entries = Array.isArray(style) ? style.flat(Infinity) : [style];
+  return entries.reduce<Record<string, unknown>>((merged, entry) => {
+    if (entry && typeof entry === "object" && !Array.isArray(entry)) {
+      Object.assign(merged, entry);
+    }
+    return merged;
+  }, {});
+}
+
+function nodeWithId(result: Awaited<ReturnType<typeof render>>, id: string) {
+  // Query the mounted host and fail with its ID/tree if missing or duplicated.
+  return result.getByTestId(id);
 }
 
 const flushPromises = () => act(async () => {
@@ -266,7 +308,9 @@ afterEach(async () => {
     activeTree = null;
   }
   mockRouterPush.mockClear();
+  mockTabPressListener = undefined;
   jest.clearAllMocks();
+  viewport = { width: 1024, height: 800, scale: 1, fontScale: 1, densityDpi: 160 };
 });
 
 // ── Component under test ──────────────────────────────────────────────────────
@@ -276,12 +320,20 @@ const UploadScreen = (require("../app/(tabs)/upload") as { default: React.Compon
 
 // ── Helper: render as admin and tap "People & System" to open the section ─────
 
-async function renderAdminPeopleSection() {
+async function renderAdminPeopleSection(tab: "people" | "operations" | "analytics" = "people") {
   const result = await renderAdminHub();
   const peopleCard = findPressable(result.root!, "People & System");
   await act(async () => { fireEvent.press(peopleCard!); });
   await flushPromises();
+  await selectWorkflow(result, tab);
   return result;
+}
+
+async function selectWorkflow(result: Awaited<ReturnType<typeof render>>, id: string) {
+  const tab = result.root!.queryAll(n => n.props.testID === `admin-workflow-${id}`, { includeSelf: true })[0];
+  expect(tab).toBeDefined();
+  await act(async () => { await fireEvent.press(tab!); });
+  await flushPromises();
 }
 
 async function renderAdminHub() {
@@ -325,8 +377,8 @@ describe("UploadScreen source — admin nav row routes", () => {
 // =============================================================================
 
 describe("UploadScreen — admin nav rows visible when isAdmin=true", () => {
-  it("shows 'Admin Dashboard' row in the People section", async () => {
-    const result = await renderAdminPeopleSection();
+  it("shows 'Admin Dashboard' in Analytics", async () => {
+    const result = await renderAdminPeopleSection("analytics");
     expect(hasText(result.root!, "Admin Dashboard")).toBe(true);
   });
 
@@ -335,16 +387,26 @@ describe("UploadScreen — admin nav rows visible when isAdmin=true", () => {
     expect(hasText(result.root!, "Inbox")).toBe(true);
   });
 
-  it("shows 'AI Log' row in the People section", async () => {
-    const result = await renderAdminPeopleSection();
+  it("shows 'AI Log' in Operations & Logs", async () => {
+    const result = await renderAdminPeopleSection("operations");
     expect(hasText(result.root!, "AI Log")).toBe(true);
   });
 
-  it("all three rows are pressable (findPressable returns non-null)", async () => {
+  it("separates People, Operations and Analytics tools", async () => {
     const result = await renderAdminPeopleSection();
-    expect(findPressable(result.root!, "Admin Dashboard")).not.toBeNull();
     expect(findPressable(result.root!, "Inbox")).not.toBeNull();
+    expect(hasText(result.root!, "User Management")).toBe(true);
+    expect(findPressable(result.root!, "Admin Dashboard")).toBeNull();
+    expect(findPressable(result.root!, "AI Log")).toBeNull();
+    await selectWorkflow(result, "operations");
     expect(findPressable(result.root!, "AI Log")).not.toBeNull();
+    expect(hasText(result.root!, "SQL Query")).toBe(true);
+    expect(hasText(result.root!, "Database Backup")).toBe(true);
+    expect(hasText(result.root!, "Audit Log")).toBe(true);
+    expect(hasText(result.root!, "User Management")).toBe(false);
+    await selectWorkflow(result, "analytics");
+    expect(findPressable(result.root!, "Admin Dashboard")).not.toBeNull();
+    expect(hasText(result.root!, "SQL Query")).toBe(false);
   });
 });
 
@@ -353,6 +415,70 @@ describe("UploadScreen — admin nav rows visible when isAdmin=true", () => {
 // =============================================================================
 
 describe("UploadScreen — admin hub section recovery", () => {
+  it("keeps workflow choices, accessible touch targets and all relocated tools reachable", async () => {
+    const result = await renderAdminHub();
+    const press = async (text: string) => {
+      const control = text === "Back to Admin Hub"
+        ? result.root!.queryAll(n => n.props.accessibilityLabel === text, { includeSelf: true })[0]
+        : findPressable(result.root!, text);
+      expect(control).toBeTruthy();
+      await act(async () => { await fireEvent.press(control!); });
+      await flushPromises();
+    };
+    await press("AI & Enrichment");
+    for (const label of ["Enrichment Coverage", "Measurement Enrichment", "Quick Enrich", "Expand Descriptions", "Database Description Expansion", "Enrich All"]) {
+      expect(hasText(result.root!, label)).toBe(true);
+    }
+    expect(hasText(result.root!, "SQL Query")).toBe(false);
+    expect(hasText(result.root!, "AI Status")).toBe(false);
+    expect(hasText(result.root!, "PDF Catalog Import")).toBe(false);
+    await selectWorkflow(result, "setup");
+    expect(hasText(result.root!, "AI Status")).toBe(true);
+    expect(hasText(result.root!, "Enrichment Coverage")).toBe(false);
+    const tabs = result.root!.queryAll(n => (n.type as string) === "rn-pressable" && n.props.accessibilityRole === "tab", { includeSelf: true });
+    expect(tabs).toHaveLength(2);
+    for (const tab of tabs) expect(flattenTestStyle(tab.props.style).minHeight).toBe(44);
+    expect(tabs.find(tab => tab.props.accessibilityLabel === "AI Setup")?.props.accessibilityState).toEqual({ selected: true });
+    await press("Back to Admin Hub");
+    await press("Warehouse");
+    expect(hasText(result.root!, "Measure Part")).toBe(true);
+    expect(hasText(result.root!, "Export CSV")).toBe(true);
+    expect(hasText(result.root!, "Shelf Catalog Entry")).toBe(false);
+    expect(hasText(result.root!, "SQL Query")).toBe(false);
+    expect(hasText(result.root!, "Enrich All")).toBe(false);
+    await selectWorkflow(result, "scanning");
+    expect(hasText(result.root!, "Shelf Catalog Entry")).toBe(true);
+    expect(hasText(result.root!, "Bulk Assign by Shelf")).toBe(true);
+    expect(hasText(result.root!, "Scan to Assign Barcode")).toBe(true);
+    expect(hasText(result.root!, "Export CSV")).toBe(false);
+    await press("Back to Admin Hub");
+    await press("AI & Enrichment");
+    expect(hasText(result.root!, "AI Status")).toBe(true);
+    await press("Back to Admin Hub");
+    await press("Warehouse");
+    expect(hasText(result.root!, "Shelf Catalog Entry")).toBe(true);
+    await press("Back to Admin Hub");
+    await press("Data Import");
+    expect(hasText(result.root!, "Catalog")).toBe(true);
+    expect(hasText(result.root!, "PDF Catalog Import")).toBe(true);
+    expect(hasText(result.root!, "Floor Plan")).toBe(true);
+    expect(result.root!.queryAll(n => n.props.accessibilityRole === "tab", { includeSelf: true })).toHaveLength(0);
+  });
+
+  it("returns to the Admin Hub when the bottom Admin tab is pressed", async () => {
+    const result = await renderAdminPeopleSection("analytics");
+    expect(hasText(result.root!, "Admin Dashboard")).toBe(true);
+    expect(mockTabPressListener).toBeDefined();
+
+    await act(async () => {
+      mockTabPressListener!();
+    });
+    await flushPromises();
+
+    expect(hasText(result.root!, "Admin Hub")).toBe(true);
+    expect(hasText(result.root!, "Admin Dashboard")).toBe(false);
+  });
+
   it("keeps the selected section visible and offers retry when persistence fails", async () => {
     const storage = jest.requireMock("@react-native-async-storage/async-storage") as {
       setItem: jest.Mock;
@@ -403,12 +529,18 @@ describe("UploadScreen — admin hub section recovery", () => {
     const storage = jest.requireMock("@react-native-async-storage/async-storage") as {
       getItem: jest.Mock;
     };
-    storage.getItem.mockResolvedValueOnce("warehouse");
-
-    const result = await renderAdminHub();
-    await flushPromises();
-
-    expect(hasText(result.root!, "Shelf Catalog Entry")).toBe(true);
+    // Other account-scoped reads may start first; storage values belong to keys,
+    // not to whichever effect happens to request them first.
+    storage.getItem.mockImplementation((key: string) =>
+      Promise.resolve(key === "admin_activeSection" ? "warehouse" : null));
+    try {
+      const result = await renderAdminHub();
+      await flushPromises();
+      expect(storage.getItem).toHaveBeenCalledWith("admin_activeSection");
+      expect(hasText(result.root!, "Measure Part")).toBe(true);
+    } finally {
+      storage.getItem.mockResolvedValue(null);
+    }
   });
 
   it("gives each section card and the back control explicit accessible semantics", async () => {
@@ -441,13 +573,203 @@ describe("UploadScreen — admin hub section recovery", () => {
   });
 });
 
+describe("UploadScreen — responsive Admin sub-tab header", () => {
+  const sections = [
+    ["Data Import", "Data Import"],
+    ["AI & Enrichment", "AI & Enrichment"],
+    ["Warehouse", "Warehouse"],
+    ["People & System", "People & System"],
+  ] as const;
+
+  it("stacks the title and status actions on narrow web widths for every Admin section", async () => {
+    viewport = { width: 375, height: 800, scale: 1, fontScale: 1, densityDpi: 160 };
+    const result = await renderAdminHub();
+
+    for (const [cardLabel, sectionTitle] of sections) {
+      const card = findPressable(result.root!, cardLabel);
+      await act(async () => { fireEvent.press(card!); });
+      await flushPromises();
+
+      expect(hasText(result.root!, "🛡 Admin")).toBe(true);
+      expect(hasText(result.root!, sectionTitle)).toBe(true);
+
+      const headerRow = nodeWithId(result, "admin-header-row");
+      const headerActions = nodeWithId(result, "admin-header-actions");
+      expect(flattenTestStyle(headerRow?.props.style)).toMatchObject({
+        flexDirection: "column",
+        alignItems: "stretch",
+      });
+      expect(flattenTestStyle(headerActions?.props.style)).toMatchObject({
+        width: "100%",
+        maxWidth: "100%",
+        justifyContent: "flex-end",
+      });
+
+      const backControl = result.root!.queryAll(
+        node => node.props.accessibilityLabel === "Back to Admin Hub",
+        { includeSelf: true },
+      )[0];
+      const apiStatus = result.root!.queryAll(
+        node => typeof node.props.accessibilityLabel === "string" &&
+          node.props.accessibilityLabel.startsWith("API status:"),
+        { includeSelf: true },
+      )[0];
+      const restartApi = result.root!.queryAll(
+        node => node.props.accessibilityLabel === "Restart API",
+        { includeSelf: true },
+      )[0];
+      expect(backControl?.props.accessibilityRole).toBe("button");
+      expect(apiStatus?.props.accessibilityRole).toBe("button");
+      expect(restartApi?.props.accessibilityRole).toBe("button");
+
+      await act(async () => { fireEvent.press(backControl!); });
+      await flushPromises();
+    }
+  });
+
+  it("keeps the existing single-row header at standard web widths", async () => {
+    viewport = { width: 1024, height: 800, scale: 1, fontScale: 1, densityDpi: 160 };
+    const result = await renderAdminHub();
+    const card = findPressable(result.root!, "Data Import");
+    await act(async () => { fireEvent.press(card!); });
+    await flushPromises();
+
+    const headerRow = nodeWithId(result, "admin-header-row");
+    expect(flattenTestStyle(headerRow?.props.style)).toMatchObject({
+      flexDirection: "row",
+      justifyContent: "space-between",
+    });
+    expect(result.root!.queryAll(
+      node => node.props.accessibilityLabel === "Back to Admin Hub",
+      { includeSelf: true },
+    )).toHaveLength(1);
+    expect(hasText(result.root!, "● API: healthy")).toBe(true);
+    expect(hasText(result.root!, "Restart API")).toBe(true);
+  });
+});
+
 // =============================================================================
 // § 4 — Navigation: each row pushes the correct route
 // =============================================================================
 
+describe("UploadScreen — populated shared header bounds", () => {
+  // Configure the same mapped module instance that UploadScreen imports.
+  const { useApiHealth } = require("@/contexts/ApiHealthContext") as {
+    useApiHealth: jest.Mock;
+  };
+  const originalHealthImplementation = useApiHealth.getMockImplementation();
+  const originalPlatform = ReactNativeModule.Platform.OS;
+  const bots = {
+    "Gemini-3.1-Pro": "ok",
+    "Claude-Sonnet-4.5": "timeout",
+    "Gemini-2.5-Pro": "error",
+    "Claude-Haiku-4.5": "404",
+  };
+  let health: Record<string, unknown>;
+
+  beforeEach(() => {
+    ReactNativeModule.Platform.OS = "web";
+    health = {
+      status: "ok", checking: false, lastCheckedAt: null,
+      restarting: false, restartState: "idle", bots,
+      triggerRestart: jest.fn().mockResolvedValue("recovered"),
+      dismissRestartNotice: jest.fn(),
+      checkStatus: jest.fn().mockResolvedValue(undefined),
+      probeSingleBot: jest.fn().mockResolvedValue(undefined),
+    };
+    useApiHealth.mockReturnValue(health);
+  });
+
+  afterEach(() => {
+    ReactNativeModule.Platform.OS = originalPlatform;
+    useApiHealth.mockImplementation(originalHealthImplementation);
+  });
+
+  function expectBoundedStatusColumn(style: Record<string, unknown>) {
+    expect(style).toMatchObject({ flexShrink: 1, minWidth: 0, maxWidth: "100%" });
+  }
+
+  it.each([
+    [320, 720], [390, 844], [599, 800], [600, 800],
+    [601, 800], [1440, 900], [844, 390],
+  ])("bounds populated web controls and preserves section reentry at %ix%i", async (width, height) => {
+    viewport = { width, height, scale: 1, fontScale: 1, densityDpi: 160 };
+    const result = await renderAdminHub();
+    expect(useApiHealth).toHaveLastReturnedWith(health);
+    const sections = [
+      ["Data Import", "PDF Catalog Import"],
+      ["AI & Enrichment", "Enrichment Coverage"],
+      ["Warehouse", "Measure Part"],
+      ["People & System", "User Management"],
+    ] as const;
+    for (const [section, tool] of sections) {
+      const card = findPressable(result.root!, section);
+      expect(card?.props.accessibilityRole).toBe("button");
+      await act(async () => { await fireEvent.press(card!); });
+      await flushPromises();
+
+      expect(hasText(result.root!, "🛡 Admin")).toBe(true);
+      expect(hasText(result.root!, section!)).toBe(true);
+      expect(hasText(result.root!, tool!)).toBe(true);
+      const columnStyle = flattenTestStyle(nodeWithId(result, "admin-status-column").props.style);
+      expectBoundedStatusColumn(columnStyle);
+      expect(flattenTestStyle(nodeWithId(result, "admin-provider-controls").props.style))
+        .toMatchObject({ alignSelf: "stretch", minWidth: 0, maxWidth: "100%" });
+      expect(flattenTestStyle(nodeWithId(result, "admin-provider-row").props.style))
+        .toMatchObject({ flexWrap: "wrap" });
+      expect(flattenTestStyle(nodeWithId(result, "admin-header-row").props.style).flexDirection)
+        .toBe(width <= 600 ? "column" : "row");
+      for (const [name, status] of Object.entries(bots)) {
+        const control = result.root!.queryAll(n =>
+          (n.type as string) === "rn-pressable" &&
+          n.props.accessibilityLabel?.startsWith(`${name}: ${status}`),
+        { includeSelf: true });
+        expect(control).toHaveLength(1);
+        expect(control[0]?.props.accessibilityRole).toBe("button");
+        expect(typeof control[0]?.props.onPress).toBe("function");
+      }
+      for (const label of ["Restart API", "Back to Admin Hub"]) {
+        expect(result.root!.queryAll(n => n.props.accessibilityLabel === label,
+          { includeSelf: true })[0]?.props.accessibilityRole).toBe("button");
+      }
+      expect(hasText(result.root!, "● API: healthy")).toBe(true);
+      const back = result.root!.queryAll(n => n.props.accessibilityLabel === "Back to Admin Hub",
+        { includeSelf: true })[0];
+      await act(async () => { await fireEvent.press(back!); });
+      await flushPromises();
+      expect(hasText(result.root!, "Admin Hub")).toBe(true);
+    }
+    expect(health.triggerRestart).not.toHaveBeenCalled();
+    expect(health.probeSingleBot).not.toHaveBeenCalled();
+  });
+
+  it("detects an isolated omission of the web max-content boundary", async () => {
+    viewport = { width: 390, height: 844, scale: 1, fontScale: 1, densityDpi: 160 };
+    const result = await renderAdminHub();
+    const style = flattenTestStyle(nodeWithId(result, "admin-status-column").props.style);
+    expectBoundedStatusColumn(style);
+    // Clone only the mounted style contract; never regress the live preview.
+    const oldContract = { ...style };
+    delete oldContract.maxWidth;
+    delete oldContract.flexShrink;
+    expect(() => expectBoundedStatusColumn(oldContract)).toThrow();
+  });
+
+  it("preserves native status column sizing and provider layout", async () => {
+    ReactNativeModule.Platform.OS = "ios";
+    const result = await renderAdminHub();
+    expect(flattenTestStyle(nodeWithId(result, "admin-status-column").props.style))
+      .toEqual({ alignItems: "flex-end", gap: 4 });
+    expect(flattenTestStyle(nodeWithId(result, "admin-provider-controls").props.style))
+      .toEqual({});
+    expect(flattenTestStyle(nodeWithId(result, "admin-provider-row").props.style).flexWrap)
+      .toBe("wrap");
+  });
+});
+
 describe("UploadScreen — admin nav rows navigate to correct routes", () => {
   it("tapping 'Admin Dashboard' calls router.push('/admin')", async () => {
-    const result = await renderAdminPeopleSection();
+    const result = await renderAdminPeopleSection("analytics");
     const row = findPressable(result.root!, "Admin Dashboard");
     await act(async () => { fireEvent.press(row!); });
     expect(mockRouterPush).toHaveBeenCalledWith("/admin");
@@ -461,7 +783,7 @@ describe("UploadScreen — admin nav rows navigate to correct routes", () => {
   });
 
   it("tapping 'AI Log' calls router.push('/ai-log')", async () => {
-    const result = await renderAdminPeopleSection();
+    const result = await renderAdminPeopleSection("operations");
     const row = findPressable(result.root!, "AI Log");
     await act(async () => { fireEvent.press(row!); });
     expect(mockRouterPush).toHaveBeenCalledWith("/ai-log");

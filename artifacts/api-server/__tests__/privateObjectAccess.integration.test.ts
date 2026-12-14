@@ -64,8 +64,11 @@ import {
 const ADMIN_TOKEN = signAdminToken();
 const USER_TOKEN = "private-object-approved-user";
 const PENDING_TOKEN = "private-object-pending-user";
-const PRIVATE_FIXTURE_VENDOR = "JEST-PRIVATE-OBJECT-VENDOR";
-const PRIVATE_FIXTURE_CATALOG = "JEST-PRIVATE-OBJECT-001";
+const PRIVATE_FIXTURE_SUFFIX = `${process.pid}-${process.env.JEST_WORKER_ID ?? "0"}-${Date.now()}-${Math.random()
+  .toString(36)
+  .slice(2, 10)}`;
+const PRIVATE_FIXTURE_VENDOR = `JEST-PRIVATE-OBJECT-VENDOR-${PRIVATE_FIXTURE_SUFFIX}`;
+const PRIVATE_FIXTURE_CATALOG = `JEST-PRIVATE-OBJECT-001-${PRIVATE_FIXTURE_SUFFIX}`;
 
 let itemId: number;
 let privatePath: string;

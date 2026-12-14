@@ -34,6 +34,11 @@ describe("ODS inventory import", () => {
         description: "Relay",
         binLocations: ["A1", "A2"],
         barcodes: ["123", "456"],
+        descriptionProvided: true,
+        binLocationsProvided: true,
+        primaryBinProvided: false,
+        secondaryBinProvided: false,
+        barcodesProvided: true,
       },
     ]);
   });
@@ -55,6 +60,25 @@ describe("ODS inventory import", () => {
       description: "Fuse",
       binLocations: ["B3", "B4"],
       barcodes: ["789", "012"],
+    });
+  });
+
+  it("combines primary and secondary location columns into the existing bin field", () => {
+    const rows = parseOdsWorkbook(odsWorkbook([
+      {
+        name: "Locations",
+        rows: [
+          ["Vendor", "Catalog", "Primary Bin Location", "Secondary Bin Location"],
+          ["Acme", "A-104", "A-1", "B-2"],
+        ],
+      },
+    ]));
+
+    expect(rows[0]).toMatchObject({
+      binLocations: ["A-1", "B-2"],
+      binLocationsProvided: true,
+      primaryBinProvided: true,
+      secondaryBinProvided: true,
     });
   });
 

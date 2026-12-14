@@ -82,7 +82,7 @@ export function BrowseByCategory({
 
   // ── Dimension filter collapse state ──────────────────────────────────────
   const [dimCollapsed, setDimCollapsed] = useState(true);
-  const dimChevronAnim = useRef(new Animated.Value(0)).current;
+  const [dimChevronAnim] = useState(() => new Animated.Value(0));
 
   const toggleDimensions = () => {
     LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
@@ -125,7 +125,7 @@ export function BrowseByCategory({
 
   const [debouncedDimKey, setDebouncedDimKey] = useState(dimKey);
   const dimFiltersRef = useRef(dimFilters);
-  dimFiltersRef.current = dimFilters;
+  React.useLayoutEffect(() => { dimFiltersRef.current = dimFilters; }, [dimFilters]);
 
   useEffect(() => {
     const timer = setTimeout(() => setDebouncedDimKey(dimKey), 400);
@@ -137,8 +137,6 @@ export function BrowseByCategory({
   const got401Ref = useRef(false);
 
   const doFetch = useCallback((signal: AbortSignal) => {
-    setLoading(true);
-    setError(null);
     got401Ref.current = false;
 
     const params = new URLSearchParams();
@@ -166,6 +164,12 @@ export function BrowseByCategory({
       .catch(e => { if (!signal.aborted) { setError(String(e)); setLoading(false); } });
   }, []);
 
+  const [previousFilterKey, setPreviousFilterKey] = useState(debouncedDimKey);
+  if (previousFilterKey !== debouncedDimKey) {
+    setPreviousFilterKey(debouncedDimKey);
+    setLoading(true);
+    setError(null);
+  }
   useEffect(() => {
     const controller = new AbortController();
     doFetch(controller.signal);
@@ -174,6 +178,8 @@ export function BrowseByCategory({
     // had a chance to register the token getter (cold-start race).
     const handleTokenAvailable = () => {
       if (got401Ref.current && !controller.signal.aborted) {
+        setLoading(true);
+        setError(null);
         doFetch(controller.signal);
       }
     };
@@ -215,7 +221,13 @@ export function BrowseByCategory({
     <View style={[styles.container, { backgroundColor: colors.background }]}>
       {/* Header */}
       <View style={[styles.header, { borderBottomColor: colors.border, backgroundColor: colors.card }]}>
-        <Pressable onPress={handleBack} style={styles.backBtn} hitSlop={8}>
+        <Pressable
+          onPress={handleBack}
+          style={styles.backBtn}
+          hitSlop={8}
+          accessibilityLabel={level === "categories" ? "Close category browsing" : "Back to previous category"}
+          accessibilityRole="button"
+        >
           <Feather name="arrow-left" size={20} color={colors.foreground} />
         </Pressable>
         <View style={{ flex: 1 }}>
@@ -228,7 +240,13 @@ export function BrowseByCategory({
             {breadcrumbTitle()}
           </Text>
         </View>
-        <Pressable onPress={onClose} style={styles.closeBtn} hitSlop={8}>
+        <Pressable
+          onPress={onClose}
+          style={styles.closeBtn}
+          hitSlop={8}
+          accessibilityLabel="Close category browsing"
+          accessibilityRole="button"
+        >
           <Feather name="x" size={20} color={colors.mutedForeground} />
         </Pressable>
       </View>
@@ -239,6 +257,9 @@ export function BrowseByCategory({
           style={styles.dimPanelHeader}
           onPress={toggleDimensions}
           hitSlop={4}
+          accessibilityLabel="Filter by size"
+          accessibilityRole="button"
+          accessibilityState={{ expanded: !dimCollapsed }}
         >
           <Feather name="maximize-2" size={14} color={activeDimCount > 0 ? colors.primary : colors.mutedForeground} />
           <Text style={[styles.dimPanelTitle, { color: activeDimCount > 0 ? colors.primary : colors.mutedForeground }]}>
@@ -253,7 +274,13 @@ export function BrowseByCategory({
           )}
           <View style={{ flex: 1 }} />
           {activeDimCount > 0 && (
-            <Pressable onPress={clearAllDims} hitSlop={8} style={{ marginRight: 8 }}>
+            <Pressable
+              onPress={(event) => { event.stopPropagation(); clearAllDims(); }}
+              hitSlop={8}
+              style={{ marginRight: 8 }}
+              accessibilityLabel="Clear all size filters"
+              accessibilityRole="button"
+            >
               <Text style={[styles.clearBtn, { color: colors.primary }]}>Clear all</Text>
             </Pressable>
           )}
@@ -278,6 +305,7 @@ export function BrowseByCategory({
                     placeholder="e.g. 20"
                     placeholderTextColor={colors.mutedForeground}
                     keyboardType="numeric"
+                    accessibilityLabel="Minimum width in millimeters"
                     style={[styles.dimInput, {
                       backgroundColor: colors.muted,
                       borderColor: dimFilters.minWidth ? colors.primary : colors.border,
@@ -294,6 +322,7 @@ export function BrowseByCategory({
                     placeholder="e.g. 50"
                     placeholderTextColor={colors.mutedForeground}
                     keyboardType="numeric"
+                    accessibilityLabel="Maximum width in millimeters"
                     style={[styles.dimInput, {
                       backgroundColor: colors.muted,
                       borderColor: dimFilters.maxWidth ? colors.primary : colors.border,
@@ -318,6 +347,7 @@ export function BrowseByCategory({
                     placeholder="e.g. 15"
                     placeholderTextColor={colors.mutedForeground}
                     keyboardType="numeric"
+                    accessibilityLabel="Minimum height in millimeters"
                     style={[styles.dimInput, {
                       backgroundColor: colors.muted,
                       borderColor: dimFilters.minHeight ? colors.primary : colors.border,
@@ -334,6 +364,7 @@ export function BrowseByCategory({
                     placeholder="e.g. 40"
                     placeholderTextColor={colors.mutedForeground}
                     keyboardType="numeric"
+                    accessibilityLabel="Maximum height in millimeters"
                     style={[styles.dimInput, {
                       backgroundColor: colors.muted,
                       borderColor: dimFilters.maxHeight ? colors.primary : colors.border,
@@ -358,6 +389,7 @@ export function BrowseByCategory({
                     placeholder="e.g. 10"
                     placeholderTextColor={colors.mutedForeground}
                     keyboardType="numeric"
+                    accessibilityLabel="Minimum diameter in millimeters"
                     style={[styles.dimInput, {
                       backgroundColor: colors.muted,
                       borderColor: dimFilters.minDiameter ? colors.primary : colors.border,
@@ -374,6 +406,7 @@ export function BrowseByCategory({
                     placeholder="e.g. 25"
                     placeholderTextColor={colors.mutedForeground}
                     keyboardType="numeric"
+                    accessibilityLabel="Maximum diameter in millimeters"
                     style={[styles.dimInput, {
                       backgroundColor: colors.muted,
                       borderColor: dimFilters.maxDiameter ? colors.primary : colors.border,
@@ -503,6 +536,8 @@ function CategoryGrid({
               opacity: isEmpty ? 0.5 : 1,
             }]}
             onPress={() => onSelect(item)}
+            accessibilityLabel={`${item.label}, ${item.count} items`}
+            accessibilityRole="button"
           >
             <View style={[styles.categoryTileAccent, { backgroundColor: item.color }]} />
             <Text
@@ -546,6 +581,8 @@ const BrowseListHeader = React.memo(function BrowseListHeader({
         borderColor: accentColor + "55",
       }]}
       onPress={onSelectAll}
+      accessibilityLabel={`Show all ${parentCount} items in ${parentLabel}`}
+      accessibilityRole="button"
     >
       <View style={{ flex: 1 }}>
         <Text style={[styles.listRowLabel, { color: accentColor, fontFamily: "Inter_700Bold", fontSize: Math.round(14 * fontScale) }]}>
@@ -607,6 +644,8 @@ function SubcategoryList({
             opacity: item.count === 0 ? 0.5 : 1,
           }]}
           onPress={() => onSelect(item)}
+          accessibilityLabel={`${item.label}, ${item.count} items`}
+          accessibilityRole="button"
         >
           <View style={{ flex: 1 }}>
             <Text style={[styles.listRowLabel, { color: colors.foreground, fontSize: Math.round(14 * fontScale) }]}>{item.label}</Text>
@@ -668,6 +707,8 @@ function ItemTypeList({
             opacity: item.count === 0 ? 0.5 : 1,
           }]}
           onPress={() => onSelect(item)}
+          accessibilityLabel={`${item.label}, ${item.count} items`}
+          accessibilityRole="button"
         >
           <View style={{ flex: 1 }}>
             <Text style={[styles.listRowLabel, { color: colors.foreground, fontSize: Math.round(14 * fontScale) }]}>{item.label}</Text>

@@ -23,6 +23,7 @@ import { PartDetailsEditor } from "@/components/PartDetailsEditor";
 import { ResultCard } from "@/components/ResultCard";
 import { type PinnedPart,useApp } from "@/contexts/AppContext";
 import { useColors } from "@/hooks/useColors";
+import { useNow } from "@/hooks/useNow";
 import { useScanHistory } from "@/hooks/useScanHistory";
 import { parseBin } from "@/lib/aisleHierarchy";
 import { resolveBarcodeCode } from "@/utils/barcodeResolver";
@@ -67,6 +68,7 @@ interface BarcodeScreenProps {
 export default function BarcodeScreen({ onClose }: BarcodeScreenProps = {}) {
   "use no memo";
   const colors = useColors();
+  const now = useNow();
   const { isAdmin, textFontScale, adminToken, setPinnedParts, showToast } = useApp();
   const queryClient = useQueryClient();
 
@@ -92,6 +94,7 @@ export default function BarcodeScreen({ onClose }: BarcodeScreenProps = {}) {
   const pendingCommitRef = useRef<(() => Promise<void>) | null>(null);
   // Last successfully started lookup code — retained for retry after a lookup error
   const lastLookupCodeRef = useRef<string | null>(null);
+  const [lastLookupCode, setLastLookupCode] = useState<string | null>(null);
   // Guard against concurrent handleAssign calls from rapid taps (F-034)
   const isAssigningRef = useRef(false);
 
@@ -191,6 +194,7 @@ export default function BarcodeScreen({ onClose }: BarcodeScreenProps = {}) {
 
         setScannedCode(code);
         lastLookupCodeRef.current = code;
+        setLastLookupCode(code);
         setScanPhase("looking");
         setScanError(null);
         setMatchedItem(null);
@@ -274,6 +278,7 @@ export default function BarcodeScreen({ onClose }: BarcodeScreenProps = {}) {
     setIsOfflineMatch(false);
     setFuseSyncedAt(null);
     lastLookupCodeRef.current = null;
+    setLastLookupCode(null);
   };
 
   // Retry the last failed lookup without re-scanning (F-024)
@@ -642,9 +647,9 @@ export default function BarcodeScreen({ onClose }: BarcodeScreenProps = {}) {
           >
             <View style={{ flex: 1, gap: 2 }}>
               <Text style={[styles.errorText, { color: colors.destructive }]}>⚠ {scanError}</Text>
-              {lastLookupCodeRef.current ? (
+              {lastLookupCode ? (
                 <Text style={[styles.errorRetryHint, { color: colors.destructive }]}>
-                  Tap to retry · {lastLookupCodeRef.current}
+                  Tap to retry · {lastLookupCode}
                 </Text>
               ) : null}
             </View>
@@ -703,7 +708,7 @@ export default function BarcodeScreen({ onClose }: BarcodeScreenProps = {}) {
               rank={0}
               fontScale={textFontScale}
             />
-            {isOfflineMatch && (fuseSyncedAt == null || Date.now() - fuseSyncedAt > FUSE_SYNC_MAX_AGE_MS) ? (
+            {isOfflineMatch && (fuseSyncedAt == null || now - fuseSyncedAt > FUSE_SYNC_MAX_AGE_MS) ? (
               <View style={[styles.staleCacheNote, { backgroundColor: colors.warning + "15", borderColor: colors.warning + "44" }]}>
                 <Text style={[styles.staleCacheNoteText, { color: colors.warning }]}>
                   ⚠ {formatStaleCacheWarning(fuseSyncedAt)}
@@ -845,7 +850,7 @@ const styles = StyleSheet.create({
   },
   camera: { flex: 1, width: "100%", height: "100%" },
   viewfinderOverlay: {
-    ...StyleSheet.absoluteFillObject,
+    ...StyleSheet.absoluteFill,
     alignItems: "center",
     justifyContent: "center",
   },

@@ -159,3 +159,45 @@ mtime_ms = 1789318419454
 storage_uri = "gcs://replit-rams-assets-janeway/rams/assets/repl:5ac9cf29-1a7a-4ecc-8a0c-2a9545b23dd4/0079eb49-4105-4715-af9e-b54042fe4ad7/f1d5e025-1e50-4c92-9f2d-c3956e2b8b0a"
 storage_version_token = "1789318487809172"
 content_type = "text/markdown"
+
+[[outputs]]
+id = "bXYmiy6D9sKqAgKZR1BQx"
+uri = "file://exports/edit-part-save-flow.zip"
+type = "unspecified"
+title = "Edit Part Save Flow Skill"
+description = "Canonical Edit Part Save Flow skill packaged as a verified ZIP archive."
+logical_id = "0bffa5f5-ee97-4dd0-9f2f-931c593823c8"
+content_hash = "sha256:6c005bedad256797f88b44e1a761dcaa0006c1c574ffa597ae36f1b8d79b1952"
+size = 5073
+mtime_ms = 1790036072876
+storage_uri = "gcs://replit-rams-assets-janeway/rams/assets/repl:5ac9cf29-1a7a-4ecc-8a0c-2a9545b23dd4/0bffa5f5-ee97-4dd0-9f2f-931c593823c8/6986c955-954d-4b3e-8465-fc49fc750dd4"
+storage_version_token = "1790036076179068"
+content_type = "application/octet-stream"
+
+[[outputs]]
+id = "AAjTu3JhJYaBQepSKcpOM"
+uri = "file://.local/state/maintenance/lease-inventory-20261111T152858Z/report.txt"
+type = "text"
+title = "Validation lease reconciliation report"
+description = "Local dispositions and explicit limits for main and other task environments. No validation PASS or recovery is claimed."
+logical_id = "e3824e5f-188e-4448-be56-f9d0334d0830"
+content_hash = "sha256:c8096e799a5f1850c6b27a0e1eb127aea3f83b4db294ca98f126655af9339037"
+size = 4229
+mtime_ms = 1794410987199
+storage_uri = "gcs://replit-rams-assets-janeway/rams/assets/repl:5ac9cf29-1a7a-4ecc-8a0c-2a9545b23dd4/e3824e5f-188e-4448-be56-f9d0334d0830/091d5079-fa46-4349-bbc9-35e3915ff9b3"
+storage_version_token = "1794410998671150"
+content_type = "text/plain"
+
+[[outputs]]
+id = "YkOI7KIYDGqrePJtHJ1TJ"
+uri = "file://task-handoffs/task-2469-diff.zip"
+type = "unspecified"
+title = "Task 2469 diff (ZIP)"
+description = "ZIP containing task-2469.patch: the two test-file changes for Edit Part bin replacement and save-writer coverage."
+logical_id = "1823fc8b-67d8-4fca-b014-9a6877d088f3"
+content_hash = "sha256:d6ee3d54b74a38dd1f03656df3128e6246e03b92905f8e92ea618ac9e6e6312e"
+size = 2668
+mtime_ms = 1796354108835
+storage_uri = "gcs://replit-rams-assets-janeway/rams/assets/repl:5ac9cf29-1a7a-4ecc-8a0c-2a9545b23dd4/1823fc8b-67d8-4fca-b014-9a6877d088f3/6499f38a-9c60-4958-b778-2343f6accd38"
+storage_version_token = "1796354155080723"
+content_type = "application/octet-stream"

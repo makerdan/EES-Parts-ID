@@ -64,25 +64,40 @@ jest.mock("../src/lib/answerCache", () => ({
 
 const _origLogLevel = process.env.LOG_LEVEL;
 process.env.LOG_LEVEL = "silent";
+const _origReferenceGeminiTimeout = process.env.REFERENCE_GEMINI_TIMEOUT_MS;
+process.env.REFERENCE_GEMINI_TIMEOUT_MS = "50";
 
 afterAll(() => {
   if (_origLogLevel === undefined) delete process.env.LOG_LEVEL;
   else process.env.LOG_LEVEL = _origLogLevel;
+  if (_origReferenceGeminiTimeout === undefined) {
+    delete process.env.REFERENCE_GEMINI_TIMEOUT_MS;
+  } else {
+    process.env.REFERENCE_GEMINI_TIMEOUT_MS = _origReferenceGeminiTimeout;
+  }
 });
 
 import supertest from "supertest";
+import * as http from "node:http";
 import app from "../src/app";
 import { db } from "@workspace/db";
 import { quickLookupCacheTable } from "@workspace/db";
 import { referenceLogTable } from "@workspace/db";
 import { usersTable } from "@workspace/db";
-import { eq, inArray, sql } from "drizzle-orm";
-import { workerQualifiedUserId } from "./helpers/testDb";
+import { eq, ilike, inArray, or, sql } from "drizzle-orm";
+import {
+  cleanupTestUser,
+  trackTestUser,
+  workerQualifiedUserId,
+} from "./helpers/testDb";
 import { setTestEnv } from "./helpers/testEnv";
+import { referenceAdminTestUserIdForWorker } from "../src/lib/adminTestUserCleanup";
 
 const TEST_LABEL = workerQualifiedUserId("JEST-REF-TEST-LABEL");
 const ASK_LOG_QUESTION = workerQualifiedUserId("JEST-REF-ASK-LOG-QUESTION");
-const ASK_LOG_SECOND_QUESTION = workerQualifiedUserId("JEST-REF-ASK-LOG-SECOND-QUESTION");
+const ASK_LOG_PAGINATION_NAMESPACE = workerQualifiedUserId(
+  "JEST-REF-ASK-LOG-PAGINATION",
+);
 const MALFORMED_ASK_LOG_QUESTION = workerQualifiedUserId("JEST-REF-MALFORMED-QUESTION");
 const SEARCH_BENCHMARK_PREFIX = workerQualifiedUserId("JEST-REF-SEARCH-BENCHMARK");
 const SEARCH_BENCHMARK_QUESTION_TERM = "JEST-QUESTION-TARGET";
@@ -93,7 +108,7 @@ const UNKNOWN_USER = workerQualifiedUserId("jest-reference-ask-log-unknown-user"
 const NON_ADMIN_ASK_LOG_USER = workerQualifiedUserId(
   "jest-reference-ask-log-nonadmin",
 );
-const REFERENCE_ADMIN_USER = workerQualifiedUserId("jest-reference-admin");
+const REFERENCE_ADMIN_USER = referenceAdminTestUserIdForWorker();
 let restoreTestEnv: (() => void) | undefined;
 
 const ADMIN_ONLY_REFERENCE_ENDPOINTS = [
@@ -144,6 +159,10 @@ async function cleanupTestLabel() {
 }
 
 beforeAll(async () => {
+  // The auth middleware creates this row as a side effect of the first
+  // authenticated request. Track it before that request so teardown removes
+  // only this invocation's identity and restores any pre-existing row.
+  await trackTestUser(REFERENCE_ADMIN_USER);
   restoreTestEnv = setTestEnv({
     ADMIN_CLERK_USER_ID: REFERENCE_ADMIN_USER,
     TEST_DEFAULT_AUTH_USER: REFERENCE_ADMIN_USER,
@@ -167,6 +186,7 @@ beforeAll(async () => {
 afterAll(async () => {
   restoreTestEnv?.();
   await cleanupTestLabel();
+  await cleanupTestUser(REFERENCE_ADMIN_USER);
   await db
     .delete(usersTable)
     .where(eq(usersTable.clerkUserId, NON_ADMIN_ASK_LOG_USER));
@@ -188,6 +208,19 @@ describe("POST /api/reference/ask", () => {
       .send({})
       .expect(400);
     expect(res.body).toHaveProperty("error");
+  });
+
+  it.each([
+    ["a number", 42],
+    ["an object", { text: "what is THWN-2?" }],
+  ])("returns 400 when question is %s", async (_description, question) => {
+    const res = await supertest(app)
+      .post("/api/reference/ask?stream=false")
+      .send({ question })
+      .expect(400);
+
+    expect(res.body).toHaveProperty("error");
+    expect(mockGenerateContent).not.toHaveBeenCalled();
   });
 
   it("error before headers: returns 500 JSON, never starts a stream", async () => {
@@ -260,6 +293,115 @@ describe("POST /api/reference/ask", () => {
     expect(res.headers["content-type"]).toMatch(/application\/json/);
     expect(res.body).toEqual({ answer: "Answer text." });
   });
+
+  it(
+    "returns a bounded 504 and aborts a provider call that never settles",
+    async () => {
+      let providerSignal: AbortSignal | undefined;
+      let settleProvider: ((value: { text: string }) => void) | undefined;
+      mockGenerateContent.mockImplementationOnce(
+        (request: { config: { abortSignal: AbortSignal } }) => {
+          providerSignal = request.config.abortSignal;
+          return new Promise<{ text: string }>((resolve) => {
+            settleProvider = resolve;
+          });
+        },
+      );
+
+      const response = await supertest(app)
+        .post("/api/reference/ask?stream=false")
+        .send({ question: "what is THWN-2?" })
+        .expect(504);
+
+      expect(response.body).toHaveProperty("error");
+      expect(providerSignal?.aborted).toBe(true);
+
+      // A transport that ignores abort may settle later. Its answer must not
+      // write to the cache after the request has already timed out.
+      settleProvider?.({ text: "late answer" });
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(mockSetCachedAnswer).not.toHaveBeenCalled();
+    },
+    10_000,
+  );
+
+  it(
+    "aborts a stalled SSE provider when the client disconnects and ignores late completion",
+    async () => {
+      let providerSignal: AbortSignal | undefined;
+      let settleProvider: ((value: { text: string }) => void) | undefined;
+      let markProviderStarted!: () => void;
+      const providerStarted = new Promise<void>((resolve) => {
+        markProviderStarted = resolve;
+      });
+      mockGenerateContent.mockImplementationOnce(
+        (request: { config: { abortSignal: AbortSignal } }) => {
+          providerSignal = request.config.abortSignal;
+          markProviderStarted();
+          return new Promise<{ text: string }>((resolve) => {
+            settleProvider = resolve;
+          });
+        },
+      );
+
+      const server = app.listen(0, "127.0.0.1");
+      try {
+        await new Promise<void>((resolve, reject) => {
+          server.once("listening", resolve);
+          server.once("error", reject);
+        });
+        const address = server.address();
+        if (!address || typeof address === "string") {
+          throw new Error("Could not determine test server port");
+        }
+
+        const clientRequest = http.request({
+          host: "127.0.0.1",
+          port: address.port,
+          path: "/api/reference/ask",
+          method: "POST",
+          headers: { "content-type": "application/json" },
+        });
+        clientRequest.on("error", () => {
+          // Destroying the client request is the disconnect being tested.
+        });
+        clientRequest.end(JSON.stringify({ question: "what is THWN-2?" }));
+        await providerStarted;
+
+        clientRequest.destroy();
+        await new Promise<void>((resolve, reject) => {
+          const timer = setTimeout(
+            () => reject(new Error("Provider signal was not aborted after disconnect")),
+            2_000,
+          );
+          if (providerSignal?.aborted) {
+            clearTimeout(timer);
+            resolve();
+            return;
+          }
+          providerSignal?.addEventListener(
+            "abort",
+            () => {
+              clearTimeout(timer);
+              resolve();
+            },
+            { once: true },
+          );
+        });
+
+        settleProvider?.({ text: "late answer" });
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        expect(mockSetCachedAnswer).not.toHaveBeenCalled();
+      } finally {
+        if (server.listening) {
+          await new Promise<void>((resolve, reject) => {
+            server.close((error) => (error ? reject(error) : resolve()));
+          });
+        }
+      }
+    },
+    10_000,
+  );
 });
 
 // ── Admin-only knowledge scoping (POST /api/reference/ask) ─────────────────────
@@ -341,16 +483,11 @@ describe("GET /api/reference/ask-log", () => {
           answer: "Jest reference answer",
           matchedItemCount: 1,
         },
-        {
-          question: ASK_LOG_SECOND_QUESTION,
-          answer: "Second Jest reference answer",
-          matchedItemCount: 2,
-        },
       ]);
   });
 
   afterAll(async () => {
-    for (const question of [ASK_LOG_QUESTION, ASK_LOG_SECOND_QUESTION, MALFORMED_ASK_LOG_QUESTION]) {
+    for (const question of [ASK_LOG_QUESTION, MALFORMED_ASK_LOG_QUESTION]) {
       await db.delete(referenceLogTable).where(eq(referenceLogTable.question, question));
     }
     await db
@@ -412,33 +549,138 @@ describe("GET /api/reference/ask-log", () => {
   });
 
   it("searches on the server and paginates beyond the default latest window", async () => {
-    const searchRes = await supertest(app)
-      .get(`/api/reference/ask-log?search=${encodeURIComponent("SECOND-QUESTION")}&limit=1&page=1`)
-      .set("Authorization", `Bearer ${REFERENCE_ADMIN_USER}`)
-      .expect(200);
+    const singletonQuestion = `${ASK_LOG_PAGINATION_NAMESPACE}-SECOND-QUESTION`;
+    const secondPageQuestion = `${ASK_LOG_PAGINATION_NAMESPACE}-PAGE-02`;
+    const thirdPageQuestion = `${ASK_LOG_PAGINATION_NAMESPACE}-PAGE-03`;
+    const unrelatedQuestion = "Retained unrelated SECOND-QUESTION history";
+    const fixtureRows = [
+      {
+        question: singletonQuestion,
+        answer: `${ASK_LOG_PAGINATION_NAMESPACE} singleton answer`,
+        matchedItemCount: 1,
+      },
+      {
+        question: secondPageQuestion,
+        answer: `${ASK_LOG_PAGINATION_NAMESPACE} second page answer`,
+        matchedItemCount: 2,
+      },
+      {
+        question: thirdPageQuestion,
+        answer: `${ASK_LOG_PAGINATION_NAMESPACE} third page answer`,
+        matchedItemCount: 3,
+      },
+      {
+        question: unrelatedQuestion,
+        answer: "Separately owned contamination fixture",
+        matchedItemCount: 4,
+      },
+    ].map((row) => ({
+      ...row,
+      // Equal timestamps make the route's id tie-breaker determine page order.
+      createdAt: new Date("2025-01-01T00:00:00.000Z"),
+    }));
+    let ownedFixtureIds: number[] = [];
 
-    expect(searchRes.body).toEqual({
-      rows: [
+    try {
+      const insertedRows = await db
+        .insert(referenceLogTable)
+        .values(fixtureRows)
+        .returning({
+          id: referenceLogTable.id,
+          question: referenceLogTable.question,
+        });
+      ownedFixtureIds = insertedRows.map((row) => row.id);
+      expect(insertedRows).toHaveLength(fixtureRows.length);
+
+      const fixtureIdByQuestion = new Map(
+        insertedRows.map((row) => [row.question, row.id]),
+      );
+      const singletonId = fixtureIdByQuestion.get(singletonQuestion);
+      const unrelatedId = fixtureIdByQuestion.get(unrelatedQuestion);
+      const expectedPageIds = [
+        fixtureIdByQuestion.get(singletonQuestion),
+        fixtureIdByQuestion.get(secondPageQuestion),
+        fixtureIdByQuestion.get(thirdPageQuestion),
+      ];
+      expect(singletonId).toBeDefined();
+      expect(unrelatedId).toBeDefined();
+      expect(expectedPageIds.every((id) => id !== undefined)).toBe(true);
+      const orderedPageIds = expectedPageIds
+        .filter((id): id is number => id !== undefined)
+        .sort((left, right) => right - left);
+
+      const searchRes = await supertest(app)
+        .get(
+          `/api/reference/ask-log?search=${encodeURIComponent(singletonQuestion)}&limit=1&page=1`,
+        )
+        .set("Authorization", `Bearer ${REFERENCE_ADMIN_USER}`)
+        .expect(200);
+
+      expect(searchRes.body).toEqual(
         expect.objectContaining({
-          question: ASK_LOG_SECOND_QUESTION,
-          answer: "Second Jest reference answer",
+          rows: [
+            expect.objectContaining({
+              id: singletonId,
+              question: singletonQuestion,
+              answer: `${ASK_LOG_PAGINATION_NAMESPACE} singleton answer`,
+            }),
+          ],
+          page: 1,
+          limit: 1,
+          total: 1,
+          hasMore: false,
         }),
-      ],
-      page: 1,
-      limit: 1,
-      total: 1,
-      hasMore: false,
-    });
+      );
 
-    const pageRes = await supertest(app)
-      .get("/api/reference/ask-log?limit=1&page=2")
-      .set("Authorization", `Bearer ${REFERENCE_ADMIN_USER}`)
-      .expect(200);
+      for (const [index, expectedId] of orderedPageIds.entries()) {
+        const page = index + 1;
+        const pageRes = await supertest(app)
+          .get(
+            `/api/reference/ask-log?search=${encodeURIComponent(ASK_LOG_PAGINATION_NAMESPACE)}&limit=1&page=${page}`,
+          )
+          .set("Authorization", `Bearer ${REFERENCE_ADMIN_USER}`)
+          .expect(200);
 
-    expect(pageRes.body.page).toBe(2);
-    expect(pageRes.body.limit).toBe(1);
-    expect(pageRes.body.rows).toHaveLength(1);
-    expect(pageRes.body.total).toBeGreaterThanOrEqual(2);
+        expect(pageRes.body).toEqual(
+          expect.objectContaining({
+            rows: [expect.objectContaining({ id: expectedId })],
+            page,
+            limit: 1,
+            total: orderedPageIds.length,
+            hasMore: page < orderedPageIds.length,
+          }),
+        );
+      }
+
+      const exhaustedPage = await supertest(app)
+        .get(
+          `/api/reference/ask-log?search=${encodeURIComponent(ASK_LOG_PAGINATION_NAMESPACE)}&limit=1&page=${orderedPageIds.length + 1}`,
+        )
+        .set("Authorization", `Bearer ${REFERENCE_ADMIN_USER}`)
+        .expect(200);
+      expect(exhaustedPage.body).toEqual(
+        expect.objectContaining({
+          rows: [],
+          page: orderedPageIds.length + 1,
+          limit: 1,
+          total: orderedPageIds.length,
+          hasMore: false,
+        }),
+      );
+
+      const [unrelatedFixture] = await db
+        .select({ id: referenceLogTable.id })
+        .from(referenceLogTable)
+        .where(eq(referenceLogTable.id, unrelatedId!))
+        .limit(1);
+      expect(unrelatedFixture?.id).toBe(unrelatedId);
+    } finally {
+      if (ownedFixtureIds.length > 0) {
+        await db
+          .delete(referenceLogTable)
+          .where(inArray(referenceLogTable.id, ownedFixtureIds));
+      }
+    }
   });
 
   it("keeps question and answer searches responsive across representative retained history", async () => {
@@ -453,6 +695,16 @@ describe("GET /api/reference/ask-log", () => {
           : `${SEARCH_BENCHMARK_PREFIX}-${index} answer`,
       matchedItemCount: index % 4,
     }));
+
+    // A crashed run can leave rows behind for this process/worker identity.
+    // Remove only this benchmark's namespace before seeding so stale rows
+    // cannot change selectivity estimates or the route response totals.
+    await db.delete(referenceLogTable).where(
+      or(
+        ilike(referenceLogTable.question, `${SEARCH_BENCHMARK_PREFIX}-%`),
+        ilike(referenceLogTable.answer, `${SEARCH_BENCHMARK_PREFIX}-%`),
+      ),
+    );
     const insertedRows = await db.insert(referenceLogTable).values(benchmarkRows).returning({ id: referenceLogTable.id });
 
     try {
@@ -479,27 +731,38 @@ describe("GET /api/reference/ask-log", () => {
       expect(questionElapsed).toBeLessThan(SEARCH_LATENCY_TARGET_MS);
       expect(answerElapsed).toBeLessThan(SEARCH_LATENCY_TARGET_MS);
 
-      const explainResult = await db.transaction(async (tx) => {
+      const explainResults = await db.transaction(async (tx) => {
         // A small test database may prefer a sequential scan on cost alone.
-        // Force the planner to consider the indexes so this check verifies
-        // that both trigram indexes remain available for the route predicate.
+        // Force the planner to use an index for each branch independently.
+        // Checking the branches separately avoids a BitmapOr plan choosing
+        // only one index based on unrelated table statistics.
         await tx.execute(sql`SET LOCAL enable_seqscan = off`);
-        return tx.execute(sql`
+        const questionPlan = await tx.execute(sql`
           EXPLAIN (FORMAT TEXT)
           SELECT ${referenceLogTable.id}
           FROM ${referenceLogTable}
           WHERE ${referenceLogTable.question} ILIKE ${`%${SEARCH_BENCHMARK_QUESTION_TERM}%`}
-             OR ${referenceLogTable.answer} ILIKE ${`%${SEARCH_BENCHMARK_ANSWER_TERM}%`}
         `);
+        const answerPlan = await tx.execute(sql`
+          EXPLAIN (FORMAT TEXT)
+          SELECT ${referenceLogTable.id}
+          FROM ${referenceLogTable}
+          WHERE ${referenceLogTable.answer} ILIKE ${`%${SEARCH_BENCHMARK_ANSWER_TERM}%`}
+        `);
+        return { questionPlan, answerPlan };
       });
-      const planText = explainResult.rows
+
+      const questionPlanText = explainResults.questionPlan.rows
+        .map((row) => String((row as Record<string, unknown>)["QUERY PLAN"] ?? ""))
+        .join("\n");
+      const answerPlanText = explainResults.answerPlan.rows
         .map((row) => String((row as Record<string, unknown>)["QUERY PLAN"] ?? ""))
         .join("\n");
 
-      expect(planText).toMatch(
+      expect(questionPlanText).toMatch(
         /(?:Bitmap Index Scan on|Index Scan using)\s+reference_log_question_trgm_idx\b/,
       );
-      expect(planText).toMatch(
+      expect(answerPlanText).toMatch(
         /(?:Bitmap Index Scan on|Index Scan using)\s+reference_log_answer_trgm_idx\b/,
       );
     } finally {
@@ -669,12 +932,41 @@ describe("GET /api/reference/quick-lookups/:label", () => {
 // ── POST /api/reference/quick-lookups/:label ──────────────────────────────────
 
 describe("POST /api/reference/quick-lookups/:label", () => {
+  it("returns 400 for a missing body without calling AI or writing the cache", async () => {
+    await cleanupTestLabel();
+
+    const response = await supertest(app)
+      .post(`/api/reference/quick-lookups/${TEST_LABEL}`)
+      .expect(400);
+
+    expect(response.body).toHaveProperty("error");
+    expect(mockGenerateContent).not.toHaveBeenCalled();
+    const rows = await db
+      .select()
+      .from(quickLookupCacheTable)
+      .where(eq(quickLookupCacheTable.label, TEST_LABEL));
+    expect(rows).toHaveLength(0);
+  });
+
   it("returns 400 when question is missing", async () => {
     const res = await supertest(app)
       .post(`/api/reference/quick-lookups/${TEST_LABEL}`)
       .send({})
       .expect(400);
     expect(res.body).toHaveProperty("error");
+  });
+
+  it.each([
+    ["a number", 42],
+    ["an object", { text: "What is this?" }],
+  ])("returns 400 when question is %s", async (_description, question) => {
+    const res = await supertest(app)
+      .post(`/api/reference/quick-lookups/${TEST_LABEL}`)
+      .send({ question })
+      .expect(400);
+
+    expect(res.body).toHaveProperty("error");
+    expect(mockGenerateContent).not.toHaveBeenCalled();
   });
 
   it("calls AI, returns answer, and writes to DB cache", async () => {

@@ -30,7 +30,7 @@ import * as Crypto from "expo-crypto";
 import * as DocumentPicker from "expo-document-picker";
 import * as FileSystem from "expo-file-system/legacy";
 import { activateKeepAwake, deactivateKeepAwake } from "expo-keep-awake";
-import { useNavigation, useRouter } from "expo-router";
+import { usePreventRemove, useRouter } from "expo-router";
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   ActivityIndicator,
@@ -47,26 +47,31 @@ import { z } from "zod";
 
 import { KeyboardDoneInput } from "@/components/KeyboardDoneInput";
 import { useColors } from "@/hooks/useColors";
+import { useCommittedCallback } from "@/hooks/useCommittedCallback";
 import { shouldUseFallback } from "@/utils/aiFallbackHeaders";
 import { API_BASE } from "@/utils/apiBase";
+import { DEFAULT_FETCH_TIMEOUT_MS, expireAppSession, fetchWithAuth } from "@/utils/appAuth";
 import { invalidateListCache } from "@/utils/editItemCache";
 import {
   clearPdfPickLogs,
   formatPdfPickLogs,
   getPdfPickLogs,
+  getPdfPickLogVersion,
   logPdfPick,
   subscribePdfPickLogs,
 } from "@/utils/pdfPickLogger";
 import { readPdfAsBytes, toFriendlyReadError } from "@/utils/readPdfAsBase64";
-import { getOrSplitChunks, PAGES_PER_CHUNK, splitPdfIntoChunks } from "@/utils/splitPdfIntoChunks";
+import { countPdfChunks, createPdfChunk, iteratePdfChunks, PAGES_PER_CHUNK } from "@/utils/splitPdfIntoChunks";
 
 const POLL_MS = 2500;
+const MAX_STATUS_FAILURES = 3;
 
 /** AsyncStorage key for persisting the active job ID across tab navigation. */
 const ACTIVE_JOB_KEY = "parts_id_catalog_active_job_v1";
 const ACTIVE_UPLOAD_KEY = "parts_id_catalog_upload_session_v1";
 const DURABLE_PART_SIZE = 5 * 1024 * 1024;
 
+const UPLOAD_TIMEOUT_MS = 120_000;
 /** Files above this threshold are split into chunks before uploading. */
 const CHUNK_SIZE_THRESHOLD = 20 * 1024 * 1024; // 20 MB
 
@@ -83,7 +88,7 @@ type AiRawLogEntries = Array<AiRawLogEntry>;
 
 type JobStatus = {
   jobId: string;
-  status: "pending" | "processing" | "done" | "failed" | "cancelled";
+  status: "pending" | "processing" | "done" | "done_with_errors" | "failed" | "cancelled";
   totalPages: number | null;
   processedPages: number;
   matchedParts: number;
@@ -97,7 +102,7 @@ type JobStatus = {
 const AiRawLogEntrySchema = z.object({ page: z.number(), text: z.string(), chunkJobId: z.string() });
 const JobStatusSchema = z.object({
   jobId: z.string(),
-  status: z.enum(["pending", "processing", "done", "failed", "cancelled"]),
+  status: z.enum(["pending", "processing", "done", "done_with_errors", "failed", "cancelled"]),
   totalPages: z.number().nullable(),
   processedPages: z.number(),
   matchedParts: z.number(),
@@ -131,17 +136,6 @@ type DurableUploadManifest = {
  * "Paused" card reappears if the user navigates away and back while paused.
  * Cleared when the upload starts fresh, completes, is cancelled, or resumes.
  */
-type PausedUploadCache = {
-  failedChunkInfo: FailedChunkInfo;
-  chunks: Awaited<ReturnType<typeof splitPdfIntoChunks>> | null;
-  /** Raw PDF bytes — needed so Resume can restart from chunk 0 if required. */
-  pdfBytes: Uint8Array | null;
-  /** Vendor string — required by the API for the first chunk's parent-job creation. */
-  vendor: string;
-  /** Display name of the picked file — restored so the filename label reappears. */
-  filename: string | null;
-};
-let _pausedUploadCache: PausedUploadCache | null = null;
 let _mountCount = 0;
 
 interface Props {
@@ -157,9 +151,10 @@ function bytesToBase64(bytes: Uint8Array): string {
 
 export function CatalogPdfUpload({ adminToken, onSessionExpired }: Props) {
   "use no memo";
+  const isMountedRef = useRef(true);
   const colors = useColors();
   const router = useRouter();
-  const navigation = useNavigation();
+  const [leaveConfirmed, setLeaveConfirmed] = useState(false);
 
   const [vendor, setVendor] = useState("");
   const [filename, setFilename] = useState<string | null>(null);
@@ -168,8 +163,11 @@ export function CatalogPdfUpload({ adminToken, onSessionExpired }: Props) {
   const [loading, setLoading] = useState(false);
   const [chunkLabel, setChunkLabel] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const createNativeTempUri = useCommittedCallback(() =>
+    `${FileSystem.cacheDirectory}upload-${Date.now()}-${Math.random().toString(36).slice(2)}.json`);
   const [showRetryBtn, setShowRetryBtn] = useState(false);
   const [jobStatus, setJobStatus] = useState<JobStatus | null>(null);
+  const [statusPollError, setStatusPollError] = useState(false);
 
   const [retryCountdown, setRetryCountdown] = useState<number | null>(null);
   const [chunksCompleted, setChunksCompleted] = useState(0);
@@ -197,13 +195,16 @@ export function CatalogPdfUpload({ adminToken, onSessionExpired }: Props) {
   const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   // Holds the active background upload task so Cancel can call cancelAsync().
   const uploadTaskRef = useRef<FileSystem.UploadTask | null>(null);
+  const uploadDeadlineRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   // Holds the active XHR on web so Cancel can call xhr.abort().
   const webXhrRef = useRef<XMLHttpRequest | null>(null);
-  // Stores the split chunks so server-side failures can be retried without re-picking the file.
-  const chunksRef = useRef<Awaited<ReturnType<typeof splitPdfIntoChunks>> | null>(null);
   const [hasStoredChunks, setHasStoredChunks] = useState(false);
   const adminTokenRef = useRef(adminToken);
-  useEffect(() => { adminTokenRef.current = adminToken; }, [adminToken]);
+  const expiredRef = useRef(false);
+  useEffect(() => {
+    adminTokenRef.current = adminToken;
+    if (adminToken) expiredRef.current = false;
+  }, [adminToken]);
 
   const queryClient = useQueryClient();
   const queryClientRef = useRef(queryClient);
@@ -215,9 +216,9 @@ export function CatalogPdfUpload({ adminToken, onSessionExpired }: Props) {
   // Stable ref to handleStart so the poe_chain_exhausted useEffect can call it
   // without capturing a stale closure.
   const handleStartRef = useRef<(attempt?: number) => void>(() => {});
-  const [, setLogVersion] = useState(0);
-  const copyScaleAnim = useRef(new Animated.Value(1)).current;
-  const aiRawCopyScaleAnim = useRef(new Animated.Value(1)).current;
+  React.useSyncExternalStore(subscribePdfPickLogs, getPdfPickLogVersion, getPdfPickLogVersion);
+  const [copyScaleAnim] = useState(() => new Animated.Value(1));
+  const [aiRawCopyScaleAnim] = useState(() => new Animated.Value(1));
 
   const [aiRawLog, setAiRawLog] = useState<AiRawLogEntries>([]);
   const [diagTab, setDiagTab] = useState<"pick" | "ai">("pick");
@@ -297,10 +298,7 @@ export function CatalogPdfUpload({ adminToken, onSessionExpired }: Props) {
     return () => { deactivateKeepAwake("catalog-upload"); };
   }, [loading]);
 
-  useEffect(() => {
-    if (!loading) return;
-    const unsubscribe = navigation.addListener("beforeRemove", (e) => {
-      e.preventDefault();
+  usePreventRemove(loading && !leaveConfirmed, ({ repeat }) => {
       Alert.alert(
         "Upload in progress",
         "Are you sure you want to leave? The upload will be cancelled.",
@@ -309,13 +307,19 @@ export function CatalogPdfUpload({ adminToken, onSessionExpired }: Props) {
           {
             text: "Leave",
             style: "destructive",
-            onPress: () => navigation.dispatch(e.data.action),
+            onPress: () => {
+              setLeaveConfirmed(true);
+              repeat();
+            },
           },
         ]
       );
-    });
-    return unsubscribe;
-  }, [loading, navigation]);
+  });
+  const [previousLoading, setPreviousLoading] = useState(loading);
+  if (previousLoading !== loading) {
+    setPreviousLoading(loading);
+    if (!loading) setLeaveConfirmed(false);
+  }
 
   useEffect(() => {
     if (Platform.OS !== "web") return;
@@ -336,14 +340,42 @@ export function CatalogPdfUpload({ adminToken, onSessionExpired }: Props) {
 
   // Tracks how many times each chunk (by index) has been retried via handleRetryServerChunk.
   const chunkRetryCountsRef = useRef<Map<number, number>>(new Map());
+  const [chunkRetryCounts, setChunkRetryCounts] = useState<ReadonlyMap<number, number>>(() => new Map());
 
   const [cancellingJob, setCancellingJob] = useState(false);
   const durableSessionRef = useRef<DurableUploadManifest | null>(null);
+  const [hasDurableSession, setHasDurableSession] = useState(false);
 
   const stopPolling = useCallback(() => {
     if (pollRef.current) { pollRef.current.abort(); pollRef.current = null; }
     pollGenRef.current += 1;
   }, []);
+
+  const expireSession = useCallback((reportToAuth = true) => {
+    if (expiredRef.current) return;
+    expiredRef.current = true;
+    stopPolling();
+    if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
+    retryTimerRef.current = null;
+    webXhrRef.current?.abort();
+    void uploadTaskRef.current?.cancelAsync();
+    setLoading(false);
+    setCancellingJob(false);
+    setReadingFile(false);
+    setChunkLabel(null);
+    setRetryCountdown(null);
+    // Keep ACTIVE_UPLOAD_KEY and the in-memory manifest: the admin can sign
+    // back in and select the same PDF to resume its already-uploaded parts.
+    setError("Session expired. Sign in again to resume this upload.");
+    if (reportToAuth) expireAppSession();
+    onSessionExpired();
+  }, [onSessionExpired, stopPolling]);
+
+  useEffect(() => {
+    if (!adminToken && expiredRef.current === false && (loading || cancellingJob)) {
+      expireSession(false);
+    }
+  }, [adminToken, loading, cancellingJob, expireSession]);
 
   useEffect(() => () => stopPolling(), [stopPolling]);
 
@@ -359,22 +391,22 @@ export function CatalogPdfUpload({ adminToken, onSessionExpired }: Props) {
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  useEffect(() => {
-    // If entries already exist (from sessionStorage restore or from a lifecycle
-    // effect that fired before this subscription was registered), force a
-    // re-render now so the panel appears without waiting for the next log event.
-    if (getPdfPickLogs().length > 0) {
-      setLogVersion(v => v + 1);
+  const terminalStatus = jobStatus?.status;
+  const [previousTerminalStatus, setPreviousTerminalStatus] = useState(terminalStatus);
+  if (previousTerminalStatus !== terminalStatus) {
+    setPreviousTerminalStatus(terminalStatus);
+    if (terminalStatus === "done" || terminalStatus === "done_with_errors" || terminalStatus === "cancelled") {
+      setHasStoredChunks(false);
+      setPdfBytes(null);
     }
-    return subscribePdfPickLogs(() => setLogVersion(v => v + 1));
-  }, []);
-
+  }
   useEffect(() => {
     return () => {
       if (uploadTaskRef.current) {
         void uploadTaskRef.current.cancelAsync();
         uploadTaskRef.current = null;
       }
+      if (uploadDeadlineRef.current) clearTimeout(uploadDeadlineRef.current);
       if (webXhrRef.current) {
         webXhrRef.current.abort();
         webXhrRef.current = null;
@@ -391,13 +423,10 @@ export function CatalogPdfUpload({ adminToken, onSessionExpired }: Props) {
   // Also clear the persisted jobId from AsyncStorage for all terminal states.
   useEffect(() => {
     const status = jobStatus?.status;
-    if (status === "done" || status === "cancelled" || status === "failed") {
+    if (status === "done" || status === "done_with_errors" || status === "cancelled" || status === "failed") {
       void AsyncStorage.removeItem(ACTIVE_JOB_KEY).catch(() => {});
     }
-    if (status === "done" || status === "cancelled") {
-      chunksRef.current = null;
-      setHasStoredChunks(false);
-      setPdfBytes(null);
+    if (status === "done" || status === "done_with_errors" || status === "cancelled") {
       withFallbackRef.current = false;
       poeExhaustedAlertShownRef.current = false;
     }
@@ -433,33 +462,39 @@ export function CatalogPdfUpload({ adminToken, onSessionExpired }: Props) {
 
   const startPolling = useCallback((jobId: string) => {
     stopPolling();
+    setStatusPollError(false);
     const gen = ++pollGenRef.current;
     const controller = new AbortController();
     pollRef.current = controller;
 
     const run = async () => {
+      let consecutiveFailures = 0;
       while (!controller.signal.aborted) {
         if (!isMountedRef.current) return;
         const token = adminTokenRef.current;
         if (!token) return;
 
+        let validStatus = false;
         try {
-          const r = await fetch(`${API_BASE}/admin/catalog-pdf/${jobId}/status`, {
+          const r = await fetchWithAuth(`${API_BASE}/admin/catalog-pdf/${jobId}/status`, {
             headers: { Authorization: `Bearer ${token}` },
             signal: controller.signal,
-          });
+          }, DEFAULT_FETCH_TIMEOUT_MS);
 
-          if (pollGenRef.current !== gen) return;
+          if (controller.signal.aborted || pollGenRef.current !== gen) return;
 
-          if (r.status === 401) { onSessionExpired(); return; }
+          if (r.status === 401) { expireSession(false); return; }
 
           if (r.ok) {
             const raw = await r.json();
-            if (pollGenRef.current !== gen) return;
+            if (controller.signal.aborted || pollGenRef.current !== gen) return;
             const parsed = JobStatusSchema.safeParse(raw);
-            if (!parsed.success) {
-              console.warn("[CatalogPdfUpload] Unexpected job-status shape:", parsed.error.message);
+            if (!parsed.success || parsed.data.jobId !== jobId) {
+              console.warn("[CatalogPdfUpload] Unexpected job-status response");
             } else {
+              validStatus = true;
+              consecutiveFailures = 0;
+              setStatusPollError(false);
               const data = parsed.data;
               setJobStatus(data);
               if (data.aiRawLog && data.aiRawLog.length > 0) {
@@ -469,8 +504,13 @@ export function CatalogPdfUpload({ adminToken, onSessionExpired }: Props) {
                   setAiRawLog(prev => [...prev, ...newEntries].sort((a, b) => a.page - b.page));
                 }
               }
-              if (data.status === "done" || data.status === "failed" || data.status === "cancelled") {
-                if (data.status === "done") {
+              if (
+                data.status === "done" ||
+                data.status === "done_with_errors" ||
+                data.status === "failed" ||
+                data.status === "cancelled"
+              ) {
+                if (data.status === "done" || data.status === "done_with_errors") {
                   const qc = queryClientRef.current;
                   void invalidateListCache({ queryClient: qc });
                   void qc.invalidateQueries({ queryKey: ["searchInventory"] });
@@ -481,21 +521,30 @@ export function CatalogPdfUpload({ adminToken, onSessionExpired }: Props) {
           }
         } catch {
           if (controller.signal.aborted || pollGenRef.current !== gen) return;
-          /* network blip — fall through to wait */
+        }
+        if (!validStatus) consecutiveFailures++;
+        if (consecutiveFailures >= MAX_STATUS_FAILURES) {
+          if (controller.signal.aborted || pollGenRef.current !== gen) return;
+          setStatusPollError(true);
+          stopPolling();
+          return;
         }
 
         /* Wait POLL_MS before next request; abort-aware so cleanup is immediate. */
         await new Promise<void>(resolve => {
-          const t = setTimeout(resolve, POLL_MS);
-          controller.signal.addEventListener("abort", () => { clearTimeout(t); resolve(); }, { once: true });
+          const onAbort = () => { clearTimeout(t); resolve(); };
+          const t = setTimeout(() => {
+            controller.signal.removeEventListener("abort", onAbort);
+            resolve();
+          }, POLL_MS);
+          controller.signal.addEventListener("abort", onAbort, { once: true });
         });
       }
     };
 
     void run();
-  }, [stopPolling, onSessionExpired]);
+  }, [stopPolling, expireSession]);
 
-  const isMountedRef = useRef(true);
   useEffect(() => {
     isMountedRef.current = true;
     return () => { isMountedRef.current = false; };
@@ -527,20 +576,24 @@ export function CatalogPdfUpload({ adminToken, onSessionExpired }: Props) {
         const manifest = JSON.parse(stored) as DurableUploadManifest;
         if (!manifest.sessionId || !manifest.totalBytes || !manifest.partSize) return;
         durableSessionRef.current = manifest;
+        setHasDurableSession(true);
         setFilename(current => current ?? manifest.filename);
         setVendor(current => current || manifest.vendor);
         const token = adminTokenRef.current;
         if (!token) return;
-        const response = await fetch(`${API_BASE}/admin/catalog-pdf/upload-sessions/${manifest.sessionId}`, {
+        const response = await fetchWithAuth(`${API_BASE}/admin/catalog-pdf/upload-sessions/${manifest.sessionId}`, {
           headers: { Authorization: `Bearer ${token}` },
-        });
-        if (!response.ok) return;
+        }, DEFAULT_FETCH_TIMEOUT_MS);
+        if (!isMountedRef.current || expiredRef.current || adminTokenRef.current !== token || durableSessionRef.current !== manifest) return;
+        if (response.status === 401) { expireSession(false); return; }
+        if (!response.ok) throw new Error(`Could not check resumable upload (HTTP ${response.status}). Your upload is saved locally.`);
         const status = await response.json() as {
           status: string;
           processingJobId?: string | null;
           uploadedParts?: number;
           partCount?: number;
         };
+        if (!isMountedRef.current || expiredRef.current || adminTokenRef.current !== token) return;
         if (status.status === "completed" && status.processingJobId) {
           await AsyncStorage.setItem(ACTIVE_JOB_KEY, status.processingJobId);
           setJobStatus({
@@ -557,23 +610,26 @@ export function CatalogPdfUpload({ adminToken, onSessionExpired }: Props) {
           setChunksTotal(status.partCount ?? manifest.partCount);
           setChunksCompleted(status.uploadedParts ?? 0);
         }
-      } catch {
-        // A stale local manifest is harmless; selecting a file will create a new one.
+      } catch (err) {
+        if (isMountedRef.current && !expiredRef.current) {
+          const detail = err instanceof Error ? err.message : "Could not check resumable upload.";
+          setError(`${detail} Your upload is saved locally.`);
+        }
       }
     }).catch(() => { /* ignore — non-critical */ });
-  }, [startPolling]);
+  }, [startPolling, expireSession]);
 
   const handleCancelJob = useCallback(async () => {
     const token = adminTokenRef.current;
     if (!token || !jobStatus?.jobId) return;
     setCancellingJob(true);
     try {
-      const r = await fetch(`${API_BASE}/admin/catalog-pdf/${jobStatus.jobId}/cancel`, {
+      const r = await fetchWithAuth(`${API_BASE}/admin/catalog-pdf/${jobStatus.jobId}/cancel`, {
         method: "POST",
         headers: { Authorization: `Bearer ${token}` },
-      });
+      }, DEFAULT_FETCH_TIMEOUT_MS);
       if (!isMountedRef.current) return;
-      if (r.status === 401) { stopPolling(); onSessionExpired(); return; }
+      if (r.status === 401) { expireSession(false); return; }
       if (r.ok) {
         stopPolling();
         setJobStatus(prev => prev ? { ...prev, status: "cancelled" } : prev);
@@ -584,7 +640,7 @@ export function CatalogPdfUpload({ adminToken, onSessionExpired }: Props) {
       Alert.alert("Cancel failed", "Cancel request failed — the job may still be running.");
     }
     finally { if (isMountedRef.current) setCancellingJob(false); }
-  }, [jobStatus, stopPolling, onSessionExpired]);
+  }, [jobStatus, stopPolling, expireSession]);
 
   const handlePickFile = async () => {
     logPdfPick("handlePickFile: called", {
@@ -628,22 +684,18 @@ export function CatalogPdfUpload({ adminToken, onSessionExpired }: Props) {
         logPdfPick("handlePickFile: readPdfAsBytes resolved", { byteLength: bytes.length });
         const savedSession = durableSessionRef.current;
         if (savedSession && savedSession.totalBytes !== bytes.length) {
-          await AsyncStorage.removeItem(ACTIVE_UPLOAD_KEY).catch(() => {});
-          durableSessionRef.current = null;
-          throw new Error("The selected file is different from the file attached to the resumable upload. Choose the original PDF or start over.");
+          throw new Error("This PDF differs from the saved upload. Choose the original PDF or discard the saved upload first.");
         }
         if (savedSession?.fileSha256 && (await digestBytes(bytes)) !== savedSession.fileSha256) {
-          await AsyncStorage.removeItem(ACTIVE_UPLOAD_KEY).catch(() => {});
-          durableSessionRef.current = null;
-          throw new Error("The selected file is different from the file attached to the resumable upload. Choose the original PDF or start over.");
+          throw new Error("This PDF differs from the saved upload. Choose the original PDF or discard the saved upload first.");
         }
         setPdfBytes(bytes);
         logPdfPick("handlePickFile: setPdfBytes called", { byteLength: bytes.length });
         setFilename(asset.name ?? "catalog.pdf");
         logPdfPick("handlePickFile: setFilename called", { filename: asset.name ?? "catalog.pdf" });
-        chunksRef.current = null;
         setHasStoredChunks(false);
         chunkRetryCountsRef.current = new Map();
+        setChunkRetryCounts(new Map());
         logPdfPick("handlePickFile: ✅ SUCCESS — file ready for extraction");
       } catch (err) {
         logPdfPick("handlePickFile: ❌ inner catch (readPdfAsBytes threw)", {
@@ -701,6 +753,7 @@ export function CatalogPdfUpload({ adminToken, onSessionExpired }: Props) {
         webXhrRef.current = xhr;
 
         xhr.open("POST", `${API_BASE}/admin/catalog-pdf`, true);
+        xhr.timeout = UPLOAD_TIMEOUT_MS;
         xhr.setRequestHeader("Content-Type", "application/json");
         xhr.setRequestHeader("Authorization", `Bearer ${token}`);
         if (withFallbackRef.current) {
@@ -720,7 +773,7 @@ export function CatalogPdfUpload({ adminToken, onSessionExpired }: Props) {
           webXhrRef.current = null;
           const status = xhr.status;
           if (status === 401) {
-            onSessionExpired();
+            expireSession();
             onFailure("__session_expired__");
             resolve();
             return;
@@ -749,6 +802,11 @@ export function CatalogPdfUpload({ adminToken, onSessionExpired }: Props) {
           onNetwork();
           resolve();
         };
+        xhr.ontimeout = () => {
+          webXhrRef.current = null;
+          onFailure("Upload timed out — try again.");
+          resolve();
+        };
 
         xhr.onabort = () => {
           webXhrRef.current = null;
@@ -763,7 +821,7 @@ export function CatalogPdfUpload({ adminToken, onSessionExpired }: Props) {
     // ── Native path (iOS / Android): write body to a temp file, then use
     // FileSystem.createUploadTask with a BACKGROUND session so the OS
     // networking layer can complete the transfer even while JS is suspended.
-    const tempUri = `${FileSystem.cacheDirectory}upload-${Date.now()}-${Math.random().toString(36).slice(2)}.json`;
+    const tempUri = createNativeTempUri();
 
     try {
       await FileSystem.writeAsStringAsync(tempUri, body, {
@@ -798,14 +856,25 @@ export function CatalogPdfUpload({ adminToken, onSessionExpired }: Props) {
           : undefined,
       );
       uploadTaskRef.current = task;
-      const result = await task.uploadAsync();
+      const result = await Promise.race([
+        task.uploadAsync(),
+        new Promise<null>((resolve) => {
+          const timer = setTimeout(() => {
+            void task.cancelAsync();
+            resolve(null);
+          }, UPLOAD_TIMEOUT_MS);
+          uploadDeadlineRef.current = timer;
+        }),
+      ]);
+      if (uploadDeadlineRef.current) clearTimeout(uploadDeadlineRef.current);
+      uploadDeadlineRef.current = null;
       uploadTaskRef.current = null;
 
       if (result === null || result === undefined) {
         onAbort();
         return;
       }
-      if (result.status === 401) { onSessionExpired(); onFailure("__session_expired__"); return; }
+      if (result.status === 401) { expireSession(); onFailure("__session_expired__"); return; }
       if (result.status < 200 || result.status >= 300) {
         let errMsg = "Failed to start job";
         try { errMsg = (JSON.parse(result.body) as { error?: string }).error ?? errMsg; } catch { /* ignore */ }
@@ -817,6 +886,8 @@ export function CatalogPdfUpload({ adminToken, onSessionExpired }: Props) {
       uploadTaskRef.current = null;
       onNetwork();
     } finally {
+      if (uploadDeadlineRef.current) clearTimeout(uploadDeadlineRef.current);
+      uploadDeadlineRef.current = null;
       try { await FileSystem.deleteAsync(tempUri, { idempotent: true }); } catch { /* ignore */ }
     }
   };
@@ -827,20 +898,21 @@ export function CatalogPdfUpload({ adminToken, onSessionExpired }: Props) {
   // the loop to avoid holding all base64 strings in the Hermes heap at once.
   // On success starts polling. On failure sets failedChunkInfo for targeted retry.
   const uploadChunksFromIndex = async (
-    chunks: Awaited<ReturnType<typeof splitPdfIntoChunks>>,
+    bytes: Uint8Array,
     startIndex: number,
     existingParentJobId: string | null,
   ): Promise<void> => {
     let parentJobId: string | null = existingParentJobId;
-    let aborted = false;
 
-    for (let i = startIndex; i < chunks.length; i++) {
-      if (aborted) break;
-      const chunk = chunks[i]!;
+    for await (const { chunk, index: i, totalChunks } of iteratePdfChunks(bytes, PAGES_PER_CHUNK, startIndex)) {
+      if (totalChunks === 1 && startIndex === 0) {
+        handleSingleUpload(bytesToBase64(chunk.bytes), 0);
+        return;
+      }
       // Encode this chunk's bytes immediately before use, then let it be
       // garbage-collected once the upload body has been sent.
       const base64 = bytesToBase64(chunk.bytes);
-      setChunkLabel(`Part ${i + 1} of ${chunks.length}`);
+      setChunkLabel(`Part ${i + 1} of ${totalChunks}`);
 
       // ── Silent transient retry loop ────────────────────────────────────────
       // Up to MAX_SILENT_RETRIES automatic retries on network errors before the
@@ -856,7 +928,7 @@ export function CatalogPdfUpload({ adminToken, onSessionExpired }: Props) {
           result = await new Promise<{ jobId: string; chunkJobId?: string }>((resolve, reject) => {
             void sendChunkViaBackground(
               base64,
-              { chunkIndex: i, chunkCount: chunks.length, pageOffset: chunk.pageOffset, ...(parentJobId ? { parentJobId } : {}) },
+              { chunkIndex: i, chunkCount: totalChunks, pageOffset: chunk.pageOffset, ...(parentJobId ? { parentJobId } : {}) },
               resolve, (msg) => reject(new Error(msg)), () => reject(new Error("__abort__")), () => reject(new Error("__network__")),
               (pct) => setUploadBytePct(pct),
               (loaded, total) => {
@@ -888,7 +960,6 @@ export function CatalogPdfUpload({ adminToken, onSessionExpired }: Props) {
       if (lastErr !== null) {
         const msg = lastErr.message;
         if (msg === "__abort__") {
-          aborted = true;
           // Manual cancel — full reset.
           setLoading(false);
           setChunkLabel(null);
@@ -916,7 +987,7 @@ export function CatalogPdfUpload({ adminToken, onSessionExpired }: Props) {
         resetUploadProgress();
         setFailedChunkInfo({
           chunkIndex: i,
-          totalChunks: chunks.length,
+          totalChunks,
           parentJobId: i === 0 ? null : parentJobId,
         });
         setError(msg === "__network__" ? "Network error — check your connection and try again." : msg);
@@ -928,7 +999,7 @@ export function CatalogPdfUpload({ adminToken, onSessionExpired }: Props) {
       setChunksCompleted(i + 1);
     }
 
-    if (aborted || !parentJobId) return;
+    if (!parentJobId) return;
 
     // All chunks uploaded — start polling parent job
     setChunkLabel(null);
@@ -949,36 +1020,16 @@ export function CatalogPdfUpload({ adminToken, onSessionExpired }: Props) {
 
   // ── Chunked upload flow ────────────────────────────────────────────────────
   const handleChunkedUpload = async (bytes: Uint8Array): Promise<void> => {
-    let chunks: Awaited<ReturnType<typeof splitPdfIntoChunks>>;
-    try {
-      chunks = await splitPdfIntoChunks(bytes, PAGES_PER_CHUNK);
-    } catch (err) {
-      setLoading(false);
-      setChunkLabel(null);
-      setError("Failed to prepare PDF chunks: " + ((err as Error)?.message ?? "Unknown error"));
-      return;
-    }
-
-    // Single-element result: delegate to the regular single-upload path.
-    // keep-awake for that path is handled by the useEffect on `loading`.
-    if (chunks.length === 1) {
-      const base64 = bytesToBase64(chunks[0]?.bytes ?? new Uint8Array());
-      handleSingleUpload(base64, 0);
-      return;
-    }
-
     // Keep-awake is managed by the useEffect watching `loading` state,
     // which covers all upload paths uniformly.
-    // Persist the chunks so server-side processing failures can be retried
-    // without the admin re-picking the file (pdfBytes is cleared after upload).
-    chunksRef.current = chunks;
+    // Retain only the original bytes; generate and release each chunk in turn.
     setHasStoredChunks(true);
-
-    setChunksTotal(chunks.length);
+    const totalChunks = await countPdfChunks(bytes, PAGES_PER_CHUNK);
+    setChunksTotal(totalChunks);
     setChunksCompleted(0);
 
     try {
-      await uploadChunksFromIndex(chunks, 0, null);
+      await uploadChunksFromIndex(bytes, 0, null);
     } catch {
       setLoading(false);
       setChunkLabel(null);
@@ -1005,22 +1056,11 @@ export function CatalogPdfUpload({ adminToken, onSessionExpired }: Props) {
       return;
     }
 
-    // Reuse already-split chunks from the initial upload rather than
-    // re-splitting the raw bytes (which discards the cached work).
-    let chunks: Awaited<ReturnType<typeof splitPdfIntoChunks>>;
-    try {
-      chunks = await getOrSplitChunks(chunksRef.current, pdfBytes, PAGES_PER_CHUNK);
-    } catch (err) {
-      setLoading(false);
-      setError("Failed to prepare PDF chunks: " + ((err as Error)?.message ?? "Unknown error"));
-      return;
-    }
-
-    setChunksTotal(chunks.length);
+    setChunksTotal(failedChunkInfo.totalChunks);
     setChunksCompleted(chunkIndex);
 
     try {
-      await uploadChunksFromIndex(chunks, chunkIndex, parentJobId);
+      await uploadChunksFromIndex(pdfBytes, chunkIndex, parentJobId);
     } catch {
       setLoading(false);
       setChunkLabel(null);
@@ -1030,25 +1070,21 @@ export function CatalogPdfUpload({ adminToken, onSessionExpired }: Props) {
   };
 
   // ── Retry a specific chunk that failed during server-side AI processing ────
-  // Called from the polling-detected failure UI. pdfBytes may already be null,
-  // so this uses chunksRef (persisted when the chunked upload started).
+  // Called from polling-detected failure UI. Rebuild only the failed chunk.
   const handleRetryServerChunk = async (chunkIndex: number): Promise<void> => {
-    const chunks = chunksRef.current;
     const parentJobId = jobStatus?.jobId ?? null;
-    if (!chunks || !adminToken || !parentJobId) return;
-
-    const chunk = chunks[chunkIndex];
-    if (!chunk) return;
+    if (!pdfBytes || !adminToken || !parentJobId) return;
 
     // Enforce the retry cap — increment first, then check.
     const prevCount = chunkRetryCountsRef.current.get(chunkIndex) ?? 0;
     const newCount = prevCount + 1;
     chunkRetryCountsRef.current.set(chunkIndex, newCount);
+    setChunkRetryCounts(new Map(chunkRetryCountsRef.current));
     if (newCount > MAX_SERVER_CHUNK_RETRIES) return;
 
     setError(null);
     setLoading(true);
-    setChunkLabel(`Uploading part ${chunkIndex + 1} of ${chunks.length}…`);
+    setChunkLabel(`Uploading part ${chunkIndex + 1}…`);
 
     // If this chunk was killed by a Poe outage, upgrade all subsequent retries
     // to use the OpenAI fallback.
@@ -1057,11 +1093,12 @@ export function CatalogPdfUpload({ adminToken, onSessionExpired }: Props) {
     }
 
     try {
+      const { chunk, totalChunks } = await createPdfChunk(pdfBytes, chunkIndex, PAGES_PER_CHUNK);
       const base64 = bytesToBase64(chunk.bytes);
       await new Promise<void>((resolve, reject) => {
         void sendChunkViaBackground(
           base64,
-          { chunkIndex, chunkCount: chunks.length, pageOffset: chunk.pageOffset, parentJobId },
+          { chunkIndex, chunkCount: totalChunks, pageOffset: chunk.pageOffset, parentJobId },
           () => resolve(),
           (msg) => reject(new Error(msg)),
           () => reject(new Error("__abort__")),
@@ -1135,7 +1172,7 @@ export function CatalogPdfUpload({ adminToken, onSessionExpired }: Props) {
           setRetryCountdown(delaySec);
           retryTimerRef.current = setTimeout(() => {
             retryTimerRef.current = null;
-            if (isMountedRef.current) handleStart(attempt + 1);
+            if (isMountedRef.current) handleStartRef.current(attempt + 1);
           }, delaySec * 1000);
         } else {
           setLoading(false);
@@ -1167,21 +1204,23 @@ export function CatalogPdfUpload({ adminToken, onSessionExpired }: Props) {
 
   const durableStatus = async (sessionId: string): Promise<{
     processingJobId: string | null;
+    processingReady?: boolean;
     status: string;
     receivedParts: Array<{ partIndex: number }>;
   } | null> => {
     const token = adminTokenRef.current;
     if (!token) return null;
-    const response = await fetch(`${API_BASE}/admin/catalog-pdf/upload-sessions/${sessionId}`, {
+    const response = await fetchWithAuth(`${API_BASE}/admin/catalog-pdf/upload-sessions/${sessionId}`, {
       headers: { Authorization: `Bearer ${token}` },
-    });
+    }, DEFAULT_FETCH_TIMEOUT_MS);
     if (response.status === 401) {
-      onSessionExpired();
-      return null;
+      expireSession(false);
+      throw new Error("__session_expired__");
     }
-    if (!response.ok) return null;
+    if (!response.ok) throw new Error(`Could not check upload status (HTTP ${response.status}). Try again.`);
     return await response.json() as {
       processingJobId: string | null;
+      processingReady?: boolean;
       status: string;
       receivedParts: Array<{ partIndex: number }>;
     };
@@ -1191,8 +1230,7 @@ export function CatalogPdfUpload({ adminToken, onSessionExpired }: Props) {
     const token = adminTokenRef.current;
     if (!token) throw new Error("Your admin session has expired.");
     let response: Response;
-    try {
-      const request = fetch(`${API_BASE}/admin/catalog-pdf/upload-sessions`, {
+    response = await fetchWithAuth(`${API_BASE}/admin/catalog-pdf/upload-sessions`, {
         method: "POST",
         headers: {
           Authorization: `Bearer ${token}`,
@@ -1205,24 +1243,9 @@ export function CatalogPdfUpload({ adminToken, onSessionExpired }: Props) {
           partSize: DURABLE_PART_SIZE,
           fileSha256: await digestBytes(bytes),
         }),
-      });
-      response = await Promise.race([
-        request,
-        new Promise<Response>((_, reject) => {
-          // Keep endpoint discovery short so a rolling deployment can use the
-          // legacy transport without holding the upload UI hostage. Once the
-          // session endpoint responds, all actual parts use the durable path.
-          const timer = setTimeout(() => reject(new Error("Durable upload endpoint timed out")), 50);
-          request.finally(() => clearTimeout(timer)).catch(() => {});
-        }),
-      ]);
-    } catch (err) {
-      const error = err instanceof Error ? err : new Error(String(err));
-      (error as Error & { code?: string }).code = "DURABLE_ENDPOINT_UNAVAILABLE";
-      throw error;
-    }
+    }, DEFAULT_FETCH_TIMEOUT_MS);
     if (response.status === 401) {
-      onSessionExpired();
+      expireSession(false);
       throw new Error("__session_expired__");
     }
     const data = await response.json().catch(() => ({})) as {
@@ -1273,6 +1296,7 @@ export function CatalogPdfUpload({ adminToken, onSessionExpired }: Props) {
         const xhr = new XMLHttpRequest();
         webXhrRef.current = xhr;
         xhr.open("PUT", endpoint, true);
+        xhr.timeout = UPLOAD_TIMEOUT_MS;
         xhr.setRequestHeader("Content-Type", "application/octet-stream");
         xhr.setRequestHeader("Authorization", `Bearer ${token}`);
         xhr.setRequestHeader("Content-Range", `bytes ${offset}-${offset + bytes.length - 1}/${session.totalBytes}`);
@@ -1283,7 +1307,7 @@ export function CatalogPdfUpload({ adminToken, onSessionExpired }: Props) {
         xhr.onload = () => {
           webXhrRef.current = null;
           if (xhr.status === 401) {
-            onSessionExpired();
+            expireSession();
             reject(new Error("__session_expired__"));
           } else if (xhr.status < 200 || xhr.status >= 300) {
             let message = "Could not upload PDF part.";
@@ -1296,6 +1320,10 @@ export function CatalogPdfUpload({ adminToken, onSessionExpired }: Props) {
         xhr.onerror = () => {
           webXhrRef.current = null;
           reject(new Error("__network__"));
+        };
+        xhr.ontimeout = () => {
+          webXhrRef.current = null;
+          reject(new Error("Upload timed out — try again."));
         };
         xhr.onabort = () => {
           webXhrRef.current = null;
@@ -1327,14 +1355,26 @@ export function CatalogPdfUpload({ adminToken, onSessionExpired }: Props) {
         }
       });
       uploadTaskRef.current = task;
-      const result = await task.uploadAsync();
+      const result = await Promise.race([
+        task.uploadAsync(),
+        new Promise<null>(resolve => {
+          uploadDeadlineRef.current = setTimeout(() => {
+            void task.cancelAsync();
+            resolve(null);
+          }, UPLOAD_TIMEOUT_MS);
+        }),
+      ]);
+      if (uploadDeadlineRef.current) clearTimeout(uploadDeadlineRef.current);
+      uploadDeadlineRef.current = null;
       uploadTaskRef.current = null;
       if (!result || result.status === 401) {
-        if (result?.status === 401) onSessionExpired();
+        if (result?.status === 401) expireSession();
         throw new Error(result?.status === 401 ? "__session_expired__" : "Could not upload PDF part.");
       }
       if (result.status < 200 || result.status >= 300) throw new Error("Could not upload PDF part.");
     } finally {
+      if (uploadDeadlineRef.current) clearTimeout(uploadDeadlineRef.current);
+      uploadDeadlineRef.current = null;
       uploadTaskRef.current = null;
       await FileSystem.deleteAsync(tempUri, { idempotent: true }).catch(() => {});
     }
@@ -1343,12 +1383,11 @@ export function CatalogPdfUpload({ adminToken, onSessionExpired }: Props) {
   const handleDurableUpload = async (bytes: Uint8Array): Promise<void> => {
     let session = durableSessionRef.current;
     const digest = await digestBytes(bytes);
-    if (!session || session.totalBytes !== bytes.length || session.vendor !== vendor.trim()
-        || (session.fileSha256 !== undefined && session.fileSha256 !== digest)) {
-      if (session && session.totalBytes === bytes.length && session.vendor === vendor.trim()
-          && session.fileSha256 !== digest) {
-        await AsyncStorage.removeItem(ACTIVE_UPLOAD_KEY).catch(() => {});
-      }
+    if (session && (session.totalBytes !== bytes.length || session.vendor !== vendor.trim()
+        || (session.fileSha256 !== undefined && session.fileSha256 !== digest))) {
+      throw new Error("The saved upload is for a different PDF or vendor. Choose the original and its vendor, or discard the saved upload first.");
+    }
+    if (!session) {
       try {
         session = await createDurableSession(bytes);
       } catch (err) {
@@ -1356,10 +1395,8 @@ export function CatalogPdfUpload({ adminToken, onSessionExpired }: Props) {
         // know the session endpoint yet. Only endpoint/network discovery
         // failures use the legacy transport; validation and storage errors do
         // not silently downgrade.
-        const message = err instanceof Error ? err.message : String(err);
         const code = err instanceof Error ? (err as Error & { code?: string }).code : undefined;
-        const endpointUnavailable = code === "DURABLE_ENDPOINT_UNAVAILABLE"
-          || /fetch failed|failed to fetch|network request failed/i.test(message);
+        const endpointUnavailable = code === "DURABLE_ENDPOINT_UNAVAILABLE";
         if (endpointUnavailable) {
           if (bytes.length > CHUNK_SIZE_THRESHOLD) await handleChunkedUpload(bytes);
           else handleSingleUpload(bytesToBase64(bytes), 0);
@@ -1367,11 +1404,15 @@ export function CatalogPdfUpload({ adminToken, onSessionExpired }: Props) {
         }
         throw err;
       }
+      if (expiredRef.current || !adminTokenRef.current) throw new Error("__session_expired__");
       durableSessionRef.current = session;
+      setHasDurableSession(true);
       await AsyncStorage.setItem(ACTIVE_UPLOAD_KEY, JSON.stringify(session));
     }
     const currentStatus = await durableStatus(session.sessionId);
-    if (currentStatus?.status === "completed" && currentStatus.processingJobId) {
+    if (!currentStatus) throw new Error("Could not check upload status. Your saved upload is still available.");
+    if (expiredRef.current || !adminTokenRef.current) throw new Error("__session_expired__");
+    if (currentStatus?.status === "completed" && currentStatus.processingJobId && currentStatus.processingReady !== false) {
       const jobId = currentStatus.processingJobId;
       await AsyncStorage.setItem(ACTIVE_JOB_KEY, jobId);
       setLoading(false);
@@ -1381,13 +1422,15 @@ export function CatalogPdfUpload({ adminToken, onSessionExpired }: Props) {
     }
     if (currentStatus?.status === "cancelled" || currentStatus?.status === "expired" || currentStatus?.status === "failed") {
       session = await createDurableSession(bytes);
+      if (expiredRef.current || !adminTokenRef.current) throw new Error("__session_expired__");
       durableSessionRef.current = session;
+      setHasDurableSession(true);
       await AsyncStorage.setItem(ACTIVE_UPLOAD_KEY, JSON.stringify(session));
     }
     const received = new Set((currentStatus?.receivedParts ?? []).map(part => part.partIndex));
     setChunksTotal(session.partCount);
     setChunksCompleted(received.size);
-    for (let index = 0; index < session.partCount; index++) {
+    for (let index = 0; index < session.partCount && currentStatus?.status !== "completed"; index++) {
       if (received.has(index)) continue;
       if (!isMountedRef.current) return;
       const start = index * session.partSize;
@@ -1396,24 +1439,27 @@ export function CatalogPdfUpload({ adminToken, onSessionExpired }: Props) {
       await sendDurablePart(session, index, part, (loaded, total) => {
         setUploadBytePct(total > 0 ? Math.round((loaded / total) * 100) : null);
       });
+      if (expiredRef.current || !adminTokenRef.current) throw new Error("__session_expired__");
       setChunksCompleted(index + 1);
       resetUploadProgress();
     }
     const token = adminTokenRef.current;
     if (!token) throw new Error("__session_expired__");
-    const response = await fetch(`${API_BASE}/admin/catalog-pdf/upload-sessions/${session.sessionId}/complete`, {
+    const response = await fetchWithAuth(`${API_BASE}/admin/catalog-pdf/upload-sessions/${session.sessionId}/complete`, {
       method: "POST",
       headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
-    });
+    }, DEFAULT_FETCH_TIMEOUT_MS);
     if (response.status === 401) {
-      onSessionExpired();
+      expireSession(false);
       throw new Error("__session_expired__");
     }
+    if (expiredRef.current) throw new Error("__session_expired__");
     const result = await response.json().catch(() => ({})) as { jobId?: string; error?: string };
     if (!response.ok || !result.jobId) throw new Error(result.error ?? "Could not finalize the PDF upload.");
     await AsyncStorage.removeItem(ACTIVE_UPLOAD_KEY).catch(() => {});
     await AsyncStorage.setItem(ACTIVE_JOB_KEY, result.jobId);
     durableSessionRef.current = null;
+    setHasDurableSession(false);
     setLoading(false);
     setChunkLabel(null);
     setChunksCompleted(0);
@@ -1428,7 +1474,6 @@ export function CatalogPdfUpload({ adminToken, onSessionExpired }: Props) {
       setError("The selected PDF appears to be empty. Please choose a different file.");
       return;
     }
-    _pausedUploadCache = null;
     setError(null);
     setRetryCountdown(null);
     setShowRetryBtn(false);
@@ -1436,9 +1481,9 @@ export function CatalogPdfUpload({ adminToken, onSessionExpired }: Props) {
     if (attempt === 0) {
       void AsyncStorage.removeItem(ACTIVE_JOB_KEY).catch(() => {});
       setJobStatus(null);
-      chunksRef.current = null;
       setHasStoredChunks(false);
       chunkRetryCountsRef.current = new Map();
+      setChunkRetryCounts(new Map());
       poeExhaustedAlertShownRef.current = false;
       // withFallbackRef is managed externally: set to true by the "Use OpenAI"
       // alert before calling handleStart(0), reset to false by the done/cancelled
@@ -1465,7 +1510,7 @@ export function CatalogPdfUpload({ adminToken, onSessionExpired }: Props) {
 
   // Keep handleStartRef in sync so the poe_chain_exhausted Alert can call the
   // latest closure without a stale capture.
-  handleStartRef.current = handleStart;
+  React.useLayoutEffect(() => { handleStartRef.current = handleStart; });
 
   const handleCancel = () => {
     if (uploadTaskRef.current) {
@@ -1479,11 +1524,29 @@ export function CatalogPdfUpload({ adminToken, onSessionExpired }: Props) {
     const sessionId = durableSessionRef.current?.sessionId;
     const token = adminTokenRef.current;
     if (sessionId && token) {
-      void fetch(`${API_BASE}/admin/catalog-pdf/upload-sessions/${sessionId}/cancel`, {
+      void fetchWithAuth(`${API_BASE}/admin/catalog-pdf/upload-sessions/${sessionId}/cancel`, {
         method: "POST",
         headers: { Authorization: `Bearer ${token}` },
+      }, DEFAULT_FETCH_TIMEOUT_MS).then(response => {
+        if (response.status === 401) expireSession(false);
       }).catch(() => {});
     }
+    // Cancellation is explicit. An expiry, deadline, or server error never
+    // deletes this manifest; only this action (or successful completion) does.
+    durableSessionRef.current = null;
+    setHasDurableSession(false);
+    void AsyncStorage.removeItem(ACTIVE_UPLOAD_KEY).catch(() => {});
+  };
+
+  const discardSavedUpload = () => {
+    if (!durableSessionRef.current || loading) return;
+    handleCancel();
+    setPdfBytes(null);
+    setFilename(null);
+    setVendor("");
+    setChunksCompleted(0);
+    setChunksTotal(0);
+    setError(null);
   };
 
   const handleCancelRetry = () => {
@@ -1497,7 +1560,8 @@ export function CatalogPdfUpload({ adminToken, onSessionExpired }: Props) {
     setShowRetryBtn(true);
   };
 
-  const isDone = jobStatus?.status === "done";
+  const isDone = jobStatus?.status === "done" || jobStatus?.status === "done_with_errors";
+  const isPartialDone = jobStatus?.status === "done_with_errors";
   const isFailed = jobStatus?.status === "failed";
   const isCancelled = jobStatus?.status === "cancelled";
   const isRunning = jobStatus?.status === "pending" || jobStatus?.status === "processing";
@@ -1556,6 +1620,11 @@ export function CatalogPdfUpload({ adminToken, onSessionExpired }: Props) {
       </Pressable>
 
       {/* Error / retry countdown */}
+      {hasDurableSession && !loading && !isRunning ? (
+        <Pressable onPress={discardSavedUpload} accessibilityRole="button" accessibilityLabel="Discard saved PDF upload">
+          <Text style={[s.error, { color: colors.destructive }]}>Discard saved upload and start over</Text>
+        </Pressable>
+      ) : null}
       {retryCountdown !== null ? (
         <View style={s.errorRow}>
           <Text style={[s.error, { color: colors.destructive, flex: 1 }]}>
@@ -1678,9 +1747,9 @@ export function CatalogPdfUpload({ adminToken, onSessionExpired }: Props) {
       {jobStatus && isRunning ? (
         <View style={s.progressBlock}>
           <View style={s.progressRow}>
-            <ActivityIndicator size="small" color={colors.primary} />
+            {!statusPollError ? <ActivityIndicator size="small" color={colors.primary} /> : null}
             <Text style={[s.progressLabel, { color: colors.foreground, flex: 1 }]}>
-              {jobStatus.status === "pending" ? "Starting…" : "Processing pages…"}
+              {statusPollError ? "Status check paused" : jobStatus.status === "pending" ? "Starting…" : "Processing pages…"}
             </Text>
             <Pressable
               onPress={handleCancelJob}
@@ -1692,6 +1761,20 @@ export function CatalogPdfUpload({ adminToken, onSessionExpired }: Props) {
               </Text>
             </Pressable>
           </View>
+          {statusPollError ? (
+            <View style={s.errorRow}>
+              <Text style={[s.error, { color: colors.destructive, flex: 1 }]}>
+                Could not check catalog job status. The job may still be running; retry the status check.
+              </Text>
+              <Pressable
+                testID="retry-catalog-status"
+                onPress={() => startPolling(jobStatus.jobId)}
+                style={[s.retryBtn, { borderColor: colors.destructive }]}
+              >
+                <Text style={[s.retryBtnText, { color: colors.destructive }]}>Retry status</Text>
+              </Pressable>
+            </View>
+          ) : null}
           {progressPct !== null ? (
             <>
               <View style={[s.progressBar, { backgroundColor: colors.muted }]}>
@@ -1707,10 +1790,15 @@ export function CatalogPdfUpload({ adminToken, onSessionExpired }: Props) {
 
       {/* Done */}
       {isDone && jobStatus ? (
-        <View style={[s.doneCard, { backgroundColor: colors.success + "18" }]}>
-          <Text style={[s.doneText, { color: colors.success }]}>
-            Done — {jobStatus.matchedParts} part{jobStatus.matchedParts !== 1 ? "s" : ""} updated across {jobStatus.processedPages} pages{jobStatus.imagesMatched > 0 ? `, ${jobStatus.imagesMatched} with images` : ""}
+        <View style={[s.doneCard, { backgroundColor: (isPartialDone ? colors.warning : colors.success) + "18" }]}>
+          <Text style={[s.doneText, { color: isPartialDone ? colors.warning : colors.success }]}>
+            {isPartialDone ? "Processing finished with some errors" : "Done"} — {jobStatus.matchedParts} part{jobStatus.matchedParts !== 1 ? "s" : ""} updated across {jobStatus.processedPages}{jobStatus.totalPages != null ? ` of ${jobStatus.totalPages}` : ""} pages{jobStatus.imagesMatched > 0 ? `, ${jobStatus.imagesMatched} with images` : ""}
           </Text>
+          {isPartialDone ? (
+            <Text style={[s.unmatchedNote, { color: colors.warning }]}>
+              {jobStatus.errorMessage ?? "Some catalog images could not be saved. Successful inventory updates are available to review."}
+            </Text>
+          ) : null}
           {jobStatus.matchedParts === 0 &&
           (!jobStatus.unmatchedParts || jobStatus.unmatchedParts.length === 0) &&
           jobStatus.processedPages > 0 ? (
@@ -1762,13 +1850,19 @@ export function CatalogPdfUpload({ adminToken, onSessionExpired }: Props) {
           <Text style={[s.doneText, { color: colors.destructive }]}>
             {jobStatus.errorMessage === "poe_chain_exhausted"
               ? "All AI bots are currently unavailable"
+              : jobStatus.errorMessage === "catalog_pdf_too_many_pages"
+                ? "Catalog exceeds the 50-page processing limit. Split it into smaller PDFs."
+                : jobStatus.errorMessage === "catalog_pdf_too_large"
+                  ? "Catalog exceeds the 64 MB processing limit. Choose a smaller PDF."
+                  : jobStatus.errorMessage === "catalog_pdf_resource_limit"
+                    ? "Catalog images exceed the processing limit. Try a smaller PDF."
               : `Job failed: ${jobStatus.errorMessage ?? "Unknown error"}`}
           </Text>
           {hasStoredChunks && jobStatus.failedChunks && jobStatus.failedChunks.length > 0 ? (
             jobStatus.failedChunks.map((fc) => {
-              const retryCount = chunkRetryCountsRef.current.get(fc.chunkIndex) ?? 0;
+              const retryCount = chunkRetryCounts.get(fc.chunkIndex) ?? 0;
               const exhausted = retryCount >= MAX_SERVER_CHUNK_RETRIES;
-              const totalChunks = chunksRef.current?.length;
+              const totalChunks = chunksTotal || undefined;
               return (
                 <View key={fc.chunkJobId} style={{ gap: 6 }}>
                   <Pressable
@@ -1794,7 +1888,7 @@ export function CatalogPdfUpload({ adminToken, onSessionExpired }: Props) {
             })
           ) : (
             <Pressable
-              onPress={() => { setJobStatus(null); setFilename(null); chunksRef.current = null; setHasStoredChunks(false); setVendor(""); setAiRawLog([]); seenAiPagesRef.current.clear(); }}
+              onPress={() => { setJobStatus(null); setFilename(null); setPdfBytes(null); setHasStoredChunks(false); setVendor(""); setAiRawLog([]); seenAiPagesRef.current.clear(); }}
               style={[s.reviewBtn, { borderColor: colors.destructive }]}
             >
               <Text style={[s.reviewBtnText, { color: colors.destructive }]}>Try again</Text>

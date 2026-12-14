@@ -9,7 +9,7 @@ type ScrollableNode = { getScrollableNode: () => HTMLElement | undefined };
  * on the given ScrollView ref. No-ops on iOS / Android.
  */
 export function useWebHorizontalScroll(
-  ref: React.RefObject<ScrollView | null>,
+  ref: React.RefObject<React.ComponentRef<typeof ScrollView> | null>,
 ) {
   useEffect(() => {
     if (Platform.OS !== "web") return;

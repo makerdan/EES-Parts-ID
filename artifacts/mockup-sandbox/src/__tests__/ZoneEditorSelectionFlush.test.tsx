@@ -396,4 +396,59 @@ describe("ZoneEditor — selection-change flush", () => {
     expect(String(z1Patches[0]!.aisleId)).toMatch(/55/);
     expect(String(z2Patches[0]!.aisleId)).toMatch(/55/);
   });
+
+  it("plain-clicking a selected zone collapses the selection and moves only that zone", async () => {
+    const fetchMock = makeFetchMock();
+    const { container } = await setupEditor(fetchMock);
+
+    const [rect1, rect2] = getZoneFillRects(container);
+    await clickZoneRect(rect1!, CLICK_ZONE_1);
+
+    // Build a multi-selection using the existing intentional Shift behavior.
+    await clickZoneRect(rect2!, CLICK_ZONE_2, true);
+    expect(getZoneFillRects(container).filter(
+      (rect) => rect.getAttribute("stroke") === "#f59e0b",
+    )).toHaveLength(2);
+    expect(getMultiAisleInput(container)).not.toBeNull();
+
+    // A normal click on an already-selected member must collapse to that zone.
+    await clickZoneRect(getZoneFillRects(container)[0]!, CLICK_ZONE_1);
+    expect(getZoneFillRects(container).filter(
+      (rect) => rect.getAttribute("stroke") === "#f59e0b",
+    )).toHaveLength(1);
+    expect(getAisleInput(container).value).toBe("12");
+    expect(getMultiAisleInput(container)).toBeNull();
+
+    // Drag the single-selected zone. Only its ID may receive a geometry PATCH.
+    const selectedRect = getZoneFillRects(container).find(
+      (rect) => rect.getAttribute("stroke") === "#f59e0b",
+    )!;
+    await act(async () => {
+      fireEvent.mouseDown(selectedRect, { ...CLICK_ZONE_1, button: 0 });
+    });
+    await act(async () => {
+      document.dispatchEvent(
+        new MouseEvent("mousemove", {
+          clientX: CLICK_ZONE_1.clientX + 18,
+          clientY: CLICK_ZONE_1.clientY,
+          bubbles: true,
+        }),
+      );
+    });
+    await act(async () => {
+      document.dispatchEvent(
+        new MouseEvent("mouseup", {
+          clientX: CLICK_ZONE_1.clientX + 18,
+          clientY: CLICK_ZONE_1.clientY,
+          bubbles: true,
+        }),
+      );
+    });
+
+    await waitFor(() => {
+      expect(patchBodiesFor(fetchMock, 1).some((body) => "svgX" in body)).toBe(true);
+    });
+    expect(patchBodiesFor(fetchMock, 2).filter((body) => "svgX" in body)).toHaveLength(0);
+    expect(patchBodiesFor(fetchMock, 1).find((body) => "svgX" in body)!.svgX).not.toBe(100);
+  });
 });

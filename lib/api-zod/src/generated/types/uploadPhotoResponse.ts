@@ -15,4 +15,16 @@ export interface UploadPhotoResponse {
   imageUrl2: string | null;
   /** URL of the slot-2 thumbnail image after upload, or null after removal */
   thumbnailUrl2: string | null;
+  /** URL of the slot-3 full-size image after upload, or null after removal */
+  imageUrl3: string | null;
+  /** URL of the slot-3 thumbnail image after upload, or null after removal */
+  thumbnailUrl3: string | null;
+  /** URL of the slot-4 full-size image after upload, or null after removal */
+  imageUrl4: string | null;
+  /** URL of the slot-4 thumbnail image after upload, or null after removal */
+  thumbnailUrl4: string | null;
+  /** URL of the slot-5 full-size image after upload, or null after removal */
+  imageUrl5: string | null;
+  /** URL of the slot-5 thumbnail image after upload, or null after removal */
+  thumbnailUrl5: string | null;
 }

@@ -30,8 +30,10 @@ const OUT_FILE = resolve(ROOT, ".expo", "types", "router.d.ts");
 // with the installed SDK version.
 const req = createRequire(resolve(ROOT, "package.json"));
 
-const { getTypedRoutesDeclarationFile } = req(
-  "expo-router/build/typed-routes/generate"
+// SDK 58 moved server-side generation out of the runtime router package.
+const routerReq = createRequire(req.resolve("expo-router/package.json"));
+const { getTypedRoutesDeclarationFile } = routerReq(
+  "@expo/router-server/build/typed-routes/generate"
 );
 const requireContext = req(
   "expo-router/build/testing-library/require-context-ponyfill"

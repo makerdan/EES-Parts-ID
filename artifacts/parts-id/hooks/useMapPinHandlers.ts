@@ -3,7 +3,7 @@ import { router } from "expo-router";
 import { useCallback } from "react";
 
 import { getSizeLabel } from "@/components/SizeVariantDropdown";
-import type { PinnedPart } from "@/contexts/AppContext";
+import type { PendingMapBinIntent, PinnedPart } from "@/contexts/AppContext";
 import { parseBin } from "@/lib/aisleHierarchy";
 
 type SetPinnedParts = (
@@ -19,6 +19,7 @@ type SetPendingMapFocus = (focus: {
 interface UseMapPinHandlersOptions {
   setPinnedParts: SetPinnedParts;
   setPendingMapFocus: SetPendingMapFocus;
+  setPendingMapBinIntent: (intent: PendingMapBinIntent | null) => void;
   showToast: (message: string) => void;
 }
 
@@ -31,10 +32,12 @@ interface UseMapPinHandlersOptions {
 export function useMapPinHandlers({
   setPinnedParts,
   setPendingMapFocus,
+  setPendingMapBinIntent,
   showToast,
 }: UseMapPinHandlersOptions) {
   const handleShowOnMap = useCallback(
     (item: InventoryItem) => {
+      setPendingMapBinIntent(null);
       const bins = item.binLocations ?? [];
       if (bins.length === 0) {
         showToast("No bin location assigned — add a bin to this item first.");
@@ -69,9 +72,18 @@ export function useMapPinHandlers({
         sectionNum: firstParsed.section,
         label: `Aisle ${String(firstParsed.aisle).padStart(2, "0")} · Section ${firstParsed.section}`,
       });
+      setPendingMapBinIntent({
+        itemId: item.id,
+        itemLabel: item.catalog,
+        bins: [...new Set(newPins.map((pin) => parseBin(pin.binCode)?.raw).filter(
+          (bin): bin is string => bin !== undefined,
+        ))],
+        focusAisleNum: firstParsed.aisle,
+        focusSectionNum: firstParsed.section,
+      });
       router.navigate("/(tabs)/map");
     },
-    [setPendingMapFocus, setPinnedParts, showToast],
+    [setPendingMapFocus, setPendingMapBinIntent, setPinnedParts, showToast],
   );
 
   /**
@@ -85,11 +97,27 @@ export function useMapPinHandlers({
         (selectedVariant as unknown as { size?: string | null }).size,
         selectedVariant.description,
       );
-      setPinnedParts((prev) =>
-        prev.map((p) =>
-          p.partId === baseItem.id && !p.variant ? { ...p, sizeLabel } : p,
-        ),
-      );
+      const variantPins: Array<PinnedPart> = [];
+      for (const bin of selectedVariant.binLocations ?? []) {
+        const parsed = parseBin(bin);
+        if (!parsed) continue;
+        variantPins.push({
+          binCode: bin,
+          label: selectedVariant.catalog,
+          aisleNum: parsed.aisle,
+          partId: baseItem.id,
+          sizeLabel,
+        });
+      }
+
+      // Keep the current pins if this variant has no usable location. Otherwise
+      // replace only this result's primary pins; unrelated and expanded-variant
+      // pins belong to other map selections and must remain untouched.
+      if (variantPins.length === 0) return;
+      setPinnedParts((prev) => [
+        ...prev.filter((p) => p.partId !== baseItem.id || p.variant),
+        ...variantPins,
+      ]);
     },
     [setPinnedParts],
   );

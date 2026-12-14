@@ -28,3 +28,37 @@ version and all application checks are correct.
 **How to apply:** Keep the lower bound within the supported Node major, cap the
 range before the next major, and have the runtime checker verify both the range
 and the exact `.node-version`/active-process match.
+
+The Replit `nodejs-<major>` module may move to a later patch than the project's
+exact `.node-version`, and its install wrapper may report that a major is
+installed without providing the requested patch. A pinned root `node`
+devDependency can make `pnpm run` resolve that exact binary first.
+
+**Why:** The available Replit module exposed Node 24.22.1 while the repository's
+validated patch remained 24.13.0, causing every tier to stop at the runtime
+contract before reaching project checks.
+
+**How to apply:** Check the actual child-process version before validation and
+keep the user-selected exact pin. If the Replit module lacks that patch, use a
+matching root `node` devDependency with platform-binary setup enabled, then
+verify `pnpm exec node --version`. When the user selects a new patch, update
+`.node-version` and its exact-version contract together; a bounded
+`engines.node` range does not change the pin. Do not bypass the runtime gate or
+change the pin merely to work around an unavailable patch; report the blocker
+if no supported runtime is available.
+
+**Why:** The user selected Node 24.13.0 as the intended pin after a runtime
+mismatch blocked validation. A bounded package engine alone does not change
+that exact choice.
+
+PATH's `node` can itself be a pnpm-generated shell wrapper that forks the binary
+instead of replacing itself. Shell `exec node ...` alone therefore does not
+guarantee that signals reach the JavaScript process.
+
+**Why:** A controlled hook interruption killed the wrapper while its JavaScript
+child and temporary checkout remained alive.
+
+**How to apply:** For an entrypoint that owns signal cleanup, resolve
+`node -p process.execPath` and exec that binary, or supervise the full process
+group. Test interruption against the installed launcher, not only a direct
+binary fixture.

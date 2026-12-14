@@ -1,15 +1,14 @@
 - [Public repository boundary scans](public-repository-boundary-scans.md) — scan tracked source while excluding the guard’s own negative controls and generated bundles; history listings need an explicit output buffer.
 - [SVG viewBox origin normalization](svg-viewbox-origin-normalization.md) — sharp rasterizes relative to SVG viewBox origin; rewrite to "0 0 W H" before tiling so tiles and zone overlay share the same coordinate frame.
+- [Warehouse corrected-SVG frame](warehouse-corrected-svg-frame.md) — historical zone rows can use the pre-scaled drawing frame even when saved anchor pairs are nearly identity in the displayed frame.
 - [ts-jest inline tsconfig paths](ts-jest-paths.md) — inline tsconfig object in jest.config.js does NOT inherit from tsconfig.json; must re-declare all paths explicitly.
 - [Metro silent HTTP 500 in production build](metro-oom-build.md) — React Compiler Babel worker crash (NOT OOM) causes silent Metro HTTP 500; fix with "use no memo" on large components.
 - [StyleSheet.create spread restriction](stylesheet-spread.md) — Metro Babel parser rejects spread operator inside StyleSheet.create(); use explicit properties instead.
-- [Stable mock refs for useEffect deps in RN tests](stable-mock-refs.md) — useCameraPermissions and similar hooks must return stable object/function refs in mocks, or useEffect fires after every state update and resets phase.
-- [react-test-renderer@19 toJSON vs root API](rtr19-root-api.md) — toJSON() can silently drop conditional children in React 19; use renderer.root.findAll() (instance tree) instead, wrapped in act().
+- [React Native testing pitfalls](react-native-testing-pitfalls.md) — async interactions, renderer observability, stable mocks and host queries; open the focused notes needed for the test.
 - [tsx + Node.js v24 ESM extension resolution](tsx-node24-esm-extensions.md) — tsx@4.21.0 on Node.js v24 requires explicit .ts extensions in ESM packages; bare ./foo no longer auto-resolves to ./foo.ts.
 - [expo-file-system v19 legacy subpath](expo-fs-legacy.md) — expo-file-system@19 moved cacheDirectory/downloadAsync/getInfoAsync/makeDirectoryAsync/deleteAsync/readDirectoryAsync to expo-file-system/legacy; bare import only has new streaming API.
 - [RN tile prefetch coordinate space](tile-prefetch-coords.md) — when prefetching the next zoom level, always re-derive tile range from raw viewport transform using nextN grid size; never scale current-level indices up (grid coordinate spaces are incompatible).
-- [Reanimated 4 worklets Babel plugin required for web](reanimated4-worklets-babel-plugin.md) — missing react-native-worklets/plugin causes web-only "Invalid hook call" crash; babel-preset-expo does NOT include it automatically.
-- [reanimated mock __esModule + RN render-path strategy](reanimated-mock-esmodule.md) — three traps when mounting WarehouseMapView (or similar) past the containerW=0 early return in tests.
+- [Worklets transform ownership](reanimated4-worklets-babel-plugin.md) — inspect the installed Expo preset on SDK upgrades; newer presets supply the transform, unlike the historical SDK 54 setup.
 - [Poe Bot API Protocol](poe-bot-api-protocol.md) — Poe uses its own SSE protocol (not OpenAI chat/completions); OpenAI SDK with poe.com baseURL was always 404.
 - [pdfjs-dist v5 Node.js legacy build](pdfjs-legacy-node.md) — pdfjs-dist v5+ uses DOMMatrix (browser-only); in Node.js use `import("pdfjs-dist/legacy/build/pdf.mjs")` not `import("pdfjs-dist")`.
 - [FlatList ListHeaderComponent inline function remounts children](flatlist-header-inline-fn.md) — passing an inline arrow function to ListHeaderComponent causes complete remount of all children on every parent re-render; pass a JSX element instead.
@@ -26,7 +25,7 @@
 - [api-server lazy AI client init](api-server-lazy-ai-client.md) — module-level buildClient() in aiProvider.ts crashes server before port binds if POE_API_KEY2 missing; _client must be lazily initialized in getAiClient(), not at module load.
 - [pnpm @babel/core override must be capped below 8](babel-core-override-cap.md) — Expo/Metro requires Babel ^7; a `>=7.x` override without `<8.0.0` resolves to Babel 8 and breaks web bundling with "Requires Babel ^7.0.0-0".
 - [Clerk getToken unstable reference on web](clerk-gettoken-unstable-web.md) — getToken from useAuth() gets a new ref on token refresh; putting it in useCallback deps causes an infinite re-render/re-mount loop manifesting as screen flashing + request storm.
-- [Stuck task in AWAITING_INPUT with no question](awaiting-input-stuck-task.md) — agent crash at state-transition moment; fix is clicking "Update from main" in the Replit UI (cannot be automated).
+- [Task input and UI controls](awaiting-input-stuck-task.md) — verify the task workflow and visible controls; do not assume “Update from main” exists or that waiting implies a crash.
 - [Silent task failure recovery](silent-task-failure-recovery.md) — FAILED/ERROR with no error message; distinct from AWAITING_INPUT; fix is Retry/re-run in the Replit UI (cannot be automated).
 - [api-zod codegen dev-boot clean race](codegen-dev-boot-race.md) — dev predev must use locked idempotent codegen:ensure, not raw orval clean, or concurrent api-server boot dies with ERR_MODULE_NOT_FOUND.
 - [Clerk signals useSignIn lacks authenticateWithRedirect](clerk-signals-useSignIn-no-authredirect.md) — @clerk/react 6.11.3 useSignIn() returns a future resource w/o authenticateWithRedirect; use useClerk().client.signIn for web OAuth redirect.
@@ -39,27 +38,26 @@
 - [closePool must tolerate mocked @workspace/db](closepool-mocked-db.md) — global afterAll teardown runs in mocked-db suites where pool is undefined; guard for missing pool, not just a module-local flag.
 - [Validation workflow wiring](validation-workflow-wiring.md) — setValidationCommand auto-creates isValidation workflow AND wires it into the Project gate; removeWorkflow also unwires it.
 - [drizzle push under validation load](drizzle-push-validation-load.md) — jest globalSetup drizzle-kit push can exceed 30s under concurrent post-merge validation; use 120s timeout, DB is fine.
-- [reverseVendorMap row-order flake](vendor-map-row-order-flake.md) — vendorNameResolutionMap conflict-winner tests rely on physical DB row order and flake when vendor rows are touched; unrelated to most changes.
+- [Drizzle push zero-exit errors](drizzle-push-zero-exit-errors.md) — a zero exit can accompany a SQL error; require actual schema completion, not just a later helper-function check.
 - [Uncancelled Promise.race timeout timers](uncancelled-race-timeout-timers.md) — un-cleared setTimeout in a race keeps Jest workers alive ("Jest did not exit"); clearTimeout in finally + unref fallback timers.
 - [Shared-DB fixture prefix wipe](shared-db-fixture-prefix-wipe.md) — parallel Jest suites on one shared DB must never blanket-delete by fixture prefix; delete only rows the current worker seeded.
 - [expo-file-system source typecheck leak](expo-fs-src-typecheck.md) — package main points at src/*.ts, so strict tsc flags error inside node_modules; alias subpath to build/*.d.ts via tsconfig paths.
 - [Stale tsbuildinfo empty dist](stale-tsbuildinfo-empty-dist.md) — TS2306 "dist/index.d.ts is not a module" means tsbuildinfo lied; rm the lib's tsconfig.tsbuildinfo and rebuild.
-- [RTLRN migration patterns](rtlrn-migration-patterns.md) — key rules: await render(); root=undefined when component returns null; SVG Text mock must use "Text" not "svg-text"; never render() inside jest.isolateModules(); use await act(async) for onPress calls.
-- [RTLRN custom-host queries](rtrln-custom-host-queries.md) — project RN mocks expose TextInput values as host props; nested labels may need root-tree text traversal instead of display-value/exact-text queries.
-- [Async RN render and unmount](rntl-async-render-unmount.md) — current React 19 RN tests require awaited render/unmount and async act around route transitions.
-- [vendor_map heap-order tests](vendor-map-heap-order-tests.md) — vendor suites depend on physical page order; winners must sit on later pages than rivals (fillfactor 50 + padded re-insert); serialize shared-DB jest runs.
 - [ts-ignore leaks into inferred return type](ts-ignore-worklet-return-leak.md) — @ts-ignore silences its line but the property still enters the object's inferred type and errors at the use site; cast the value instead.
 - [parts-id e2e via Clerk approval gate](parts-id-e2e-clerk-approval.md) — fresh sign-ins land users.status='pending' (403 + pending screen); approve the row via SQL before the tester runs; throwaway users via Clerk backend API.
 - [pnpm lockfile drift on main](pnpm-lockfile-drift.md) — RESOLVED; dep changes surgical again. If drift recurs: revert lockfile, re-link, reconcile via lockfile-only install in isolated commit.
-- [Replit pnpm launcher runtime](replit-pnpm-launcher-runtime.md) — the packaged pnpm executable may run under an older Node patch than the active node on PATH; validate the child runtime directly.
+- [Replit Node runtime selection](replit-pnpm-launcher-runtime.md) — Replit's major module and pnpm launcher can differ from the pinned child runtime; verify the executable used by scripts.
 - [API test database mode](api-test-database-env.md) — direct API-server test runs require explicit DATABASE_ENV=test before the suite can start.
 - [SVG load singleton retries](svg-load-singleton-retry.md) — a settled module-level load promise must be discarded when cache data is unusable on either platform, or later cold loads stay blank.
 - [SheetJS ArrayBuffer fixtures](sheetjs-array-buffer-fixtures.md) — type:"array" ODS fixtures return an ArrayBuffer; pass it directly instead of converting it as a number array.
 - [Support analytics privacy](support-analytics-privacy.md) — use keyed rotating grouping or disable unique visitors; disclose bounded UTC windows and suppression.
+- [Screen-view test timing](screen-view-test-timing.md) — fire-and-forget telemetry inserts can flake only under concurrent standard-tier database load; verify in isolation before assigning ownership.
 - [Knip UI package boundaries](knip-ui-package-boundaries.md) — dynamically discovered components and CSS-only imports need explicit Knip configuration.
 - [Standard-tier database pool pressure](standard-db-pool-pressure.md) — concurrent validation can exhaust PostgreSQL clients; confirm affected API suites in isolation before assigning regression ownership.
 - [Mapped Jest context mocks](mapped-jest-context-mocks.md) — when a path is mapped to a manual mock, configure that exported mock instance; a separate local spy may not be consumed by the screen.
+- [Separate read-model fixtures](separate-read-model-test-fixtures.md) — status snapshots and editable resources can refresh independently; waiting cannot repair a permanently stale fixture.
 - [Orval barrel append behavior](orval-barrel-append.md) — normalize managed barrel exports because newer Orval runs can append duplicates instead of replacing them.
+- [Generated-client validation staging](generated-client-validation-staging.md) — codegen-check compares generated files to the unstaged Git diff; stage intentional generated changes before the locked tier.
 - [ESLint import sort order](eslint-import-sort-order.md) — use fix-dry-run output when simple-import-sort rejects valid but noncanonical package/specifier ordering.
 - [Patch published packages instead of vendoring build output](pnpm-patched-published-package.md) — repo-wide dist ignores can silently omit runtime files from directory overrides; patch a pinned registry tarball instead.
 - [GitHub Actions token PR creation policy](github-actions-token-pr-creation.md) — disabling workflow-token PR approval also blocks PR creation; publish a reviewable automation branch instead.
@@ -74,7 +72,7 @@
 - [Disabled query cache observers](disabled-query-cache-observers.md) — when a disabled query-backed screen must react to app-owned cache writes, subscribe to QueryCache and read the stable key directly.
 - [Task-plan heading parser](task-plan-heading-parser.md) — put detailed Validation before Validation tier so the locked runner parses the intended section.
 - [Replit active configuration read boundary](replit-active-config-read-boundary.md) — no documented runtime reader exists; `/run/replit/env` is environment-only and may contain secrets.
-- [Replit config validation drift](replit-config-validation-drift.md) — standard validation can stop before project checks when an unrelated working-tree `.replit` port table differs from its contract.
+- [Replit config validation drift](replit-config-validation-drift.md) — standard validation can stop before project checks when an unrelated working-tree .replit port table differs from its contract.
 - [SearchScreen QueryClient test harness](searchscreen-queryclient-harness.md) — direct mounts need a provider; result assertions also need seeded active-cache data.
 - [API health restart recovery](api-health-restart-recovery.md) — preserve terminal restart outcomes through cleanup and refresh dependent health snapshots on recovery.
 - [Help assistant async lifecycles](help-assistant-async-lifecycles.md) — content refresh and assistant requests need independent cancellation and stale-result ownership.
@@ -83,15 +81,88 @@
 - [Account skill projection recovery](account-skill-recovery.md) — validate preserved backups against their own manifest and bytes because canonical source revisions may advance.
 - [Provider probe deadlines and permits](provider-probe-deadlines-permits.md) — response deadlines may expire before transports settle; retain concurrency permits until transport settlement.
 - [Serial lock kernel guard](serial-lock-kernel-guard.md) — stale-holder reclaim needs an OS-backed critical section; lease-file unlinking has a replacement race.
+- [Serial-lock resource inheritance](serial-lock-resource-env.md) — nested wrappers for different resources must not inherit the parent lock-file path or validation can deadlock.
+- [Serial-lock recovery ownership](serial-lock-recovery-safety.md) — stale reclaim must read registered worker identity under the guard and ignore the active holder's own queue entry.
 - [Serial-lock disappearance tests](serial-lock-disappearance-tests.md) — isolate temporary flock shims in PATH; otherwise spawn lookup can fall through to the host utility after the shim vanishes.
 - [Validation runtime controls](validation-runtime-controls.md) — timeout and watchdog paths must own process trees and reject missing or stale result evidence before declaring success.
+- [Registered long validation observation](registered-long-validation.md) — service observation cannot be extended; pending stays nonzero and later terminal evidence is authoritative.
+- [Validation report ordering](validation-report-writer-ordering.md) — no source, memory or .replit writes during a bound tier; any change fails the run as "inputs changed".
+- [Managed worker standard input](managed-worker-stdin.md) — pass inline programs as arguments or files; zero exit without workload markers can mean nothing ran.
+- [Full standard validation duration](full-standard-validation-duration.md) — the standard tier may exceed a foreground call limit; run the exact command in the background and wait for its terminal report.
 - [Failure Gate package synchronization](failure-gate-package-sync.md) — refresh the tracked validation archive after changing tier membership or packaged support files.
-- [Parts ID focused test runner](parts-id-focused-test-runner.md) — invoke Jest directly for one suite; the package wrapper requires the full suite-count floor.
-- [Standard-tier baseline failures](standard-tier-baseline-failures.md) — classify unrelated full-tier test failures with focused reruns before changing scoped validation work.
+- [Completion handoff lifecycle](completion-handoff-lifecycle.md) — handoff persists pending→claimed→finished; plan-less tier starts are rejected while any record exists.
+- [Owner-selected Failure Gate source](failure-gate-source-selection.md) — the owner designated the December 5 supplied archive as latest; selection is separate from adoption.
 - [Auth-scoped durable drafts](auth-scoped-durable-drafts.md) — tie readiness to the exact user, clear UI state on identity changes, and serialize saves with logout deletion.
-- [RNTL 14 async fireEvent](rntl14-async-fireevent.md) — every fireEvent call returns a promise with its own act scope; await each interaction before starting another lifecycle helper.
 - [OpenAPI integer Zod enforcement](openapi-integer-zod-enforcement.md) — generated Zod schemas may accept fractions for OpenAPI integer fields; enforce safe integers at write boundaries.
-- [Completion validation tier drift](completion-validation-tier-drift.md) — completion callbacks may run every registered tier; unrelated full-suite failures can reject a task whose declared tier passed.
+- [Completion validation tier drift](completion-validation-tier-drift.md) — callbacks may fan out across tiers, and long registered runs can be stopped by a polling limit; preserve scoped evidence.
 - [Public history release boundary](public-history-release-boundary.md) — fail closed on incomplete history scans; report existing historical findings without leaking paths or values until owner purge.
-- [Dead-export lint baseline](dead-export-lint-baseline.md) — root lint currently fails because check-dead-exports reports an unlisted `tsc` binary in package metadata.
+- [Dead-export lint baseline](dead-export-lint-baseline.md) — libraries must declare CLIs they invoke; as of 2026-12-07 root lint:libs fails on zone-validation sort/control-regex errors.
 - [Shared API codegen ownership](codegen-shared-lock.md) — all destructive generators use one tokenized serial resource and cache the resolved toolchain graph.
+- [Parts ID web build domain](parts-id-web-build-domain.md) — regeneration must use a stable non-preview deployment domain because native validation rejects *.replit.dev.
+- [Protected GitHub history rewrites](protected-github-history-rewrites.md) — protected force rewrites may require both force-push permission and admin bypass; restore rules with a fail-safe trap.
+- [GitHub pull refs survive branch rewrites](github-pull-refs-history.md) — normal clones omit read-only refs/pull; mirror scans can reveal provider-retained history that only GitHub can remove.
+- [Public-head history evidence expires](public-head-history-evidence-expires.md) — a dated clean branch-head scan cannot clear newly added public heads; recheck every ref class at release time.
+- [Expo static web serializer artifacts](expo-static-web-serializer-artifacts.md) — detect web export artifacts by their static/js/web filename path when serializer platform metadata is unreliable.
+- [Node -e fixture arguments](node-e-fixtures.md) — inline Node child fixtures receive their first argument at process.argv[1], without a placeholder script filename.
+- [Floor-plan fixture isolation](floor-plan-fixture-isolation.md) — serialize shared metadata/cache fixtures and set a deterministic bucket when tests expect stored SVGs.
+- [Dictionary deadline cleanup](dictionary-deadline-cleanup.md) — outer load deadlines must not outrun PostgreSQL transaction cancellation and client release.
+- [Focused Jest selector arguments](validation-step-command-parser.md) — pass the path separately after `--runTestsByPath`; verify the suite count because wrappers can mislabel an ignored selector.
+- [Jest 30 test-path option](jest30-test-path-option.md) — Jest 30 requires the plural `--testPathPatterns`; the singular flag fails before running tests.
+- [Validation parity contracts](validation-parity-contracts.md) — new validation contracts must update tier membership and every companion coverage inventory.
+- [Generated output inventory](generated-output-inventory.md) — new OpenAPI-generated type files must be registered in the tracked output manifest.
+- [Canonical skill bundle rebases](canonical-skill-bundle-rebases.md) — resolve generated bundle manifests against the active package-selection contract, then recompute hashes from the merged tree.
+- [Node Web CryptoKey test constructor](node-webcrypto-cryptokey-constructor.md) — Node Web Crypto may not expose CryptoKey on webcrypto; derive the constructor from a generated key for browser-path tests.
+- [Test result artifact schema](test-result-artifact-schema.md) — Jest/Vitest share core counts, but Vitest may omit runtime-error suite counts; pending assertions are not executed evidence.
+- [Startup unref timer tests](startup-unref-timer-tests.md) — fake timers can miss unref’d callbacks in dynamically imported startup modules; prefer deferred state assertions.
+- [PostgreSQL legacy cleanup diagnostics](postgres-legacy-cleanup-diagnostics.md) — inspect triggers/dependencies, never cascade, and report absent/removed/retained without object names.
+- [Bulk enrichment restart state](bulk-enrichment-restart-state.md) — restore only terminal persisted outcomes; never revive stale running or stopping rows after an API restart.
+- [Startup probe cancellation](startup-probe-cancellation.md) — Promise deadlines do not cancel PostgreSQL work; own client cleanup, session timeout restoration, and retry-budget checks.
+- [Search generation guards](search-generation-guards.md) — every visible, AI, and durable search publication must still belong to the newest request generation.
+- [Release lock-order fixtures](release-lock-order-fixtures.md) — use a local Git shim and lock-file visibility to prove HEAD reads occur only after coordination-lock acquisition.
+- [CI parity revision refresh](ci-parity-revision-refresh.md) — a committed report analyzes its parent revision; later unrelated commits make it stale.
+- [Jest shared CJS helpers](jest-shared-cjs-helper.md) — source-inspection helpers shared with CommonJS Jest suites must expose a CJS bridge.
+- [Jest cleanup child runtime](jest-cleanup-child-runtime.md) — standalone DB cleanup children must declare NODE_ENV and test-worker markers before loading the guarded DB package.
+- [PostgreSQL fixture teardown](postgres-fixture-teardown.md) — register ownership only after successful inserts; make each cleanup retryable and non-masking.
+- [PostgreSQL leases](postgresql-leases.md) — use database time for expiry and fence terminal writes by the current lease owner.
+- [PostgreSQL advisory invocation locks](postgres-advisory-invocation-locks.md) — session locks protect remote liveness; transaction try-locks on the same key safely probe and guard cleanup.
+- [PostgreSQL timestamp round-trip precision](postgres-timestamp-roundtrip.md) — JavaScript `Date` drops PostgreSQL sub-millisecond precision; avoid exact timestamp equality after reading and round-tripping.
+- [Workflow stop during startup](workflow-stop-startup-race.md) — a successful stop against not_started can race with pending startup; verify state and ports after a delay.
+- [Durable PDF queue staging](durable-pdf-queue-staging.md) — preserve staged upload parts until a queued worker claims its job; a queued in-memory buffer cannot survive a restart.
+- [Expo SQLite web bundle boundary](expo-sqlite-web-bundle-boundary.md) — runtime Platform guards cannot prevent Expo SQLite's WASM worker from entering a web bundle; use a platform-specific module.
+- [RNTL stalled event tests](rntl-stalled-event-tests.md) — pressing an async handler backed by a never-settling fetch can hang act despite fake timers; test deadline mechanics and UI feedback separately.
+- [ResultCard lightbox test observability](rntl-result-card-lightbox-tests.md) — when the custom renderer hides nested Modal nodes, assert the gallery URI list and sparse slot index instead of blaming runtime rendering.
+- [Git HTTP trace flags](git-http-trace-flags.md) — unset trace environment variables during authenticated Git operations; assigning "0" may still emit verbose request diagnostics.
+- [Pino HTTP automatic 5xx stacks](pino-http-automatic-5xx-stacks.md) — override pino-http's automatic 5xx error object to avoid access-log stacks.
+- [Catalog PDF terminal ownership](catalog-pdf-terminal-ownership.md) — keep rollback snapshots, terminal status, late cancellation, and Resume ownership consistent.
+- [Catalog PDF partial resume decision](catalog-pdf-partial-resume.md) — ordinary worker failure retains completed pages; keep cancellation and uncertain-state cleanup separate.
+- [Inventory snapshot schema compatibility](inventory-snapshot-schema-compatibility.md) — retain supported historical field lists and fingerprints as the snapshot schema grows.
+- [Task merge source persistence](task-merge-source-persistence.md) — completion status does not ensure uncommitted fixes survive later merges; verify the current tree and commit essential changes.
+- [Guarded Git read checks](guarded-git-read-checks.md) — read-only Git-based checks can encounter index-lock protection; distinguish tool access from validation failures.
+- [Glob and minimatch compatibility](glob-minimatch-compatibility.md) — global safe-major overrides can change CommonJS exports; keep consumers such as test-exclude on an adapter-compatible release.
+- [Native follow-up limits](native-follow-up-description-limit.md) — complete follow-up descriptions must fit the callback’s 4,000-character limit before publication.
+- [Workspace compiler peer leakage](workspace-compiler-peer-leakage.md) — inspect package-local tsc shims when introducing a second compiler; unchanged root pins do not prevent peer-driven CLI changes.
+- [Native source handoff integrity](native-source-handoff-integrity.md) — transported patches may shorten literal dollar quoting; restore only when supplied fingerprints match exactly.
+- [IFTTT signup alerts](ifttt-signup-alert-contract.md) — user-reported Applet uses parts_id_new_signup and a fixed generic notification; phone delivery remains unverified.
+- [Signed JSON test transport](signed-json-test-transport.md) — Superagent JSON-serializes Buffer inputs; send signed text unchanged and check actual wire bytes.
+- [JSON fixture omission semantics](json-fixture-omission-semantics.md) — test missing JSON fields by omitting keys conditionally; `undefined` can trigger a destructured default before serialization.
+- [Native source patch transport](native-source-patch-transport.md) — normalize captured diff chunk endings before concatenation, hashing and native-description publication.
+- [Consumer subpath compatibility](consumer-subpath-compatibility.md) — semver-valid resolutions can lack required subpaths; constrain the affected consumer and test its actual installed load.
+- [React compiler async boundaries](react-compiler-async-boundaries.md) — distinguish real synchronous resets from awaited I/O and preserve cancellation when making continuations explicit.
+- [Expo startup capture timing](expo-startup-capture.md) — fresh screenshots can be blank before fonts and Clerk finish; wait for an observable screen before assigning a cause.
+- [Design artifact route screenshots](design-artifact-route-screenshots.md) — screenshot capture inserts `/preview/` for design artifacts; inspect its actual URL before diagnosing an app route.
+- [Nested fake-timer cleanup](nested-fake-timer-cleanup.md) — nested teardown precedes outer unmount; a live interval makes runAllTimers loop rather than drain.
+- [Development preview port URLs](development-preview-port-urls.md) — use explicit public ports on the current dev domain; invented hostname suffixes can exceed DNS limits.
+- [API wrapper startup-order tests](api-wrapper-startup-order-tests.md) — launch the real wrapper with a focused probe; helper-only coverage cannot prove pre-Jest ordering.
+- [Webhook verifier interoperability](webhook-verifier-interoperability.md) — module-format compatibility and actual provider-signature acceptance are separate contracts; exercise signed raw-body routes.
+- [Validation cancellation lifetimes](background-validation-cancellation.md) — preserve nested release callers and proof beyond harness scratch; host-wide supervisor kills still retain exclusion.
+- [Storage test project boundary](storage-test-project-boundary.md) — real storage acceptance belongs in a separate Replit test project, not just another bucket in the production project.
+- [Prior-boot lock quarantine](prior-boot-lock-quarantine.md) — owner-approved: earlier-session leases with gone holders auto-quarantine; owner route covers the rest.
+- [Synthetic test-all lock isolation](synthetic-test-all-lock-isolation.md) — fixtures running test-all must hold a private lease or they queue on the live one.
+- [Mobile Search layout in tests](mobile-search-layout-tests.md) — Jest renders mobile layout: no New Search button; lower-confidence notice lives in the Advanced Filters modal.
+- [Lease proof retention](proof-retention.md) — prune only finalized, unreferenced, old proofs; sibling leases and validation attempts hold references.
+- [Fixture readiness atomic publication](fixture-readiness-atomic-publication.md) — polled PID files must be renamed into place; an empty read becomes PID 0 and kill(0,0) hits the caller's own group.
+- [KeyboardDoneInput platform tests](keyboard-done-platform-tests.md) — runtime Platform.OS changes did not reliably select its iOS accessory branch in Jest; establish platform mocks before module load.
+- [Dependency security contract floors](dependency-security-contract-floors.md) — audit fixes that raise override floors must update the exact-range security contract in the same change.
+- [Bash test child-status capture](bash-test-status-capture.md) — reset rc=0 before each captured child; `${rc:-0}` keeps stale failures and hides unexpected successes.
+- [ESM main-module detection through symlinks](esm-main-symlink-detection.md) — compare real paths in argv[1]-vs-import.meta.url checks or a symlinked CLI silently exits 0.
+- [Real run-tier fixtures](real-run-tier-fixtures.md) — accepted runs need a committed Git repo, dependency identity stubs and the validation file bootstrap before steps dispatch.

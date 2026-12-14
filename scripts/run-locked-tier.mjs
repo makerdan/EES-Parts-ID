@@ -4,6 +4,9 @@
  */
 import { spawnSync } from "node:child_process";
 import { resolveTaskCompletionSelection } from "./lib/tier-lock-check.mjs";
+import { admissionId } from "./lib/task-admission.mjs";
+import { readFileSync } from "node:fs";
+import { assertNoActiveTaskAttempt } from "./lib/validation-attempts.mjs";
 
 const [planFile, ...rest] = process.argv.slice(2);
 if (!planFile) {
@@ -16,7 +19,13 @@ if (!plan.ok) {
   process.exit(2);
 }
 console.log(`[run-locked-tier] selected exactly one registered command: ${plan.command}`);
-const result = spawnSync(process.execPath, ["scripts/run-tier.mjs", plan.tier, ...rest], {
+try {
+  assertNoActiveTaskAttempt(admissionId(readFileSync(plan.path, "utf8")));
+} catch (error) {
+  console.error(`[run-locked-tier] duplicate or uncertain prior launch: ${error.message}`);
+  process.exit(2);
+}
+const result = spawnSync("pnpm", ["run", plan.command, ...rest], {
   stdio: "inherit",
   env: { ...process.env, TASK_PLAN_FILE: plan.path },
 });

@@ -1,6 +1,6 @@
 import { Feather } from "@expo/vector-icons";
 import type { InventoryItem, SearchResult } from "@workspace/api-client-react";
-import React, { useRef, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   ActivityIndicator,
   Pressable,
@@ -16,6 +16,8 @@ import { RetryImage } from "@/components/RetryImage";
 import { getSizeLabel, SizeVariantDropdown } from "@/components/SizeVariantDropdown";
 import { useApp } from "@/contexts/AppContext";
 import { useColors } from "@/hooks/useColors";
+import { getInventoryPhotoIndex, getInventoryPhotoLabel, getInventoryPhotos } from "@/utils/inventoryPhotos";
+import { formatOpOq } from "@/utils/opOqFormatting";
 
 interface ResultCardProps {
   result: SearchResult;
@@ -69,6 +71,13 @@ function getConfidenceLevel(confidence: number): "high" | "medium" | "low" {
   return "low";
 }
 
+function prioritizeSearchBinLocations(locations: Array<string>): Array<string> {
+  return [
+    ...locations.filter((location) => !location.startsWith("50-")),
+    ...locations.filter((location) => location.startsWith("50-")),
+  ];
+}
+
 function ConfidenceBadge({ confidence }: { confidence: number }) {
   const level = getConfidenceLevel(confidence);
   const color = CONFIDENCE_COLORS[level];
@@ -93,7 +102,7 @@ function VariantChip({
       <Text style={[varStyles.catalog, { color: colors.primary }]}>{item.catalog}</Text>
       {item.binLocations && item.binLocations.length > 0 ? (
         <Text style={[varStyles.bin, { color: colors.mutedForeground }]}>
-          {item.binLocations.join(", ")}
+          {prioritizeSearchBinLocations(item.binLocations).join(", ")}
         </Text>
       ) : null}
     </View>
@@ -128,6 +137,7 @@ export function ResultCard({ result, onEditItem, onShowOnMap, onMeasure, onVaria
   const [localEnrichedAt, setLocalEnrichedAt] = useState<Date | string | null | undefined>(undefined);
   const [activeItem, setActiveItem] = useState<InventoryItem>(result.item);
   const { item, confidence, seriesLabel, variants } = result;
+  const displayBinLocations = prioritizeSearchBinLocations(activeItem.binLocations ?? []);
   const fs = (base: number) => Math.round(base * fontScale);
 
   const hasVariants = variants && variants.length > 0;
@@ -135,6 +145,32 @@ export function ResultCard({ result, onEditItem, onShowOnMap, onMeasure, onVaria
   const hasKeywords = displayKeywords && displayKeywords.length > 0;
   const displayEnrichedAt = localEnrichedAt !== undefined ? localEnrichedAt : activeItem.enrichedAt;
   const isViewingVariant = activeItem.id !== item.id;
+  const photoSlots = getInventoryPhotos(activeItem);
+  const photoUris = photoSlots.map((photo) => photo.uri);
+  const photoLabels = photoSlots.map((photo) => getInventoryPhotoLabel(photo.slot));
+
+  // Search results are patched in place after an edit. Keep the mounted card
+  // pointed at the new base item instead of retaining the serialized result
+  // that was present when the card first mounted. A deliberately selected
+  // variant remains selected when the refreshed result still contains it; if
+  // that variant disappeared, fall back to the refreshed base item.
+  const [previousResult, setPreviousResult] = useState({ item, variants });
+  if (previousResult.item !== item || previousResult.variants !== variants) {
+    setPreviousResult({ item, variants });
+    const selectedVariant = isViewingVariant
+      ? variants?.find((variant) => variant.id === activeItem.id)
+      : undefined;
+    const nextActiveItem = selectedVariant ?? item;
+    setActiveItem(nextActiveItem);
+    if (!selectedVariant) {
+      setLocalKeywords(null);
+      setLocalEnrichedAt(undefined);
+      setReenrichState("idle");
+    }
+  }
+  useEffect(() => {
+    reenrichStateRef.current = reenrichState;
+  }, [reenrichState]);
 
   const handleReenrich = async () => {
     if (!onReenrichKeywords || reenrichStateRef.current === "loading") return;
@@ -168,7 +204,12 @@ export function ResultCard({ result, onEditItem, onShowOnMap, onMeasure, onVaria
 
   return (
     <>
-    <Pressable onPress={handlePress}>
+    <Pressable
+      onPress={handlePress}
+      accessibilityLabel={`${activeItem.catalog}, ${expanded ? "collapse" : "expand"} part details`}
+      accessibilityRole="button"
+      accessibilityState={{ expanded }}
+    >
       <View
         style={[
           cardStyles.container,
@@ -178,6 +219,7 @@ export function ResultCard({ result, onEditItem, onShowOnMap, onMeasure, onVaria
             borderWidth: rank === 0 ? 1.5 : 1,
           },
         ]}
+        testID={`result-card-${item.id}`}
       >
         {/* Header */}
         <View style={cardStyles.header}>
@@ -217,47 +259,29 @@ export function ResultCard({ result, onEditItem, onShowOnMap, onMeasure, onVaria
             </View>
           </View>
           <View style={cardStyles.headerRight}>
-            {(activeItem.thumbnailUrl ?? activeItem.imageUrl ?? activeItem.thumbnailUrl2 ?? activeItem.imageUrl2) ? (() => {
-              const slot1 = activeItem.thumbnailUrl ?? activeItem.imageUrl ?? null;
-              const slot2 = activeItem.thumbnailUrl2 ?? activeItem.imageUrl2 ?? null;
-              const allUris = [
-                ...(activeItem.imageUrl ?? activeItem.thumbnailUrl ? [(activeItem.imageUrl ?? activeItem.thumbnailUrl) as string] : []),
-                ...(activeItem.imageUrl2 ?? activeItem.thumbnailUrl2 ? [(activeItem.imageUrl2 ?? activeItem.thumbnailUrl2) as string] : []),
-              ];
-              const isSmall = slot1 !== null && slot2 !== null;
-              return (
-                <View style={cardStyles.thumbnailRow}>
-                  {slot1 ? (
-                    <Pressable
-                      onPress={(e) => { e?.stopPropagation?.(); setLightboxUris(allUris); setLightboxIndex(0); }}
-                      hitSlop={4}
-                      accessibilityLabel={`View photo 1 for ${activeItem.catalog}`}
-                      accessibilityRole="button"
-                    >
-                      <RetryImage
-                        uri={slot1}
-                        style={isSmall ? cardStyles.thumbnailSmall : cardStyles.thumbnail}
-                        resizeMode="cover"
-                      />
-                    </Pressable>
-                  ) : null}
-                  {slot2 ? (
-                    <Pressable
-                      onPress={(e) => { e?.stopPropagation?.(); setLightboxUris(allUris); setLightboxIndex(slot1 ? 1 : 0); }}
-                      hitSlop={4}
-                      accessibilityLabel={`View photo 2 for ${activeItem.catalog}`}
-                      accessibilityRole="button"
-                    >
-                      <RetryImage
-                        uri={slot2}
-                        style={cardStyles.thumbnailSmall}
-                        resizeMode="cover"
-                      />
-                    </Pressable>
-                  ) : null}
-                </View>
-              );
-            })() : (
+            {photoSlots.length > 0 ? (
+              <View style={cardStyles.thumbnailRow}>
+                {photoSlots.map((photo) => (
+                  <Pressable
+                    key={photo.slot}
+                    onPress={(e) => {
+                      e?.stopPropagation?.();
+                      setLightboxUris(photoUris);
+                      setLightboxIndex(getInventoryPhotoIndex(photoSlots, photo.slot));
+                    }}
+                    hitSlop={4}
+                    accessibilityLabel={`View photo ${photo.slot} for ${activeItem.catalog}`}
+                    accessibilityRole="button"
+                  >
+                    <RetryImage
+                      uri={photo.previewUri}
+                      style={photoSlots.length > 2 ? cardStyles.thumbnailCompact : photoSlots.length > 1 ? cardStyles.thumbnailSmall : cardStyles.thumbnail}
+                      resizeMode="cover"
+                    />
+                  </Pressable>
+                ))}
+              </View>
+            ) : (
               <View style={[cardStyles.thumbnail, cardStyles.thumbnailPlaceholder, { backgroundColor: colors.muted, borderColor: colors.border }]}>
                 <Feather name="image" size={22} color={colors.mutedForeground} />
               </View>
@@ -295,18 +319,20 @@ export function ResultCard({ result, onEditItem, onShowOnMap, onMeasure, onVaria
         )}
 
         {/* Bin location(s) — read-only */}
-        {activeItem.binLocations && activeItem.binLocations.length > 0 ? (
+        {displayBinLocations.length > 0 ? (
           <View style={[cardStyles.binRow, { backgroundColor: colors.accent }]}>
             <PinIcon fill="#f59e0b" stroke="#b45309" size={16} />
             <Text style={[cardStyles.binText, { color: colors.accentForeground, flex: 1 }]}>
-              {activeItem.binLocations.length === 1 ? "Bin: " : "Bins: "}
-              {activeItem.binLocations.join(", ")}
+              {displayBinLocations.length === 1 ? "Bin: " : "Bins: "}
+              {displayBinLocations.join(", ")}
             </Text>
             {onShowOnMap ? (
               <Pressable
                 onPress={(e) => { e?.stopPropagation?.(); onShowOnMap(activeItem); }}
                 hitSlop={8}
                 style={[cardStyles.binActionBtn, { borderColor: colors.accentForeground + "44" }]}
+                accessibilityLabel={`Show ${activeItem.catalog} on map`}
+                accessibilityRole="button"
               >
                 <Text style={[cardStyles.binActionText, { color: colors.accentForeground }]}>Map it!</Text>
               </Pressable>
@@ -321,13 +347,13 @@ export function ResultCard({ result, onEditItem, onShowOnMap, onMeasure, onVaria
           </View>
         )}
 
-        {/* Database-generated OP + OQ total — read-only and active-item aware */}
+        {/* Compact OP/OQ summary — read-only and active-item aware */}
         <View style={[cardStyles.totalRow, { backgroundColor: colors.muted, borderColor: colors.border }]}>
-          <Text style={[cardStyles.totalLabel, { color: colors.mutedForeground, fontSize: fs(11) }]}>
-            Total OP/OQ
-          </Text>
-          <Text style={[cardStyles.totalValue, { color: colors.foreground, fontSize: fs(14) }]}>
-            {activeItem.totalOpOq}
+          <Text
+            style={[cardStyles.orderSummary, { color: colors.foreground, fontSize: fs(12) }]}
+            accessibilityLabel={`OP ${formatOpOq(activeItem.orderPurchase)} · OQ ${formatOpOq(activeItem.orderQuantity)} · Total ${formatOpOq(activeItem.totalOpOq)}`}
+          >
+            OP {formatOpOq(activeItem.orderPurchase)} · OQ {formatOpOq(activeItem.orderQuantity)} · Total {formatOpOq(activeItem.totalOpOq)}
           </Text>
         </View>
 
@@ -348,6 +374,8 @@ export function ResultCard({ result, onEditItem, onShowOnMap, onMeasure, onVaria
               onPress={(e) => { e?.stopPropagation?.(); onMeasure(activeItem); }}
               hitSlop={8}
               style={[cardStyles.dimBadge, { backgroundColor: colors.warning + "18", borderWidth: 1, borderColor: colors.warning + "88" }]}
+              accessibilityLabel={`Measure ${activeItem.catalog} dimensions`}
+              accessibilityRole="button"
             >
               <Text style={[cardStyles.dimIcon, { color: colors.warning }]}>📏</Text>
               <Text style={[cardStyles.dimText, { color: colors.warning }]}>Size not measured — tap to measure</Text>
@@ -392,50 +420,38 @@ export function ResultCard({ result, onEditItem, onShowOnMap, onMeasure, onVaria
             ) : null}
 
             {/* Catalog images */}
-            {(activeItem.imageUrl || activeItem.imageUrl2) ? (
+            {photoSlots.length > 0 ? (
               <View style={cardStyles.section}>
                 <Text style={[cardStyles.sectionTitle, { color: colors.mutedForeground }]}>
-                  {activeItem.imageUrl && activeItem.imageUrl2 ? "CATALOG IMAGES" : "CATALOG IMAGE"}
+                  {photoSlots.length > 1 ? "CATALOG IMAGES" : "CATALOG IMAGE"}
                 </Text>
                 <View style={cardStyles.catalogImageRow}>
-                  {activeItem.imageUrl ? (
+                  {photoSlots.map((photo) => (
                     <Pressable
-                      style={[cardStyles.catalogImageWrap, { backgroundColor: colors.muted }, activeItem.imageUrl2 ? cardStyles.catalogImageWrapHalf : null]}
+                      key={photo.slot}
+                      style={[
+                        cardStyles.catalogImageWrap,
+                        { backgroundColor: colors.muted },
+                        photoSlots.length === 1 ? cardStyles.catalogImageWrapFull : null,
+                      ]}
                       onPress={(e) => {
                         e?.stopPropagation?.();
-                        const uris = [activeItem.imageUrl!, ...(activeItem.imageUrl2 ? [activeItem.imageUrl2] : [])];
-                        setLightboxUris(uris);
-                        setLightboxIndex(0);
+                        setLightboxUris(photoUris);
+                        setLightboxIndex(getInventoryPhotoIndex(photoSlots, photo.slot));
                       }}
+                      accessibilityLabel={`View photo ${photo.slot} for ${activeItem.catalog}`}
+                      accessibilityRole="button"
                     >
                       <RetryImage
-                        uri={activeItem.imageUrl}
+                        uri={photo.previewUri}
                         style={cardStyles.catalogImage}
                         resizeMode="contain"
                       />
-                      {activeItem.imageUrl2 ? (
-                        <Text style={[cardStyles.catalogImageLabel, { color: colors.mutedForeground }]}>Box / Label</Text>
-                      ) : null}
+                      <Text style={[cardStyles.catalogImageLabel, { color: colors.mutedForeground }]}>
+                        {getInventoryPhotoLabel(photo.slot)}
+                      </Text>
                     </Pressable>
-                  ) : null}
-                  {activeItem.imageUrl2 ? (
-                    <Pressable
-                      style={[cardStyles.catalogImageWrap, { backgroundColor: colors.muted }, cardStyles.catalogImageWrapHalf]}
-                      onPress={(e) => {
-                        e?.stopPropagation?.();
-                        const uris = [...(activeItem.imageUrl ? [activeItem.imageUrl] : []), activeItem.imageUrl2!];
-                        setLightboxUris(uris);
-                        setLightboxIndex(activeItem.imageUrl ? 1 : 0);
-                      }}
-                    >
-                      <RetryImage
-                        uri={activeItem.imageUrl2}
-                        style={cardStyles.catalogImage}
-                        resizeMode="contain"
-                      />
-                      <Text style={[cardStyles.catalogImageLabel, { color: colors.mutedForeground }]}>Detail / Wire Frame</Text>
-                    </Pressable>
-                  ) : null}
+                  ))}
                 </View>
               </View>
             ) : null}
@@ -476,6 +492,7 @@ export function ResultCard({ result, onEditItem, onShowOnMap, onMeasure, onVaria
                     style={[cardStyles.reenrichBtn, { backgroundColor: colors.muted, borderColor: colors.border, opacity: reenrichState === "loading" ? 0.6 : 1 }]}
                     accessibilityLabel={`Re-enrich keywords for ${activeItem.catalog}`}
                     accessibilityRole="button"
+                    accessibilityState={{ disabled: reenrichState === "loading", busy: reenrichState === "loading" }}
                   >
                     {reenrichState === "loading" ? (
                       <ActivityIndicator size="small" color={colors.primary} style={{ width: 14, height: 14 }} />
@@ -552,7 +569,12 @@ export function ResultCard({ result, onEditItem, onShowOnMap, onMeasure, onVaria
         </Text>
       </View>
     </Pressable>
-    <PhotoLightbox uris={lightboxUris} initialIndex={lightboxIndex} onClose={() => setLightboxUris([])} />
+    <PhotoLightbox
+      uris={lightboxUris}
+      initialIndex={lightboxIndex}
+      photoLabels={photoLabels}
+      onClose={() => setLightboxUris([])}
+    />
     </>
   );
 }
@@ -696,10 +718,10 @@ const cardStyles = StyleSheet.create({
     paddingVertical: 6,
     marginBottom: 8,
   },
-  totalLabel: { fontFamily: "Inter_600SemiBold" },
-  totalValue: { fontFamily: "Inter_700Bold" },
+  orderSummary: { fontFamily: "Inter_600SemiBold" },
   thumbnailRow: {
     flexDirection: "row",
+    flexWrap: "wrap",
     gap: 4,
     marginBottom: 6,
   },
@@ -713,6 +735,11 @@ const cardStyles = StyleSheet.create({
     height: 44,
     borderRadius: 6,
   },
+  thumbnailCompact: {
+    width: 36,
+    height: 36,
+    borderRadius: 5,
+  },
   thumbnailPlaceholder: {
     alignItems: "center",
     justifyContent: "center",
@@ -721,15 +748,16 @@ const cardStyles = StyleSheet.create({
   },
   catalogImageRow: {
     flexDirection: "row",
+    flexWrap: "wrap",
     gap: 8,
   },
   catalogImageWrap: {
-    flex: 1,
+    width: "48%",
     borderRadius: 8,
     overflow: "hidden",
   },
-  catalogImageWrapHalf: {
-    flex: 1,
+  catalogImageWrapFull: {
+    width: "100%",
   },
   catalogImage: {
     width: "100%",

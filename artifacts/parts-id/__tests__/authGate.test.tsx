@@ -38,9 +38,14 @@ const mockUseAuth = jest.fn(() => ({
   getToken: jest.fn(),
 }));
 
-jest.mock("@clerk/expo", () => ({
-  useAuth: mockUseAuth,
-}));
+jest.mock("@clerk/expo", () => {
+  const {
+    assertClerkMockContract,
+    createClerkExpoMock,
+  } = jest.requireActual("../__mocks__/clerk-expo");
+  const clerkMock = createClerkExpoMock({ useAuth: mockUseAuth });
+  return assertClerkMockContract(clerkMock, ["useAuth"], "authGate");
+});
 
 // ── @/contexts/AppContext ──────────────────────────────────────────────────
 // Same pattern: explicit jest.mock keeps the reference stable and shared with
@@ -76,6 +81,30 @@ beforeEach(() => {
 // ── sso-callback exemption (the core contract) ─────────────────────────────
 
 describe("AuthGate — sso-callback exemption", () => {
+  it.each(["pending", "approved", "banned"])(
+    "routes a completed queryless OAuth session from app entry to %s",
+    async (status) => {
+      mockUseSegments.mockReturnValue(["sso-callback"]);
+      const result = await renderAuthGate();
+      expect(mockReplace).not.toHaveBeenCalled();
+      mockUseAuth.mockReturnValue({ isSignedIn: true, isLoaded: true, getToken: jest.fn() });
+      mockUseApp.mockReturnValue({ approvalStatus: "loading", settings: {}, updateSetting: jest.fn() });
+      mockUseSegments.mockReturnValue([]);
+      await result.rerender(<AuthGate />);
+      expect(mockReplace).not.toHaveBeenCalled();
+      mockUseApp.mockReturnValue({ approvalStatus: status, settings: {}, updateSetting: jest.fn() });
+      await result.rerender(<AuthGate />);
+      expect(mockReplace).toHaveBeenCalledWith(
+        status === "approved" ? "/(tabs)" : { pathname: `/${status}` },
+      );
+      if (status !== "approved") expect(mockReplace).not.toHaveBeenCalledWith("/(tabs)");
+      mockReplace.mockClear();
+      mockUseSegments.mockReturnValue([status === "approved" ? "(tabs)" : status]);
+      await result.rerender(<AuthGate />);
+      expect(mockReplace).not.toHaveBeenCalled();
+    },
+  );
+
   it("does NOT redirect to /login when isSignedIn=false and segment is sso-callback", async () => {
     mockUseSegments.mockReturnValue(["sso-callback"]);
     mockUseAuth.mockReturnValue({ isSignedIn: false, isLoaded: true, getToken: jest.fn() });

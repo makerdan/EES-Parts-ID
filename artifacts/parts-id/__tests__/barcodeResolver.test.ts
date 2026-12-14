@@ -31,6 +31,7 @@ import type { InventoryItem } from "@workspace/api-client-react";
 // Mock the entire api-client-react module so lookupByBarcode can be controlled.
 const mockLookupByBarcode = jest.fn<Promise<InventoryItem>, [string]>();
 jest.mock("@workspace/api-client-react", () => ({
+  ...jest.requireActual("@workspace/api-client-react"),
   lookupByBarcode: (...args: [string]) => mockLookupByBarcode(...args),
 }));
 

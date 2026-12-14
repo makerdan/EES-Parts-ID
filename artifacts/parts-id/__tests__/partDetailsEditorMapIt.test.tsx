@@ -56,6 +56,7 @@ jest.mock("@/components/PartPhotoPicker", () => ({
 // ─── @workspace/api-client-react ─────────────────────────────────────────────
 
 jest.mock("@workspace/api-client-react", () => ({
+  ...jest.requireActual("@workspace/api-client-react"),
   useUpdateItemBins:      jest.fn(() => ({ mutateAsync: jest.fn() })),
   useUpdateItemKeywords:  jest.fn(() => ({ mutateAsync: jest.fn() })),
   getListInventoryQueryKey: jest.fn(() => ["inventory"]),

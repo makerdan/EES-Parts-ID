@@ -77,7 +77,8 @@ jest.mock("@/components/KeyboardAwareScrollViewCompat", () => ({
 // ─── @/components/KeyboardDoneInput ───────────────────────────────────────────
 
 jest.mock("@/components/KeyboardDoneInput", () => ({
-  KeyboardDoneInput: () => null,
+  KeyboardDoneInput: (props: Record<string, unknown>) =>
+    require("react").createElement(require("react-native").TextInput, props),
 }));
 
 // ─── @/hooks/usePersistedCollapse (controllable) ──────────────────────────────
@@ -167,6 +168,67 @@ const DEFAULT_VALUES: FilterValues = {
   voltage: "",
   poleCount: "",
 };
+
+function StatefulFilterPanel({
+  initialValues,
+  defaultConfidenceThreshold,
+  collapsed = false,
+  forceExpanded = false,
+  onApply,
+  savedFilters,
+  onSaveSavedFilter,
+  onApplySavedFilter,
+  onDeleteSavedFilter,
+  onValuesChange,
+}: {
+  initialValues: FilterValues;
+  defaultConfidenceThreshold?: number;
+  collapsed?: boolean;
+  forceExpanded?: boolean;
+  onApply?: () => void;
+  savedFilters?: Array<{ id: string; name: string; filters: FilterValues; createdAt: number }>;
+  onSaveSavedFilter?: (name: string) => Promise<void>;
+  onApplySavedFilter?: (preset: { id: string; name: string; filters: FilterValues; createdAt: number }) => void;
+  onDeleteSavedFilter?: (id: string) => Promise<void>;
+  onValuesChange?: (values: FilterValues) => void;
+}) {
+  const [values, setValues] = React.useState(initialValues);
+  React.useEffect(() => {
+    onValuesChange?.(values);
+  }, [onValuesChange, values]);
+  const onChange = React.useCallback((key: keyof FilterValues, value: string | number | boolean) => {
+    setValues(current => ({ ...current, [key]: value }));
+  }, []);
+  return (
+    <>
+      <FilterPanel
+        values={values}
+        onChange={onChange}
+        {...(defaultConfidenceThreshold !== undefined ? { defaultConfidenceThreshold } : {})}
+        forceExpanded={forceExpanded}
+        onApply={onApply}
+        {...(savedFilters !== undefined
+          ? { savedFilters, savedFiltersReady: true, savedFiltersAvailable: true }
+          : {})}
+        {...(onSaveSavedFilter ? { onSaveSavedFilter } : {})}
+        {...(onApplySavedFilter ? { onApplySavedFilter } : {})}
+        {...(onDeleteSavedFilter ? { onDeleteSavedFilter } : {})}
+      />
+    </>
+  );
+}
+
+async function renderStatefulFilterPanel(props: Parameters<typeof StatefulFilterPanel>[0]) {
+  mockUsePersistedCollapse.mockReturnValue([props.collapsed ?? false, jest.fn(), jest.fn(), true]);
+  return await render(<StatefulFilterPanel {...props} />);
+}
+
+function findByLabel(root: Inst, label: string): Inst | undefined {
+  return root.queryAll(
+    node => node.props.accessibilityLabel === label,
+    { includeSelf: true },
+  )[0];
+}
 
 /** Render FilterPanel with the panel expanded (dimCollapsed = false). */
 async function renderExpanded(onApply?: () => void) {
@@ -282,5 +344,349 @@ describe("FilterPanel — Apply buttons", () => {
 
     const applyButtons = findPressablesByText(result.root!, "Apply");
     expect(applyButtons).toHaveLength(0);
+  });
+});
+
+describe("FilterPanel — accessibility semantics", () => {
+  it("announces the Advanced Filters disclosure state and keeps its toggle callback", async () => {
+    const setCollapsed = jest.fn();
+    mockUsePersistedCollapse.mockReturnValue([true, jest.fn(), setCollapsed, true]);
+    const result = await render(
+      <FilterPanel values={DEFAULT_VALUES} onChange={jest.fn()} />,
+    );
+
+    const disclosure = result.root!.queryAll(
+      node => node.props.accessibilityLabel === "Advanced Filters",
+      { includeSelf: true },
+    )[0];
+    expect(disclosure).toBeDefined();
+    expect(disclosure!.props.accessibilityRole).toBe("button");
+    expect(disclosure!.props.accessibilityState).toEqual({ expanded: false });
+    await act(async () => { disclosure!.props.onPress(); });
+    expect(setCollapsed).toHaveBeenCalledWith(false);
+  });
+
+  it.each([
+    ["expanded panel", false],
+    ["force-expanded panel", true],
+  ] as const)("clears all advanced filters without changing keywords or searching in the %s", async (_label, forceExpanded) => {
+    mockUsePersistedCollapse.mockReturnValue([false, jest.fn(), jest.fn(), true]);
+    const onApply = jest.fn();
+    const capturedValues = { current: DEFAULT_VALUES };
+    const initialValues: FilterValues = {
+      ...DEFAULT_VALUES,
+      keywords: "BREAKER",
+      catalog: "BR120",
+      vendor: "Eaton",
+      color: "Red",
+      size: "20A",
+      material: "Copper",
+      textNumbers: "42",
+      confidenceThreshold: 80,
+      minLength: "1",
+      maxLength: "2",
+      minWidth: "3",
+      maxWidth: "4",
+      minHeight: "5",
+      maxHeight: "6",
+      minDiameter: "7",
+      maxDiameter: "8",
+      includeNullDimensions: false,
+      minWeight: "9",
+      maxWeight: "10",
+      category: "Breaker",
+      amperage: "20A",
+      colorChip: "Red",
+      manufacturer: "Eaton",
+      sizeChip: '1/2"',
+      rating: "NEMA 1",
+      wireType: "THHN",
+      wireGauge: "#12",
+      conduitType: "EMT",
+      conduitSize: '3/4"',
+      boxType: "Junction",
+      boxGangCount: "1-Gang",
+      mountingType: "Surface",
+      environment: "Indoor",
+      voltage: "120V",
+      poleCount: "1 Pole",
+    };
+    const result = await render(
+      <StatefulFilterPanel
+        initialValues={initialValues}
+        forceExpanded={forceExpanded}
+        onApply={onApply}
+        onValuesChange={values => { capturedValues.current = values; }}
+      />,
+    );
+
+    const clearAll = result.root!.queryAll(
+      node => node.props.accessibilityLabel === "Clear all advanced filters",
+      { includeSelf: true },
+    )[0];
+    expect(clearAll).toBeDefined();
+    expect(clearAll!.props.accessibilityRole).toBe("button");
+
+    await act(async () => { clearAll!.props.onPress(); });
+    expect(onApply).not.toHaveBeenCalled();
+    expect(capturedValues.current).toEqual({
+      ...DEFAULT_VALUES,
+      keywords: "BREAKER",
+      confidenceThreshold: 50,
+    });
+
+    const apply = result.root!.queryAll(
+      node => node.props.accessibilityLabel === "Apply filters",
+      { includeSelf: true },
+    )[0];
+    await act(async () => { apply!.props.onPress(); });
+    expect(onApply).toHaveBeenCalledTimes(1);
+    expect(onApply).toHaveBeenCalledWith();
+  });
+
+  it("announces selected confidence presets and calls the existing change handler", async () => {
+    mockUsePersistedCollapse.mockReturnValue([false, jest.fn(), jest.fn(), true]);
+    const onChange = jest.fn();
+    const values = { ...DEFAULT_VALUES, confidenceThreshold: 20 };
+    const result = await render(
+      <FilterPanel values={values} onChange={onChange} />,
+    );
+
+    const selectedPreset = result.root!.queryAll(
+      node => node.props.accessibilityLabel === "Minimum confidence 20%",
+      { includeSelf: true },
+    )[0];
+    expect(selectedPreset!.props.accessibilityRole).toBe("button");
+    expect(selectedPreset!.props.accessibilityState).toEqual({ selected: true });
+
+    const nextPreset = result.root!.queryAll(
+      node => node.props.accessibilityLabel === "Minimum confidence 40%",
+      { includeSelf: true },
+    )[0];
+    expect(nextPreset!.props.accessibilityState).toEqual({ selected: false });
+    await act(async () => { nextPreset!.props.onPress(); });
+    expect(onChange).toHaveBeenCalledWith("confidenceThreshold", 40);
+  });
+
+  it("gives the filter clear actions names and keeps their reset behavior", async () => {
+    mockUsePersistedCollapse.mockReturnValue([false, jest.fn(), jest.fn(), true]);
+    const onChange = jest.fn();
+    const values = {
+      ...DEFAULT_VALUES,
+      catalog: "BR120",
+      minLength: "10",
+      manufacturer: "Eaton",
+    };
+    const result = await render(
+      <FilterPanel
+        values={values}
+        onChange={onChange}
+        dimensionCounts={{ category: { Receptacle: 0 } }}
+      />,
+    );
+
+    const clearLength = result.root!.queryAll(
+      node => node.props.accessibilityLabel === "Clear length filters",
+      { includeSelf: true },
+    )[0];
+    expect(clearLength!.props.accessibilityRole).toBe("button");
+    await act(async () => { clearLength!.props.onPress(); });
+    expect(onChange).toHaveBeenCalledWith("minLength", "");
+    expect(onChange).toHaveBeenCalledWith("maxLength", "");
+
+    const clearText = result.root!.queryAll(
+      node => node.props.accessibilityLabel === "Clear text filters",
+      { includeSelf: true },
+    )[0];
+    expect(clearText!.props.accessibilityRole).toBe("button");
+    expect(result.root!.queryAll(
+      node => node.props.accessibilityLabel === "Catalog #",
+      { includeSelf: true },
+    )).toHaveLength(1);
+
+    const selectedChip = result.root!.queryAll(
+      node => node.props.accessibilityLabel === "Manufacturer: Eaton",
+      { includeSelf: true },
+    )[0];
+    expect(selectedChip!.props.accessibilityState).toEqual({ selected: true, disabled: false });
+    await act(async () => { selectedChip!.props.onPress(); });
+    expect(onChange).toHaveBeenCalledWith("manufacturer", "");
+
+    const unavailableChip = result.root!.queryAll(
+      node => node.props.accessibilityLabel === "Category: Receptacle",
+      { includeSelf: true },
+    )[0];
+    expect(unavailableChip!.props.disabled).toBe(true);
+    expect(unavailableChip!.props.accessibilityState).toEqual({ selected: false, disabled: true });
+  });
+});
+
+describe("FilterPanel — clear all advanced filters", () => {
+  const keyword = "  Relay / 東京  ";
+  const populatedValues: FilterValues = {
+    ...DEFAULT_VALUES,
+    keywords: keyword,
+    catalog: "BR120",
+    vendor: "Eaton",
+    color: "black",
+    size: "2-inch",
+    material: "PVC",
+    textNumbers: "NEMA-4X",
+    confidenceThreshold: 15,
+    minLength: "1",
+    maxLength: "2",
+    minWidth: "3",
+    maxWidth: "4",
+    minHeight: "5",
+    maxHeight: "6",
+    minDiameter: "7",
+    maxDiameter: "8",
+    minWeight: "9",
+    maxWeight: "10",
+    includeNullDimensions: false,
+    category: "Breaker",
+    amperage: "20A",
+    colorChip: "Black",
+    manufacturer: "Eaton",
+    sizeChip: '1/2"',
+    rating: "NEMA 4X",
+    wireType: "THHN",
+    wireGauge: "#12",
+    conduitType: "EMT",
+    conduitSize: '3/4"',
+    boxType: "Junction",
+    boxGangCount: "2-Gang",
+    mountingType: "DIN Rail",
+    environment: "Outdoor",
+    voltage: "240V",
+    poleCount: "2 Pole",
+  };
+
+  it("resets every advanced value, retaining the exact keyword and saved preset", async () => {
+    const onApply = jest.fn();
+    const onSaveSavedFilter = jest.fn(async () => {});
+    const onApplySavedFilter = jest.fn();
+    const onDeleteSavedFilter = jest.fn(async () => {});
+    const preset = {
+      id: "preset-1",
+      name: "Saved breaker filters",
+      filters: { ...populatedValues },
+      createdAt: 1,
+    };
+    const presets = [preset];
+    const capturedValues = { current: populatedValues };
+    const result = await renderStatefulFilterPanel({
+      initialValues: populatedValues,
+      defaultConfidenceThreshold: 35,
+      onApply,
+      savedFilters: presets,
+      onSaveSavedFilter,
+      onApplySavedFilter,
+      onDeleteSavedFilter,
+      onValuesChange: values => { capturedValues.current = values; },
+    });
+
+    const clearAll = findByLabel(result.root!, "Clear all advanced filters");
+    expect(clearAll).toBeDefined();
+    expect(clearAll!.props.accessibilityRole).toBe("button");
+    expect(findByLabel(result.root!, "Apply saved filter Saved breaker filters")).toBeDefined();
+    await act(async () => {
+      clearAll!.props.onPress();
+      clearAll!.props.onPress();
+    });
+
+    expect(capturedValues.current).toEqual({
+      ...DEFAULT_VALUES,
+      keywords: keyword,
+      confidenceThreshold: 35,
+    });
+    expect(onApply).not.toHaveBeenCalled();
+    expect(onSaveSavedFilter).not.toHaveBeenCalled();
+    expect(onApplySavedFilter).not.toHaveBeenCalled();
+    expect(onDeleteSavedFilter).not.toHaveBeenCalled();
+    expect(presets).toEqual([preset]);
+    expect(findByLabel(result.root!, "Apply saved filter Saved breaker filters")).toBeDefined();
+    expect(findByLabel(result.root!, "Clear all advanced filters")).toBeUndefined();
+  });
+
+  async function assertIsolatedChangeResets(
+    patch: Partial<FilterValues>,
+    defaultConfidenceThreshold = 35,
+  ) {
+    const initialValues = { ...DEFAULT_VALUES, confidenceThreshold: defaultConfidenceThreshold, ...patch };
+    const onApply = jest.fn();
+    const capturedValues = { current: initialValues };
+    const result = await renderStatefulFilterPanel({
+      initialValues,
+      defaultConfidenceThreshold,
+      onApply,
+      onValuesChange: values => { capturedValues.current = values; },
+    });
+    const clearAll = findByLabel(result.root!, "Clear all advanced filters");
+    expect(clearAll).toBeDefined();
+    await act(async () => { clearAll!.props.onPress(); });
+    expect(capturedValues.current).toEqual({
+      ...DEFAULT_VALUES,
+      confidenceThreshold: defaultConfidenceThreshold,
+    });
+    expect(onApply).not.toHaveBeenCalled();
+    expect(findByLabel(result.root!, "Clear all advanced filters")).toBeUndefined();
+  }
+
+  it("shows and resets for a confidence-only change", async () => {
+    await assertIsolatedChangeResets({ confidenceThreshold: 20 });
+  });
+
+  it("shows and resets for a weight-only change", async () => {
+    await assertIsolatedChangeResets({ minWeight: "2.5" });
+  });
+
+  it("shows and resets when unmeasured items are excluded", async () => {
+    await assertIsolatedChangeResets({ includeNullDimensions: false });
+  });
+
+  it("uses confidence 50 when no saved default is supplied", async () => {
+    const initialValues = { ...DEFAULT_VALUES, confidenceThreshold: 25 };
+    const capturedValues = { current: initialValues };
+    const result = await renderStatefulFilterPanel({
+      initialValues,
+      onValuesChange: values => { capturedValues.current = values; },
+    });
+    const clearAll = findByLabel(result.root!, "Clear all advanced filters");
+    expect(clearAll).toBeDefined();
+    await act(async () => { clearAll!.props.onPress(); });
+    expect(capturedValues.current.confidenceThreshold).toBe(50);
+  });
+
+  it("keeps ordinary controls collapsed while leaving reset discoverable", async () => {
+    const result = await renderStatefulFilterPanel({
+      initialValues: { ...DEFAULT_VALUES, confidenceThreshold: 20 },
+      defaultConfidenceThreshold: 35,
+      collapsed: true,
+    });
+    expect(findByLabel(result.root!, "Clear all advanced filters")).toBeDefined();
+    expect(findByLabel(result.root!, "Catalog #")).toBeUndefined();
+    const disclosure = findByLabel(result.root!, "Advanced Filters");
+    expect(disclosure!.props.accessibilityState).toEqual({ expanded: false });
+  });
+
+  it("force-expands controls when persisted state is collapsed", async () => {
+    const result = await renderStatefulFilterPanel({
+      initialValues: { ...DEFAULT_VALUES, confidenceThreshold: 20 },
+      defaultConfidenceThreshold: 35,
+      collapsed: true,
+      forceExpanded: true,
+    });
+    expect(findByLabel(result.root!, "Clear all advanced filters")).toBeDefined();
+    expect(findByLabel(result.root!, "Catalog #")).toBeDefined();
+    expect(findByLabel(result.root!, "Advanced Filters")).toBeUndefined();
+  });
+
+  it("hides the reset action when every advanced value is at its default", async () => {
+    const result = await renderStatefulFilterPanel({
+      initialValues: { ...DEFAULT_VALUES, confidenceThreshold: 50 },
+      defaultConfidenceThreshold: 50,
+    });
+    expect(findByLabel(result.root!, "Clear all advanced filters")).toBeUndefined();
   });
 });

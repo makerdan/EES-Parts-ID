@@ -26,6 +26,13 @@ interface RetryImageProps {
  */
 export function RetryImage({
   uri,
+  ...props
+}: RetryImageProps) {
+  return <RetryImageAttempt key={uri} uri={uri} {...props} />;
+}
+
+function RetryImageAttempt({
+  uri,
   style,
   resizeMode,
   maxAttempts = 3,
@@ -42,7 +49,6 @@ export function RetryImage({
     cancelledRef.current = false;
     retryingRef.current = false;
     exhaustedRef.current = false;
-    setImageKey(0);
     return () => {
       cancelledRef.current = true;
     };
@@ -82,7 +88,7 @@ export function RetryImage({
       source={{ uri }}
       style={style}
       resizeMode={resizeMode}
-      onError={exhaustedRef.current ? undefined : handleError}
+      onError={handleError}
     />
   );
 }

@@ -9,9 +9,9 @@
  *
  * This file targets three failure modes:
  *
- *   1. Babel plugin guard — reads babel.config.js and asserts
- *      react-native-worklets/plugin is present, catching anyone who drops the
- *      entry from the config before the next web deployment.
+ *   1. Babel transform guard — compiles a real worklet through the installed
+ *      preset, with a disabled-transform negative control. SDK 58 owns this
+ *      transform; literal plugin presence is no longer the correct contract.
  *
  *   2. Callback invocation — the useAnimatedProps mock actually calls its
  *      argument so any runtime error in the worklet callback body (bad closure,
@@ -31,7 +31,7 @@ global.IS_REACT_ACT_ENVIRONMENT = true;
 import React from "react";
 import { render, act } from "@testing-library/react-native";
 import * as path from "path";
-import * as fs from "fs";
+import { spawnSync } from "node:child_process";
 
 // ─── react-native-svg ─────────────────────────────────────────────────────────
 
@@ -98,21 +98,53 @@ import {
 import { MapPin3D, MapPinEmoji } from "@/components/WarehouseMapView";
 
 // =============================================================================
-// Babel config guard — react-native-worklets/plugin must be listed
+// Babel config guard — the installed preset must actually transform worklets
 //
 // On web, a missing worklets Babel plugin causes useAnimatedProps to throw
-// mid-hook-call (React "Invalid hook call").  This test reads babel.config.js
-// directly so the misconfiguration is caught in CI rather than at deploy time.
+// mid-hook-call (React "Invalid hook call"). Test real output, not a config token.
 // =============================================================================
 
 describe("babel.config.js — worklets plugin is configured", () => {
-  it("react-native-worklets/plugin is listed in the plugins array", () => {
-    const configPath = path.resolve(__dirname, "../babel.config.js");
-    const raw = fs.readFileSync(configPath, "utf8");
-    // The plugin must appear as a string entry.  Both the short form
-    // ("react-native-worklets/plugin") and a tuple form are acceptable.
-    expect(raw).toMatch(/react-native-worklets\/plugin/);
-  });
+  it("transforms worklets on native and web, and detects a disabled transform", () => {
+    // Run outside Jest's RN/Reanimated mocks, against the installed Babel APIs.
+    const result = spawnSync(process.execPath, ["-e", `
+      const babel = require("@babel/core");
+      const config = require("./babel.config.js")({ cache() {} });
+      const source = 'const opacity = 0.5; function updater() { "worklet"; return { opacity }; }';
+      const fs = require("node:fs"), path = require("node:path");
+      const directory = fs.mkdtempSync(path.join(require("node:os").tmpdir(), "sdk58-worklet-"));
+      const filename = path.join(directory, "probe.js");
+      fs.writeFileSync(filename, source);
+      function transformed(platform, config) {
+        const output = babel.transformSync(source, {
+          ...config, configFile: false, babelrc: false,
+          filename,
+          caller: { name: "metro", platform, isDev: false, supportsStaticESM: true },
+        }).code;
+        // A worklet without captures can omit __closure. This probe explicitly
+        // captures opacity and checks emitted worklet and capture metadata.
+        return output.includes("__workletHash") &&
+          output.includes("__pluginVersion") && output.includes("__closure");
+      }
+      const disabled = { ...config, plugins: [], presets: [
+        [config.presets[0][0], { ...config.presets[0][1], worklets: false, reanimated: false }],
+      ] };
+      try {
+        console.log(JSON.stringify({
+          ios: transformed("ios", config), web: transformed("web", config),
+          disabled: transformed("web", disabled),
+        }));
+      } finally {
+        fs.rmSync(directory, { recursive: true, force: true });
+      }
+    `], {
+      cwd: path.resolve(__dirname, ".."),
+      encoding: "utf8", timeout: 15_000,
+    });
+    expect(result.error).toBeUndefined();
+    expect({ status: result.status, stderr: result.stderr }).toEqual({ status: 0, stderr: "" });
+    expect(JSON.parse(result.stdout)).toEqual({ ios: true, web: true, disabled: false });
+  }, 20_000);
 
   it("babel.config.js can be required without throwing", () => {
     const configPath = path.resolve(__dirname, "../babel.config.js");

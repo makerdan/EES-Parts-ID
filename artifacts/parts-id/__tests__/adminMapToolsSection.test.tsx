@@ -237,6 +237,7 @@ describe("AdminDashboardScreen — Map Tools section with domain configured", ()
   it("shows the 'Map Tools' section header", async () => {
     const tree = await renderAdmin();
     expect(hasText(tree.root, "Map Tools")).toBe(true);
+    expect(hasText(tree.root, "Anchor-Point Calibration")).toBe(true);
   });
 
   it("renders a 'Zone Editor' pressable row", async () => {
@@ -313,15 +314,16 @@ describe("AdminDashboardScreen — Map Tools section with domain configured", ()
 // B) adminToken set + EXPO_PUBLIC_DOMAIN unset → Map Tools section absent
 // =============================================================================
 
-describe("AdminDashboardScreen — Map Tools section absent when domain unset", () => {
+describe("AdminDashboardScreen — calibration remains available when external map domain is unset", () => {
   beforeEach(() => {
     delete process.env.EXPO_PUBLIC_DOMAIN;
     useApp.mockReturnValue(makeAdminApp());
   });
 
-  it("does NOT show 'Map Tools' section header", async () => {
+  it("keeps calibration in Map Tools without requiring an external domain", async () => {
     const tree = await renderAdmin();
-    expect(hasText(tree.root, "Map Tools")).toBe(false);
+    expect(hasText(tree.root, "Map Tools")).toBe(true);
+    expect(hasText(tree.root, "Anchor-Point Calibration")).toBe(true);
   });
 
   it("does NOT render a 'Zone Editor' row", async () => {

@@ -10,7 +10,10 @@ export type InventorySaveField =
   | "dimensions"
   | "opoq"
   | "photo"
-  | "photo2";
+  | "photo2"
+  | "photo3"
+  | "photo4"
+  | "photo5";
 
 export type InventorySaveOp = {
   field: InventorySaveField;
@@ -34,6 +37,9 @@ const INVENTORY_SAVE_FIELD_LABELS: Record<InventorySaveField, string> = {
   opoq: "OP/OQ",
   photo: "Photo 1",
   photo2: "Photo 2",
+  photo3: "Photo 3",
+  photo4: "Photo 4",
+  photo5: "Photo 5",
 };
 
 class InventoryWriteTimeoutError extends Error {
@@ -125,8 +131,9 @@ export function applySuccessfulInventoryFields(
 
 /**
  * Runs one inventory write with a deadline and a caller-owned AbortController.
- * The controller set is shared by an editor so unmount can cancel every write
- * that is still pending.
+ * The controller set is shared by an editor so screen-scoped writes can be
+ * cancelled on unmount; coordinated Save Details batches may instead settle
+ * after unmount to reconcile their shared caches.
  */
 export async function runInventoryWrite<T>(
   controllers: Set<AbortController>,

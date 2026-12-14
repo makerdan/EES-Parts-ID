@@ -82,9 +82,15 @@ import type { SearchResult } from "@workspace/api-client-react";
 
 function makeResult(photoOverrides: {
   imageUrl?: string;
+  imageUrl3?: string;
+  imageUrl4?: string;
+  imageUrl5?: string;
   imageUrl2?: string;
   thumbnailUrl?: string;
   thumbnailUrl2?: string;
+  thumbnailUrl3?: string;
+  thumbnailUrl4?: string;
+  thumbnailUrl5?: string;
 }): SearchResult {
   return {
     item: {
@@ -163,6 +169,73 @@ describe("ResultCard — photo slot thumbnails", () => {
     );
 
     expect(pressables).toHaveLength(2);
+
+    await result.unmount();
+  });
+
+  it("renders and opens all five photo slots in order", async () => {
+    const result = await render(
+      <ResultCard
+        result={makeResult({
+          imageUrl: "https://example.com/img1.jpg",
+          imageUrl2: "https://example.com/img2.jpg",
+          imageUrl3: "https://example.com/img3.jpg",
+          imageUrl4: "https://example.com/img4.jpg",
+          imageUrl5: "https://example.com/img5.jpg",
+        })}
+        rank={0}
+      />,
+    );
+
+    const previews = result.root!.queryAll(
+      (n) => (n.type as string) === "rn-pressable" &&
+        typeof n.props.accessibilityLabel === "string" &&
+        (n.props.accessibilityLabel as string).startsWith("View photo"),
+      { includeSelf: true },
+    );
+    expect(previews.map((node) => node.props.accessibilityLabel)).toEqual([
+      "View photo 1 for ABC-123",
+      "View photo 2 for ABC-123",
+      "View photo 3 for ABC-123",
+      "View photo 4 for ABC-123",
+      "View photo 5 for ABC-123",
+    ]);
+
+    await result.unmount();
+  });
+
+  it("skips missing slots without shifting thumbnail-only photo positions", async () => {
+    const result = await render(
+      <ResultCard
+        result={makeResult({
+          imageUrl: "https://example.com/img1.jpg",
+          thumbnailUrl3: "https://example.com/thumb3.jpg",
+          imageUrl5: "https://example.com/img5.jpg",
+        })}
+        rank={0}
+      />,
+    );
+
+    const previews = result.root!.queryAll(
+      (n) => (n.type as string) === "rn-pressable" &&
+        typeof n.props.accessibilityLabel === "string" &&
+        (n.props.accessibilityLabel as string).startsWith("View photo"),
+      { includeSelf: true },
+    );
+    expect(previews.map((node) => node.props.accessibilityLabel)).toEqual([
+      "View photo 1 for ABC-123",
+      "View photo 3 for ABC-123",
+      "View photo 5 for ABC-123",
+    ]);
+    const previewImages = result.root!.queryAll(
+      (node) => (node.type as string) === "retry-image",
+      { includeSelf: true },
+    );
+    expect(previewImages.map((node) => node.props.uri)).toEqual([
+      "https://example.com/img1.jpg",
+      "https://example.com/thumb3.jpg",
+      "https://example.com/img5.jpg",
+    ]);
 
     await result.unmount();
   });

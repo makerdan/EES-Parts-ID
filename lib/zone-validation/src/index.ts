@@ -62,10 +62,19 @@ export type {
   AffineMatrix,
   AffinePoint,
   AnchorPoint,
+  ZonePlacement,
+  ZonePlacementInput,
 } from "./mapAnchorTransform";
 export {
   computeAnchorTransform,
   inverseAnchorPoint,
   matrixToSvgString,
   normalizeAnchorPoints,
+  resolveZonePlacement,
 } from "./mapAnchorTransform";
+export { sanitizeFloorPlanSvg } from "./svgSanitizer";
+export {
+  type ContentViewBox,
+  normalizeSvgViewBoxOrigin,
+  parseContentViewBox,
+} from "./svgScene";

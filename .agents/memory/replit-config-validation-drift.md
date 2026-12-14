@@ -1,10 +1,10 @@
 ---
 name: Replit config validation drift
-description: How unrelated .replit port changes can block standard validation before project checks.
+description: How .replit port-table changes interact with the configuration contract that gates every validation tier.
 ---
 
-An uncommitted `.replit` port-table change can make `test-standard` fail in the configuration contract before typecheck, lint, or project tests run. Preserve the working-tree configuration and report the boundary failure separately from task-owned checks.
+Owner decision (2026-12-05): Replit's environment setup may add its own service port mappings to `.replit`; the configuration contract accepts extra plain mappings whose local port is already registered in the shared dev-port contract's cleanup list; an unregistered local port still fails there. It still guards the single Parts ID preview binding and the retired preview alias.
 
-**Why:** The contract asserts the checked-in structural port count, while environment setup can add service ports without changing the application code under test.
+**Why:** platform-added ports made every tier fail at the configuration contract before any project check ran; the user chose to allow them rather than delete them.
 
-**How to apply:** Check `git diff -- .replit` before changing config. Do not revert or normalize another task’s port mapping; run focused package checks and record the exact standard-tier blocker.
+**How to apply:** do not delete platform-added port mappings to make validation pass. A failure in this contract now indicates real preview-binding drift or an unsafe mapping, or an extra service port that is not yet registered in the shared dev-port contract (register it there rather than deleting it).

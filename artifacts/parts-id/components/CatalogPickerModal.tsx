@@ -24,6 +24,7 @@ import { RetryImage } from "@/components/RetryImage";
 import { useColors } from "@/hooks/useColors";
 import { BIN_FORMAT_HINT,isBinLocationValid } from "@/utils/binValidation";
 import { invalidateListCache } from "@/utils/editItemCache";
+import { getInventoryPhotoLabel, getInventoryPhotos } from "@/utils/inventoryPhotos";
 
 export function CatalogPickerModal({
   visible,
@@ -50,6 +51,7 @@ export function CatalogPickerModal({
   const [showCreateForm, setShowCreateForm] = useState(initialShowCreateForm ?? false);
   const [lightboxUris, setLightboxUris] = useState<Array<string>>([]);
   const [lightboxIndex, setLightboxIndex] = useState(0);
+  const [lightboxPhotoLabels, setLightboxPhotoLabels] = useState<Array<string>>([]);
   const [newVendor, setNewVendor] = useState("");
   const [newBinLocation, setNewBinLocation] = useState("");
   const [vendorError, setVendorError] = useState<string | null>(null);
@@ -67,22 +69,23 @@ export function CatalogPickerModal({
     return () => { if (debounceRef.current) clearTimeout(debounceRef.current); };
   }, [query]);
 
-  useEffect(() => {
+  const [previousVisible, setPreviousVisible] = useState(!visible);
+  if (previousVisible !== visible) {
+    setPreviousVisible(visible);
     if (!visible) {
       setQuery(""); setDebouncedQuery(""); setCreateError(null);
       setShowCreateForm(false); setNewVendor(""); setNewBinLocation(""); setVendorError(null);
       setLightboxUris([]);
       setLightboxIndex(0);
-      return;
-    }
-    if (initialQuery) {
+      setLightboxPhotoLabels([]);
+    } else if (initialQuery) {
       setQuery(initialQuery);
       setDebouncedQuery(initialQuery);
     }
-    if (initialShowCreateForm) {
+    if (visible && initialShowCreateForm) {
       setShowCreateForm(true);
     }
-  }, [visible]); // eslint-disable-line react-hooks/exhaustive-deps
+  }
 
   useEffect(() => {
     if (!visible || !debouncedQuery.trim()) return;
@@ -294,85 +297,72 @@ export function CatalogPickerModal({
                     </Text>
                   </View>
                 </Pressable>
-              ) : null
+              ) : undefined
             }
-            renderItem={({ item: r }) => (
-              <Pressable
-                onPress={() => onAssign(r.item)}
-                style={[pickerStyles.resultRow, { borderBottomColor: colors.border }]}
-              >
-                <View style={pickerStyles.resultRowInner}>
-                  {(r.item.thumbnailUrl ?? r.item.imageUrl) ? (
-                    <Pressable
-                      onPress={(e) => {
-                        e.stopPropagation?.();
-                        const slot1 = r.item.imageUrl ?? r.item.thumbnailUrl;
-                        const slot2 = r.item.imageUrl2 ?? r.item.thumbnailUrl2;
-                        if (slot1) { setLightboxUris(slot2 ? [slot1, slot2] : [slot1]); setLightboxIndex(0); }
-                      }}
-                      hitSlop={4}
-                      accessibilityLabel={`View full photo for ${r.item.catalog}`}
-                      accessibilityRole="button"
-                    >
-                      <RetryImage
-                        uri={(r.item.thumbnailUrl ?? r.item.imageUrl) as string}
-                        style={pickerStyles.resultThumb}
-                        resizeMode="cover"
-                      />
-                    </Pressable>
-                  ) : (
-                    <View style={[pickerStyles.resultThumb, pickerStyles.resultThumbPlaceholder, { backgroundColor: colors.muted, borderColor: colors.border }]}>
-                      <Feather name="image" size={18} color={colors.mutedForeground} />
-                    </View>
-                  )}
-                  {(() => {
-                    const slot2Url = r.item.thumbnailUrl2 ?? r.item.imageUrl2;
-                    if (!slot2Url) return null;
-                    const slot1 = r.item.imageUrl ?? r.item.thumbnailUrl;
-                    return (
-                      <Pressable
-                        onPress={(e) => {
-                          e.stopPropagation?.();
-                          setLightboxUris(slot1 ? [slot1, slot2Url] : [slot2Url]);
-                          setLightboxIndex(slot1 ? 1 : 0);
-                        }}
-                        hitSlop={4}
-                        accessibilityLabel={`View detail photo for ${r.item.catalog}`}
-                        accessibilityRole="button"
-                      >
-                        <RetryImage
-                          uri={slot2Url}
-                          style={[pickerStyles.resultThumb, pickerStyles.resultThumb2]}
-                          resizeMode="cover"
-                        />
-                      </Pressable>
-                    );
-                  })()}
-                  <View style={{ flex: 1 }}>
-                    <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-                      <Text style={[pickerStyles.resultCatalog, { color: colors.foreground, flex: 1 }]}>
-                        {r.item.catalog}
+            renderItem={({ item: r }) => {
+              const photoSlots = getInventoryPhotos(r.item);
+              const photoUris = photoSlots.map((photo) => photo.uri);
+              const photoLabels = photoSlots.map((photo) => getInventoryPhotoLabel(photo.slot));
+              return (
+                <Pressable
+                  onPress={() => onAssign(r.item)}
+                  style={[pickerStyles.resultRow, { borderBottomColor: colors.border }]}
+                >
+                  <View style={pickerStyles.resultRowInner}>
+                    {photoSlots.length > 0 ? (
+                      <View style={pickerStyles.photoThumbRow}>
+                        {photoSlots.map((photo, index) => (
+                          <Pressable
+                            key={photo.slot}
+                            onPress={(e) => {
+                              e.stopPropagation?.();
+                              setLightboxUris(photoUris);
+                              setLightboxIndex(index);
+                              setLightboxPhotoLabels(photoLabels);
+                            }}
+                            hitSlop={4}
+                            accessibilityLabel={`View photo ${photo.slot} for ${r.item.catalog}`}
+                            accessibilityRole="button"
+                          >
+                            <RetryImage
+                              uri={photo.previewUri}
+                              style={pickerStyles.resultPhotoThumb}
+                              resizeMode="cover"
+                            />
+                          </Pressable>
+                        ))}
+                      </View>
+                    ) : (
+                      <View style={[pickerStyles.resultThumb, pickerStyles.resultThumbPlaceholder, { backgroundColor: colors.muted, borderColor: colors.border }]}>
+                        <Feather name="image" size={18} color={colors.mutedForeground} />
+                      </View>
+                    )}
+                    <View style={{ flex: 1 }}>
+                      <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                        <Text style={[pickerStyles.resultCatalog, { color: colors.foreground, flex: 1 }]}>
+                          {r.item.catalog}
+                        </Text>
+                        {prefix && r.item.binLocations.some(b => b.toLowerCase().startsWith(prefix)) ? (
+                          <View style={[pickerStyles.shelfBadge, { backgroundColor: colors.primary + "22" }]}>
+                            <Text style={[pickerStyles.shelfBadgeText, { color: colors.primary }]}>
+                              {r.item.binLocations.find(b => b.toLowerCase().startsWith(prefix))}
+                            </Text>
+                          </View>
+                        ) : null}
+                      </View>
+                      <Text style={[pickerStyles.resultVendor, { color: colors.mutedForeground }]}>
+                        {r.item.vendor}
                       </Text>
-                      {prefix && r.item.binLocations.some(b => b.toLowerCase().startsWith(prefix)) ? (
-                        <View style={[pickerStyles.shelfBadge, { backgroundColor: colors.primary + "22" }]}>
-                          <Text style={[pickerStyles.shelfBadgeText, { color: colors.primary }]}>
-                            {r.item.binLocations.find(b => b.toLowerCase().startsWith(prefix))}
-                          </Text>
-                        </View>
+                      {r.item.description ? (
+                        <Text style={[pickerStyles.resultDesc, { color: colors.mutedForeground }]} numberOfLines={1}>
+                          {r.item.description}
+                        </Text>
                       ) : null}
                     </View>
-                    <Text style={[pickerStyles.resultVendor, { color: colors.mutedForeground }]}>
-                      {r.item.vendor}
-                    </Text>
-                    {r.item.description ? (
-                      <Text style={[pickerStyles.resultDesc, { color: colors.mutedForeground }]} numberOfLines={1}>
-                        {r.item.description}
-                      </Text>
-                    ) : null}
                   </View>
-                </View>
-              </Pressable>
-            )}
+                </Pressable>
+              );
+            }}
             ListEmptyComponent={
               debouncedQuery.trim() && !searchMutation.isPending ? (
                 <Text style={[pickerStyles.emptyText, { color: colors.mutedForeground }]}>
@@ -382,12 +372,21 @@ export function CatalogPickerModal({
                 <Text style={[pickerStyles.emptyText, { color: colors.mutedForeground }]}>
                   Type a catalog # to search or add a new item…
                 </Text>
-              ) : null
+              ) : undefined
             }
           />
         ) : null}
       </KeyboardAvoidingView>
-      <PhotoLightbox uris={lightboxUris} initialIndex={lightboxIndex} onClose={() => { setLightboxUris([]); setLightboxIndex(0); }} />
+      <PhotoLightbox
+        uris={lightboxUris}
+        initialIndex={lightboxIndex}
+        photoLabels={lightboxPhotoLabels}
+        onClose={() => {
+          setLightboxUris([]);
+          setLightboxIndex(0);
+          setLightboxPhotoLabels([]);
+        }}
+      />
     </Modal>
   );
 }
@@ -430,11 +429,15 @@ export const pickerStyles = StyleSheet.create({
     borderRadius: 6,
     flexShrink: 0,
   },
-  resultThumb2: {
-    marginLeft: -8,
-    borderWidth: 2,
-    borderColor: "transparent",
-    opacity: 0.9,
+  photoThumbRow: {
+    flexDirection: "row",
+    gap: 3,
+  },
+  resultPhotoThumb: {
+    width: 32,
+    height: 32,
+    borderRadius: 4,
+    flexShrink: 0,
   },
   resultThumbPlaceholder: {
     alignItems: "center",

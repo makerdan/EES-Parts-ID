@@ -205,14 +205,13 @@ export default function HelpScreen() {
     contentControllerRef.current?.abort();
     const controller = new AbortController();
     contentControllerRef.current = controller;
+    await readCachedGeneralHelp().then(async (cached) => {
+    if (controller.signal.aborted || generation !== generationRef.current || !mountedRef.current) return;
     setLoading(true);
     setLoadError(null);
     setOffline(false);
     setAdminRecords([]);
     setAdminLoadError(null);
-
-    const cached = await readCachedGeneralHelp();
-    if (controller.signal.aborted || generation !== generationRef.current || !mountedRef.current) return;
 
     try {
       const general = await fetchHelpRecords("general", controller.signal);
@@ -246,16 +245,34 @@ export default function HelpScreen() {
       }
     }
     if (mountedRef.current && generation === generationRef.current) setLoading(false);
+    });
   }, [isAdmin]);
 
-  useEffect(() => {
+  const [contentScope, setContentScope] = useState({ userId, isAdmin: !isAdmin });
+  if (contentScope.userId !== userId || contentScope.isAdmin !== isAdmin) {
+    setContentScope({ userId, isAdmin });
     setAdminRecords([]);
     setGeneralRecords([]);
     setExpanded(null);
     setOrientationDismissed(false);
     setOrientationSaveError(null);
     setOrientationSaving(false);
-    clearPrivilegedState();
+    setAdminLoadError(null);
+    setConversation([]);
+    setQuestion("");
+    setAssistantState("idle");
+    setSupportQuestion("");
+    setContactVisible(false);
+    setLoading(true);
+    setLoadError(null);
+    setOffline(false);
+  }
+  useEffect(() => {
+    generationRef.current += 1;
+    assistantGenerationRef.current += 1;
+    contentControllerRef.current?.abort();
+    assistantControllerRef.current?.abort();
+    lastQuestionRef.current = "";
     void loadContent();
     const orientationGeneration = generationRef.current;
     readHelpOrientationDismissed(userId).then((dismissed) => {

@@ -47,6 +47,12 @@ function combineSignals(
   return controller.signal;
 }
 
+function abortError(): Error {
+  const error = new Error("Request aborted");
+  error.name = "AbortError";
+  return error;
+}
+
 let _appToken: string | null = null;
 let _onUnauthorized: (() => void) | null = null;
 
@@ -109,6 +115,11 @@ export function setOnUnauthorized(fn: (() => void) | null): void {
   _onUnauthorized = fn;
 }
 
+/** Used by native uploads and XHR, which cannot use fetchWithAuth. */
+export function expireAppSession(): void {
+  _onUnauthorized?.();
+}
+
 /** Returns the synchronous app token fallback (async getter is preferred). */
 export function getAuthToken(): string | null {
   return _appToken;
@@ -141,51 +152,69 @@ export async function fetchWithAuth(
   init?: RequestInit,
   timeoutMs?: number,
 ): Promise<Response> {
-  let token: string | null;
-  if (_appTokenGetter) {
-    try {
-      token = await _appTokenGetter();
-    } catch (err) {
-      if (!_hasLoggedTokenGetterError) {
-        console.warn("[fetchWithAuth] Clerk token getter threw — falling back to cached token:", err);
-        _hasLoggedTokenGetterError = true;
+  const deadlineMs = timeoutMs;
+  const timeoutController = new AbortController();
+  let timeoutId: ReturnType<typeof setTimeout> | undefined;
+  let removeAbortListener: (() => void) | undefined;
+  const deadline = new Promise<never>((_, reject) => {
+    if (deadlineMs != null) {
+      timeoutId = setTimeout(() => {
+        const error = new TimeoutError(deadlineMs);
+        timeoutController.abort(error);
+        reject(error);
+      }, deadlineMs);
+    }
+    if (init?.signal) {
+      const signal = init.signal;
+      const onAbort = () => reject(signal.reason ?? abortError());
+      if (signal.aborted) onAbort();
+      else {
+        signal.addEventListener("abort", onAbort, { once: true });
+        removeAbortListener = () => signal.removeEventListener("abort", onAbort);
       }
+    }
+  });
+  const request = async (): Promise<Response> => {
+    let token: string | null;
+    if (_appTokenGetter) {
+      try {
+        token = await _appTokenGetter();
+      } catch (err) {
+        if (!_hasLoggedTokenGetterError) {
+          console.warn("[fetchWithAuth] Clerk token getter threw — falling back to cached token:", err);
+          _hasLoggedTokenGetterError = true;
+        }
+        token = _appToken;
+      }
+    } else {
       token = _appToken;
     }
-  } else {
-    token = _appToken;
-  }
-  const authHeaders: Record<string, string> = token
-    ? { Authorization: `Bearer ${token}` }
-    : {};
+    const authHeaders: Record<string, string> = token
+      ? { Authorization: `Bearer ${token}` }
+      : {};
 
-  let timeoutId: ReturnType<typeof setTimeout> | undefined;
-  let effectiveSignal: AbortSignal | undefined = init?.signal as AbortSignal | undefined;
+    const effectiveSignal = combineSignals([init?.signal, timeoutController.signal]);
+    if (effectiveSignal?.aborted) throw effectiveSignal.reason ?? abortError();
 
-  if (timeoutMs != null) {
-    const timeoutController = new AbortController();
-    timeoutId = setTimeout(() => {
-      timeoutController.abort(new TimeoutError(timeoutMs));
-    }, timeoutMs);
-    effectiveSignal = combineSignals([effectiveSignal, timeoutController.signal]);
-  }
+    const merged: RequestInit = {
+      ...init,
+      ...(effectiveSignal !== undefined ? { signal: effectiveSignal } : {}),
+      headers: {
+        ...authHeaders,
+        ...(init?.headers as Record<string, string> | undefined),
+      },
+    };
 
-  const merged: RequestInit = {
-    ...init,
-    ...(effectiveSignal !== undefined ? { signal: effectiveSignal } : {}),
-    headers: {
-      ...authHeaders,
-      ...(init?.headers as Record<string, string> | undefined),
-    },
-  };
-
-  try {
     const res = await fetch(url, merged);
-    if (res.status === 401 && _onUnauthorized) {
-      _onUnauthorized();
+    if (!effectiveSignal?.aborted && res.status === 401 && _onUnauthorized) {
+      expireAppSession();
     }
     return res;
+  };
+  try {
+    return await Promise.race([request(), deadline]);
   } finally {
     if (timeoutId !== undefined) clearTimeout(timeoutId);
+    removeAbortListener?.();
   }
 }

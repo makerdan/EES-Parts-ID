@@ -14,6 +14,6 @@ export interface UploadPhotoBody {
   mimeType?: string;
   /** Set to true to remove the current photo and clear both imageUrl and thumbnailUrl for the given slot */
   remove?: boolean;
-  /** Which photo slot to target (1 = Box / Label, 2 = Detail / Wire Frame). Defaults to 1. */
+  /** Which of the five photo slots to target. Defaults to 1 for existing clients. */
   slot?: UploadPhotoBodySlot;
 }

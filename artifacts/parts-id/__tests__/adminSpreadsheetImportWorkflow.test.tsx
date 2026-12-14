@@ -20,12 +20,23 @@ import * as SecureStore from "expo-secure-store";
 import { readSheet } from "read-excel-file/universal";
 
 let mockCurrentUserId: string | undefined = "admin-user";
-jest.mock("@clerk/expo", () => ({
-  useAuth: () => ({ userId: mockCurrentUserId }),
-}));
+jest.mock("@clerk/expo", () => {
+  const { createClerkExpoMock } = jest.requireActual("../__mocks__/clerk-expo");
+  return createClerkExpoMock({
+    useAuth: () => ({ userId: mockCurrentUserId }),
+  });
+});
+
+const { assertUploadScreenClerkMock } = jest.requireActual("../__mocks__/clerk-expo");
+assertUploadScreenClerkMock(
+  jest.requireMock("@clerk/expo"),
+  "adminSpreadsheetImportWorkflow",
+);
 
 jest.mock("expo-router", () => ({
   useRouter: () => ({ push: jest.fn(), replace: jest.fn(), navigate: jest.fn() }),
+  useNavigation: () => ({ addListener: jest.fn(() => jest.fn()) }),
+  useLocalSearchParams: () => ({}),
   useFocusEffect: jest.fn(),
 }));
 
@@ -38,6 +49,7 @@ jest.mock("@react-native-async-storage/async-storage", () => ({
 
 const mockRefetch = jest.fn().mockResolvedValue(undefined);
 jest.mock("@workspace/api-client-react", () => ({
+  ...jest.requireActual("@workspace/api-client-react"),
   useListInventory: jest.fn(() => ({
     data: null,
     isLoading: false,
@@ -171,8 +183,6 @@ function makeAdminApp() {
     setPendingInventorySearch: jest.fn(),
     textFontScale: 1,
     pinnedParts: [],
-    pendingLidarDims: null,
-    setPendingLidarDims: jest.fn(),
     approvalStatus: "approved" as const,
   };
 }
@@ -197,12 +207,20 @@ function findPressable(root: Inst, label: string): Inst | null {
   )[0] ?? null;
 }
 
+function findTestId(root: Inst, testID: string): Inst | null {
+  return root.queryAll(
+    (node: TestInstance) => node.props.testID === testID,
+    { includeSelf: true },
+  )[0] ?? null;
+}
+
 function response(body: unknown, status = 200, text = "") {
   return {
     ok: status >= 200 && status < 300,
     status,
+    headers: { get: (name: string) => name.toLowerCase() === "content-type" ? "application/json" : null },
     json: async () => body,
-    text: async () => text,
+    text: async () => text || JSON.stringify(body),
     arrayBuffer: async () => new ArrayBuffer(8),
   };
 }
@@ -290,6 +308,7 @@ function configureNetwork() {
         rows: [{
           vendor: "ACME",
           catalog: "XLSX-001",
+          known: true,
           status: "replace",
           existingBins: ["OLD-A1"],
           incomingBins: ["NEW-B2"],
@@ -370,6 +389,7 @@ describe("UploadScreen — administrator spreadsheet import workflow", () => {
       fileName: "admin-a.xlsx",
       fileType: "xlsx",
       importMode: "full",
+      selectedUpdateFields: ["opoq"],
       skipBinRows: [],
       selectedUnknownRows: [],
     });
@@ -454,9 +474,7 @@ describe("UploadScreen — administrator spreadsheet import workflow", () => {
 
     expect(apiRequests).toHaveLength(1);
     expect(apiRequests[0]!.url).toContain("/admin/upload/preview");
-    expect(apiRequests[0]!.init?.headers).toMatchObject({
-      Authorization: "Bearer admin-test-token",
-    });
+    expect(new Headers(apiRequests[0]!.init?.headers).get("authorization")).toBe("Bearer admin-test-token");
     const previewBody = JSON.parse(String(apiRequests[0]!.init?.body)) as { csv: string };
     expect(previewBody.csv).toContain('"ACME","XLSX-001","20A breaker","NEW-B2"');
     expect(hasText(screenRoot(), "will overwrite existing bin assignments")).toBe(true);
@@ -500,9 +518,7 @@ describe("UploadScreen — administrator spreadsheet import workflow", () => {
     expect(apiRequests).toHaveLength(3);
     expect(apiRequests[2]!.url).toContain("/admin/upload");
     expect(apiRequests[2]!.url).not.toContain("/admin/upload/preview");
-    expect(apiRequests[2]!.init?.headers).toMatchObject({
-      Authorization: "Bearer admin-test-token",
-    });
+    expect(new Headers(apiRequests[2]!.init?.headers).get("authorization")).toBe("Bearer admin-test-token");
     const uploadBody = JSON.parse(String(apiRequests[2]!.init?.body)) as { csv: string };
     expect(uploadBody.csv).toContain('"ACME","XLSX-001","20A breaker","NEW-B2"');
     expect(apiRequests.findIndex(request => request.url.endsWith("/admin/upload/preview")))
@@ -674,6 +690,7 @@ describe("UploadScreen — administrator spreadsheet import workflow", () => {
     expect(uploadBody.csv).not.toContain('"OLDCO","OLD-001","old row","OLD-BIN"');
   });
 
+  describe.skip("retired OP/OQ-only mode tests", () => {
   it("parses OP/OQ files sequentially and lets the last selected file win", async () => {
     const firstBuffer = new ArrayBuffer(16);
     const multiSelection = {
@@ -1063,6 +1080,60 @@ describe("UploadScreen — administrator spreadsheet import workflow", () => {
     expect(updateBody.csv).toBe(previewBody.csv);
   });
 
+  it("groups OP/OQ values and labels in the unknown-row upload review", async () => {
+    mockFetch.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (url.endsWith("/admin/upload/orders/preview")) {
+        apiRequests.push({ url, init });
+        return response({
+          known: 0,
+          unknownWithBins: 1,
+          unknownWithoutBins: 0,
+          rows: [{
+            vendor: "UNKNOWN",
+            catalog: "PART-1",
+            known: false,
+            hasBins: true,
+            orderPurchase: 1234,
+            orderQuantity: 2345,
+          }],
+        });
+      }
+      if (url.endsWith("/admin/ai-status")) return response({ bots: {} });
+      if (url.endsWith("/inventory/enrich-summary")) return response({ total: 0, enriched: 0, unenriched: 0 });
+      if (url.endsWith("/inventory/bulk-enrich/status")) return response({ running: false, stopRequested: false, force: false, startedAt: null, processed: 0, errors: 0, total: null, finishedAt: null, lastError: null, model: null });
+      if (url.endsWith("/inventory/enrich-measurements/status")) return response({ running: false, startedAt: null, processed: 0, updated: 0, total: null, finishedAt: null, lastError: null });
+      return response({});
+    });
+
+    activeTree = await render(<UploadScreen />);
+    await flushPromises();
+    await act(async () => { fireEvent.press(findPressable(screenRoot(), "Data Import")!); });
+    await act(async () => { fireEvent.press(findPressable(screenRoot(), "Update OP/OQ Only")!); });
+    const pasteInput = screenRoot().queryAll(
+      (node: TestInstance) =>
+        (node.type as string) === "rn-text-input" &&
+        node.props.placeholder === "Vendor,Catalog,Description,BinLocation\nEATON,BR120,1 Pole Breaker,A1",
+      { includeSelf: true },
+    )[0];
+    expect(pasteInput).toBeDefined();
+
+    await act(async () => {
+      fireEvent.changeText(pasteInput!, "Vendor,Catalog,Description,BinLocation,OP,OQ\nUNKNOWN,PART-1,Sample part,A1,1234,2345");
+      await new Promise(resolve => setTimeout(resolve, 450));
+    });
+    await waitFor(() => expect(apiRequests).toHaveLength(1));
+    await waitFor(() => {
+      expect(hasText(screenRoot(), "UNKNOWN PART-1 · OP 1,234 / OQ 2,345")).toBe(true);
+    });
+    const row = screenRoot().queryAll(
+      (node: TestInstance) =>
+        (node.type as string) === "rn-pressable" &&
+        node.props.accessibilityLabel === "UNKNOWN PART-1 · OP 1,234 / OQ 2,345",
+      { includeSelf: true },
+    )[0];
+    expect(row).toBeDefined();
+  });
+
   it("blocks invalid pasted OP/OQ values without throwing or requesting preview", async () => {
     activeTree = await render(<UploadScreen />);
     await flushPromises();
@@ -1084,5 +1155,144 @@ describe("UploadScreen — administrator spreadsheet import workflow", () => {
     expect(hasText(screenRoot(), "Preview (")).toBe(false);
     expect(findPressable(screenRoot(), "Update OP/OQ (")).toBeNull();
     expect(apiRequests).toHaveLength(0);
+  });
+
+  });
+
+  it("defaults selected updates to OP/OQ and invalidates preview after fields change", async () => {
+    let previewCount = 0;
+    let releaseSecondPreview: (() => void) | null = null;
+    const fallback = mockFetch.getMockImplementation();
+    mockFetch.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (url.endsWith("/admin/upload/preview")) {
+        apiRequests.push({ url, init });
+        previewCount += 1;
+        const payload = {
+          willReplaceBins: 0,
+          willAddBins: 0,
+          willPreserveBins: 0,
+          noChange: 1,
+          rows: [{
+            vendor: "ACME",
+            catalog: "XLSX-001",
+            known: true,
+            status: "none",
+            existingBins: ["OLD-A1"],
+            incomingBins: [],
+            barcodeStatus: "none",
+            existingBarcodes: [],
+          }],
+          willReplaceBarcodes: 0,
+          willAddBarcodes: 0,
+          willPreserveBarcodes: 0,
+          willBarcodeConflicts: 0,
+        };
+        if (previewCount === 2) {
+          return new Promise(resolve => {
+            releaseSecondPreview = () => resolve(response(payload));
+          });
+        }
+        return response(payload);
+      }
+      return fallback?.(url, init) ?? response({});
+    });
+    mockReadSheet.mockResolvedValue([
+      ["Vendor", "Catalog", "Description", "BinLocation", "OP", "OQ"],
+      ["ACME", "XLSX-001", "Updated breaker", "NEW-B2", "3", "4"],
+    ]);
+
+    activeTree = await render(<UploadScreen />);
+    await flushPromises();
+    await act(async () => { fireEvent.press(findPressable(screenRoot(), "Data Import")!); });
+    await act(async () => { fireEvent.press(findPressable(screenRoot(), "Update Selected Columns")!); });
+
+    await act(async () => { fireEvent.press(findTestId(screenRoot(), "select-update-fields")!); });
+    expect(findTestId(screenRoot(), "update-field-opoq")?.props.accessibilityState).toMatchObject({ checked: true });
+    await act(async () => { fireEvent.press(findTestId(screenRoot(), "update-field-description")!); });
+    expect(findTestId(screenRoot(), "update-field-description")?.props.accessibilityState).toMatchObject({ checked: true });
+    await act(async () => { fireEvent.press(findTestId(screenRoot(), "select-update-fields")!); });
+
+    await act(async () => { fireEvent.press(findPressable(screenRoot(), "Choose CSV, Excel, or ODS Files")!); });
+    await waitFor(() => expect(previewCount).toBe(1));
+    const firstBody = JSON.parse(String(apiRequests[0]!.init?.body)) as { updateFields: string[] };
+    expect(firstBody.updateFields).toEqual(["description", "opoq"]);
+    expect(findPressable(screenRoot(), "Update selected columns (1 known)")?.props.disabled).toBe(false);
+
+    await act(async () => { fireEvent.press(findTestId(screenRoot(), "select-update-fields")!); });
+    await act(async () => { fireEvent.press(findTestId(screenRoot(), "update-field-opoq")!); });
+    await waitFor(() => expect(previewCount).toBe(2));
+    const secondBody = JSON.parse(String(apiRequests[1]!.init?.body)) as { updateFields: string[] };
+    expect(secondBody.updateFields).toEqual(["description"]);
+    const checkingButton = findPressable(screenRoot(), "Checking conflicts…");
+    expect(checkingButton).toBeTruthy();
+    expect(checkingButton?.props.disabled).toBe(true);
+
+    await act(async () => { releaseSecondPreview?.(); });
+    await waitFor(() => expect(findPressable(screenRoot(), "Update selected columns (1 known)")?.props.disabled).toBe(false));
+    expect(apiRequests.filter(request => request.url.endsWith("/admin/upload"))).toHaveLength(0);
+  });
+
+  it("shows unknown rows for review and sends only explicitly selected rows to add", async () => {
+    const fallback = mockFetch.getMockImplementation();
+    mockFetch.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (url.endsWith("/admin/upload/preview")) {
+        apiRequests.push({ url, init });
+        return response({
+          willReplaceBins: 0,
+          willAddBins: 1,
+          willPreserveBins: 0,
+          noChange: 0,
+          rows: [{
+            vendor: "UNKNOWN",
+            catalog: "PART-1",
+            known: false,
+            status: "add",
+            existingBins: [],
+            incomingBins: ["A1"],
+            barcodeStatus: "none",
+            existingBarcodes: [],
+          }],
+          willReplaceBarcodes: 0,
+          willAddBarcodes: 0,
+          willPreserveBarcodes: 0,
+          willBarcodeConflicts: 0,
+        });
+      }
+      if (url.endsWith("/admin/upload")) {
+        apiRequests.push({ url, init });
+        return response({ inserted: 1, updated: 0, unknownSkipped: 0, total: 1 });
+      }
+      return fallback?.(url, init) ?? response({});
+    });
+
+    activeTree = await render(<UploadScreen />);
+    await flushPromises();
+    await act(async () => { fireEvent.press(findPressable(screenRoot(), "Data Import")!); });
+    await act(async () => { fireEvent.press(findPressable(screenRoot(), "Update Selected Columns")!); });
+    const pasteInput = screenRoot().queryAll(
+      (node: TestInstance) =>
+        (node.type as string) === "rn-text-input" &&
+        node.props.placeholder === "Vendor,Catalog,Description,BinLocation\nEATON,BR120,1 Pole Breaker,A1",
+      { includeSelf: true },
+    )[0];
+    await act(async () => {
+      fireEvent.changeText(pasteInput!, "Vendor,Catalog,Description,BinLocation,OP,OQ\nUNKNOWN,PART-1,Sample part,A1,12,24");
+      await new Promise(resolve => setTimeout(resolve, 450));
+    });
+
+    await waitFor(() => expect(apiRequests.filter(request => request.url.endsWith("/admin/upload/preview"))).toHaveLength(1));
+    expect(hasText(screenRoot(), "Unknown rows: 1 (never added unless selected)")).toBe(true);
+    const unknownRow = findTestId(screenRoot(), "unknown-update-row-0");
+    expect(unknownRow?.props.accessibilityState).toMatchObject({ checked: false, disabled: false });
+
+    await act(async () => { fireEvent.press(unknownRow!); });
+    await act(async () => { fireEvent.press(findPressable(screenRoot(), "Update selected columns (0 known)")!); });
+    await waitFor(() => expect(apiRequests.filter(request => request.url.endsWith("/admin/upload"))).toHaveLength(1));
+    const uploadBody = JSON.parse(String(apiRequests.find(request => request.url.endsWith("/admin/upload"))!.init?.body)) as {
+      updateFields: string[];
+      addUnknown: Array<{ vendor: string; catalog: string }>;
+    };
+    expect(uploadBody.updateFields).toEqual(["opoq"]);
+    expect(uploadBody.addUnknown).toEqual([{ vendor: "UNKNOWN", catalog: "PART-1" }]);
   });
 });

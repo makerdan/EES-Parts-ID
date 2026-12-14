@@ -4,6 +4,7 @@
  */
 import { existsSync, lstatSync, readFileSync, realpathSync } from "node:fs";
 import { relative, resolve } from "node:path";
+import { checkAdmission, isCurrentPlan, isReservedPlan } from "./task-admission.mjs";
 
 export const TIER_NAMES = ["test-fast", "test-standard", "test-standard-plus", "test-heavy"];
 export const TIER_ORDER = TIER_NAMES;
@@ -47,12 +48,14 @@ export function validatePlanPath(planFile) {
 }
 
 export function parsePlanTier(content) {
-  const validations = [...content.matchAll(/^## Validation\s*$\n([\s\S]*?)(?=^## |^# |$)/gm)];
+  // Multiline `$` also matches each line end, not just the end of the input.
+  const validations = [...content.matchAll(/^## Validation[ \t]*\r?\n([\s\S]*?)(?=^#{1,2} |(?![\s\S]))/gm)];
   if (validations.length === 0) return { ok: false, error: "plan is missing ## Validation" };
   if (validations.length !== 1) return { ok: false, error: "plan has conflicting ## Validation sections" };
-  const commands = [...validations[0][1].matchAll(/^\*\*Command:\*\*\s*`?([^\n`]+)`?\s*$/gm)];
+  const commands = [...validations[0][1].matchAll(/^\*\*Command:\*\*([^\r\n]*)\r?$/gm)];
   if (commands.length !== 1) return { ok: false, error: "## Validation must contain exactly one **Command:** tier" };
-  const normalized = normalizeTier(commands[0][1]);
+  const value = commands[0][1].trim().match(/^`([^`]+)`$|^([^`]+)$/);
+  const normalized = normalizeTier(value?.[1] ?? value?.[2]);
   if (!normalized) return { ok: false, error: "## Validation has no valid **Command:** tier" };
   const legacyDeclarations = [...content.matchAll(/^## Validation tier\s*$\n\s*([^\n]+)\s*$/gm)];
   if (legacyDeclarations.length !== 1 || !SHORT_TIERS.includes(legacyDeclarations[0][1].trim())) {
@@ -75,6 +78,12 @@ export function resolvePlanTier(planFile) {
     return { ok: false, error: `task plan cannot be read: ${checked.path}` };
   }
   const parsed = parsePlanTier(content);
+  if (parsed.ok && (isCurrentPlan(content) || isReservedPlan(checked.path))) {
+    const admitted = checkAdmission(checked.path, content, { requireContext: true });
+    if (!admitted.ok) return admitted;
+    if (admitted.boundTier !== parsed.tier) return { ok: false, error: "Sealed tier binding disagrees with plan" };
+    return { ...parsed, ...admitted, path: checked.path, content };
+  }
   return parsed.ok ? { ...parsed, path: checked.path, content } : parsed;
 }
 
@@ -106,6 +115,9 @@ export function selectExplicitValidation(command) {
 }
 
 export function validateTaskCompletionEvidence(selection, run) {
+  if (run?.mode === "diagnostic" || run?.completionEligible === false) {
+    return { ok: false, error: "diagnostic observations cannot satisfy task completion" };
+  }
   if (!selection?.ok || selection.source !== "task-plan" || selection.completionEligible !== true) {
     return { ok: false, error: "completion evidence requires a task-plan-locked selection" };
   }
@@ -138,9 +150,12 @@ export function assertTierLock({ planFile = process.env.TASK_PLAN_FILE, requeste
     if (allowNoPlan) {
       return { ok: true, tier: requested, command: `test-${requested}`, bypassed: true };
     }
+    const contextGuidance = requested === "fast"
+      ? "use --allow-no-plan only for explicit ad-hoc validation"
+      : `run a bound task with its plan context, or use \`pnpm run test-${requested}:adhoc\` for explicit ad-hoc validation`;
     return {
       ok: false,
-      error: "TIER-LOCK VIOLATION: TASK_PLAN_FILE is required; use --allow-no-plan only for explicit ad-hoc validation",
+      error: `TIER-LOCK VIOLATION: TASK_PLAN_FILE is required for test-${requested}; ${contextGuidance}`,
     };
   }
   const plan = resolvePlanTier(planFile);

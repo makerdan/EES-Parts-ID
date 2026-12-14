@@ -147,7 +147,7 @@ jest.mock("react-native-svg", () => {
   return {
     default: make("svg"),
     Svg: make("svg"),
-    Rect: noop,
+    Rect: make("rect"),
     G: make("g"),
     // Use "Text" (not "svg-text") so the new test-renderer's strict text host
     // check (textComponentTypes: ['Text','RCTText']) doesn't throw when SVG
@@ -394,6 +394,89 @@ afterEach(() => {
   jest.useRealTimers();
 });
 
+describe("zone placement against the corrected floor-plan frame", () => {
+  const source = '<svg id="svg1" viewBox="0 0 3592.55 2457.41"><g transform="scale(0.49014270 0.49174953)"><path id="aisle14" d="M0 0"/></g></svg>';
+  const zone = {
+    id: 14, aisleId: "14", sectionNum: 1, isInventory: true,
+    svgX: 3500, svgY: 2800, svgWidth: 80, svgHeight: 30, sortOrder: 0,
+  };
+  const zones = [zone, { ...zone, id: 15, svgX: 4000 }, { ...zone, id: 16, svgX: 4400 }];
+  const anchors = [
+    { id: 1, name: "A", svgX: 100, svgY: 200, worldX: 100, worldY: 200 },
+    { id: 2, name: "B", svgX: 200, svgY: 200, worldX: 200, worldY: 200 },
+    { id: 3, name: "C", svgX: 100, svgY: 300, worldX: 100, worldY: 300 },
+  ];
+
+  it.each(["ios", "web"])("maps legacy world zones into the visible SVG on %s and keeps them there on refresh", async platform => {
+    (require("react-native").Platform as { OS: string }).OS = platform;
+    const cached = { xml: source, innerXml: "", uri: "", contentViewBox: { x: 0, y: 0, w: 3592.55, h: 2457.41 } };
+    require("@/utils/floorPlanCache").getCachedData.mockReturnValue(cached);
+    const status = jest.fn();
+    const props = {
+      ...BASE_PROPS, zones, anchors, onCalibrationStatus: status,
+      zoneAlignment: { translateX: 0, translateY: 0, scale: 1 },
+    };
+    const renderer = await render(<WarehouseMapView {...props} />);
+    await act(async () => { fireOnLayout(renderer, 390, 761); });
+    const groups = () => renderer.root!.queryAll(n => n.type === "g" && typeof n.props.transform === "string", { includeSelf: true });
+    const rects = renderer.root!.queryAll(n => n.type === "rect" && n.props.x === zone.svgX, { includeSelf: true });
+    expect(rects).toHaveLength(1);
+    expect(groups().some(n => n.props.transform === "matrix(0.490143,0,0,0.49175,0,0)")).toBe(true);
+    expect(zone.svgX * 0.49014270).toBeCloseTo(1715.49945, 2);
+    expect(zone.svgY * 0.49174953).toBeCloseTo(1376.898684, 2);
+    expect(status).toHaveBeenLastCalledWith(expect.objectContaining({ anchorsActive: false, warning: expect.any(String) }));
+    // Refresh or tab re-entry may deliver a new array. It must not change the
+    // coordinate frame, even though the saved anchor rows still say identity.
+    await act(async () => { renderer.rerender(<WarehouseMapView {...props} zones={[...zones]} anchors={[...anchors]} />); });
+    expect(groups().some(n => n.props.transform === "matrix(0.490143,0,0,0.49175,0,0)")).toBe(true);
+    await renderer.unmount();
+  });
+
+  it.each(["ios", "web"])("composes valid non-identity anchors with alignment on %s; invalid anchors fall back safely", async platform => {
+    (require("react-native").Platform as { OS: string }).OS = platform;
+    const xml = '<svg viewBox="0 0 1000 800"><path id="known-aisle" d="M170 55h200v150H170z"/></svg>';
+    require("@/utils/floorPlanCache").getCachedData.mockReturnValue({
+      xml, uri: "", innerXml: "", contentViewBox: { x: 0, y: 0, w: 1000, h: 800 },
+    });
+    const small = zones.map((z, i) => ({ ...z, svgX: 100 + i * 100, svgY: 100, svgWidth: 200, svgHeight: 150 }));
+    const calibration = [
+      { id: 1, name: "A", worldX: 0, worldY: 0, svgX: 10, svgY: -5 },
+      { id: 2, name: "B", worldX: 100, worldY: 0, svgX: 210, svgY: -5 },
+      { id: 3, name: "C", worldX: 0, worldY: 100, svgX: 10, svgY: 195 },
+    ];
+    const alignment = { translateX: 30, translateY: -20, scale: 0.5 };
+    const props = { ...BASE_PROPS, zones: small, anchors: calibration, zoneAlignment: alignment };
+    const renderer = await render(<WarehouseMapView {...props} />);
+    await act(async () => { fireOnLayout(renderer, 390, 761); });
+    const matrix = () => renderer.root!.queryAll(n => n.type === "g" && typeof n.props.transform === "string", { includeSelf: true })
+      .map(n => n.props.transform);
+    // (100,100) -> (170,55) with a 200×150 visible rectangle; no
+    // viewport-specific translation may be added to only one layer.
+    expect(matrix()).toContain("matrix(1,0,0,1,70,-45)");
+    expect(renderer.root!.queryAll(n => n.type === "rect" && n.props.x === 100, { includeSelf: true })).toHaveLength(1);
+    await act(async () => {
+      renderer.rerender(<WarehouseMapView {...props} anchors={[
+        calibration[0]!, calibration[0]!, calibration[0]!,
+      ]} />);
+    });
+    expect(matrix()).toContain("matrix(0.5,0,0,0.5,30,-20)");
+    await renderer.unmount();
+  });
+
+  it("explains an unavailable zone overlay to non-admin users instead of leaving an empty map", async () => {
+    (require("react-native").Platform as { OS: string }).OS = "web";
+    require("@/utils/floorPlanCache").getCachedData.mockReturnValue({
+      xml: '<svg viewBox="0 0 1000 800"><path d="M0 0h500v500H0z"/></svg>',
+      uri: "", innerXml: "", contentViewBox: { x: 0, y: 0, w: 1000, h: 800 },
+    });
+    const renderer = await render(<WarehouseMapView {...BASE_PROPS} zones={zones} anchors={[]} isAdmin={false} />);
+    await act(async () => { fireOnLayout(renderer, 390, 761); });
+    expect(renderer.getByText("Zone overlay unavailable — floor plan needs calibration")).toBeTruthy();
+    expect(renderer.root!.queryAll(n => n.type === "rect" && n.props.x === zone.svgX, { includeSelf: true })).toHaveLength(0);
+    await renderer.unmount();
+  });
+});
+
 // =============================================================================
 // Suite 1 — Startup always fits: fresh app open always centres the floor plan
 //
@@ -424,7 +507,7 @@ describe("startup always fits — no viewport restore on mount", () => {
     expect(call[0]).toEqual(MOCK_CONTENT_VB);
   });
 
-  it("phone (390×761): at least two shared values hold the natural fit scale (scale + savedScale)", async () => {
+  it("phone (390×761): at least two shared values hold the fit scale (scale + savedScale)", async () => {
     await mountAndLayout(390, 761);
     const result = computeFitTargetSpy.mock.results[0]!.value as { scale: number };
     const matches = trackedValues.filter((sv) => sv.value === result.scale);
@@ -436,13 +519,13 @@ describe("startup always fits — no viewport restore on mount", () => {
     expect(mockAsyncStorageGetItem).not.toHaveBeenCalledWith(VIEWPORT_KEY);
   });
 
-  it("phone (390×761): computeFitTarget returns the natural fit scale (not snapped to z0 overview)", async () => {
+  it("phone (390×761): computeFitTarget returns the overview scale (matches Fit to screen)", async () => {
     await mountAndLayout(390, 761);
     const result = computeFitTargetSpy.mock.results[0]!.value as { scale: number };
-    // With snapToOverview:false the initial fit returns the raw fitContentViewport
-    // scale (≤ MIN_SCALE for this large MOCK_CONTENT_VB), not ZOOM_STOPS[0].scale.
-    expect(result.scale).not.toBe(ZOOM_STOPS[0]!.scale);
-    expect(result.scale).toBeGreaterThan(0);
+    // The initial fit uses the same computeFitTarget call as the Fit to screen
+    // button, so a fresh open lands on the overview stop exactly like Fit does.
+    expect(computeFitTargetSpy.mock.calls[0]).toHaveLength(3);
+    expect(result.scale).toBe(ZOOM_STOPS[0]!.scale);
   });
 
   it("iPad (768×960): computeFitTarget is called on mount", async () => {
@@ -450,7 +533,7 @@ describe("startup always fits — no viewport restore on mount", () => {
     expect(computeFitTargetSpy).toHaveBeenCalled();
   });
 
-  it("iPad (768×960): at least two shared values hold the natural fit scale", async () => {
+  it("iPad (768×960): at least two shared values hold the fit scale", async () => {
     await mountAndLayout(768, 960);
     const result = computeFitTargetSpy.mock.results[0]!.value as { scale: number };
     const matches = trackedValues.filter((sv) => sv.value === result.scale);
@@ -494,16 +577,16 @@ describe("no saved viewport — pendingFit set and applyFitIfReady fires", () =>
     expect(call[0]).toEqual(MOCK_CONTENT_VB);
   });
 
-  it("phone (390×761): computeFitTarget returns the natural fit scale (not snapped to z0 overview)", async () => {
+  it("phone (390×761): computeFitTarget returns the overview scale (matches Fit to screen)", async () => {
     await mountFitLayout(390, 761);
     const result = computeFitTargetSpy.mock.results[0]!.value as { scale: number };
-    // With snapToOverview:false the initial fit returns the raw fitContentViewport
-    // scale (≤ MIN_SCALE for this large MOCK_CONTENT_VB), not ZOOM_STOPS[0].scale.
-    expect(result.scale).not.toBe(ZOOM_STOPS[0]!.scale);
-    expect(result.scale).toBeGreaterThan(0);
+    // The initial fit uses the same computeFitTarget call as the Fit to screen
+    // button, so a fresh open lands on the overview stop exactly like Fit does.
+    expect(computeFitTargetSpy.mock.calls[0]).toHaveLength(3);
+    expect(result.scale).toBe(ZOOM_STOPS[0]!.scale);
   });
 
-  it("phone (390×761): at least two shared values hold the natural fit scale after fit", async () => {
+  it("phone (390×761): at least two shared values hold the fit scale after fit", async () => {
     await mountFitLayout(390, 761);
     const result = computeFitTargetSpy.mock.results[0]!.value as { scale: number };
     const matches = trackedValues.filter((sv) => sv.value === result.scale);
@@ -520,13 +603,13 @@ describe("no saved viewport — pendingFit set and applyFitIfReady fires", () =>
     expect(computeFitTargetSpy).toHaveBeenCalled();
   });
 
-  it("iPad (768×960): computeFitTarget returns the natural fit scale (not snapped to z0 overview)", async () => {
+  it("iPad (768×960): computeFitTarget returns the overview scale (matches Fit to screen)", async () => {
     await mountFitLayout(768, 960);
     const result = computeFitTargetSpy.mock.results[0]!.value as { scale: number };
-    // With snapToOverview:false the initial fit returns the raw fitContentViewport
-    // scale (≤ MIN_SCALE for this large MOCK_CONTENT_VB), not ZOOM_STOPS[0].scale.
-    expect(result.scale).not.toBe(ZOOM_STOPS[0]!.scale);
-    expect(result.scale).toBeGreaterThan(0);
+    // The initial fit uses the same computeFitTarget call as the Fit to screen
+    // button, so a fresh open lands on the overview stop exactly like Fit does.
+    expect(computeFitTargetSpy.mock.calls[0]).toHaveLength(3);
+    expect(result.scale).toBe(ZOOM_STOPS[0]!.scale);
   });
 });
 
@@ -565,12 +648,12 @@ describe("startup fit — no viewport-key AsyncStorage read during mount", () =>
     expect(mockAsyncStorageGetItem).not.toHaveBeenCalledWith(VIEWPORT_KEY);
   });
 
-  it("phone (390×761): fit-to-screen scale is applied (stored s=4.0 is ignored; natural fit scale is used)", async () => {
+  it("phone (390×761): fit-to-screen scale is applied (stored s=4.0 is ignored; fit scale is used)", async () => {
     await mountAndLayout(390, 761);
     // Stored scale (4.0) must NOT appear in tracked shared values.
     const storedScaleMatches = trackedValues.filter((sv) => sv.value === 4.0);
     expect(storedScaleMatches.length).toBe(0);
-    // The natural fit scale (snapToOverview:false) must appear (scale + savedScale).
+    // The fit scale (same as Fit to screen) must appear (scale + savedScale).
     const fitResult = computeFitTargetSpy.mock.results[0]!.value as { scale: number };
     const fitScaleMatches = trackedValues.filter((sv) => sv.value === fitResult.scale);
     expect(fitScaleMatches.length).toBeGreaterThanOrEqual(2);

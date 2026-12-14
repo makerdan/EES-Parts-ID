@@ -34,6 +34,7 @@ const mockIdentifyMutateAsync = jest.fn();
 const mockSearchMutateAsync   = jest.fn();
 
 jest.mock("@workspace/api-client-react", () => ({
+  ...jest.requireActual("@workspace/api-client-react"),
   useSearchInventory: jest.fn(() => ({
     mutate:      jest.fn(),
     mutateAsync: mockSearchMutateAsync,

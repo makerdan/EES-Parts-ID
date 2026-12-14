@@ -1,7 +1,7 @@
 import React from "react";
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { render, act } from "@testing-library/react";
-import { floodFillBounds, ZoneEditor } from "../pages/ZoneEditor";
+import { render, act, fireEvent, cleanup } from "@testing-library/react";
+import { floodFillBounds, resetZoneEditorHistoryForTests, ZoneEditor } from "../pages/ZoneEditor";
 
 // ── Helpers ────────────────────────────────────────────────────────────────────
 
@@ -183,95 +183,135 @@ describe("floodFillBounds — pure BFS logic", () => {
 // ── Integration test: fill mode sets pendingRect ──────────────────────────────
 
 describe("ZoneEditor fill mode — integration", () => {
-  // The rasterizeSvg function renders the SVG at up to 1024 px wide.
-  // With the fallback SVG dims (2000×1000), the raster is 1024×512.
-  const RASTER_W = 1024;
-  const RASTER_H = 512;
+  const RASTER_W = 200;
+  const RASTER_H = 100;
+  const floorPlanSvg = '<svg viewBox="0 0 200 100"><rect id="fill-test-room" x="20" y="10" width="60" height="40" fill="white"/></svg>';
+  const originalSrc = Object.getOwnPropertyDescriptor(HTMLImageElement.prototype, "src")!;
+  const realSetImmediate = globalThis.setImmediate;
+  let storage: [string, string][];
+  let drawImage: ReturnType<typeof vi.fn>;
+  let getImageData: ReturnType<typeof vi.fn>;
 
   beforeEach(() => {
-    vi.useFakeTimers();
+    storage = Object.entries(localStorage);
+    localStorage.clear();
+    resetZoneEditorHistoryForTests();
+    // React's async act uses timers.setImmediate. Faking it freezes the first
+    // awaited act before the test can reach its own timer advancement.
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
+      if (init?.method && init.method !== "GET") throw new Error(`Unexpected write: ${url}`);
+      const path = new URL(url).pathname;
+      switch (path) {
+        case "/api/floor-plan/svg":
+          return { ok: true, text: async () => floorPlanSvg };
+        case "/api/warehouse-zones/anchors":
+          return { ok: true, json: async () => ({ anchors: [] }) };
+        case "/api/warehouse-zones/alignment":
+          return { ok: true, json: async () => ({ translateX: 0, translateY: 0, scale: 1 }) };
+        case "/api/warehouse-zones/coverage":
+          return { ok: true, json: async () => ({ unsortedCount: 0, uncoveredAisles: [] }) };
+        case "/api/warehouse-zones":
+          return { ok: true, json: async () => ({ zones: [] }) };
+        default:
+          throw new Error(`Unexpected request: ${url}`);
+      }
+    }));
 
-    // Mock URL helpers used by rasterizeSvg.
     vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:fake-svg");
     vi.spyOn(URL, "revokeObjectURL").mockReturnValue(undefined);
 
-    // Make Image fire onload synchronously (via microtask) when src is assigned.
-    Object.defineProperty(HTMLImageElement.prototype, "src", {
-      set(this: HTMLImageElement) {
-        // Schedule onload as a microtask so the Promise chain in rasterizeSvg proceeds.
+    // Spy on the setter, retaining its getter and exact original descriptor.
+    vi.spyOn(HTMLImageElement.prototype, "src", "set").mockImplementation(function (this: HTMLImageElement) {
         Promise.resolve().then(() => {
           this.onload?.(new Event("load"));
         });
-      },
-      configurable: true,
     });
 
-    // Make canvas.getContext return a fake 2D context backed by an all-white ImageData.
-    // Use a plain object since jsdom does not expose the ImageData constructor;
-    // floodFillBounds only reads .data/.width/.height so this is sufficient.
-    const allWhiteData = new Uint8ClampedArray(RASTER_W * RASTER_H * 4).fill(255);
-    const fakeImageData = { data: allWhiteData, width: RASTER_W, height: RASTER_H, colorSpace: "srgb" } as unknown as ImageData;
+    const raster = makeImageData(RASTER_W, RASTER_H, (x, y) =>
+      x >= 20 && x < 80 && y >= 10 && y < 50 ? WHITE : BLACK,
+    );
+    drawImage = vi.fn();
+    getImageData = vi.fn().mockReturnValue(raster);
     vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue({
       fillStyle: "",
       fillRect: vi.fn(),
-      drawImage: vi.fn(),
-      getImageData: vi.fn().mockReturnValue(fakeImageData),
+      drawImage,
+      getImageData,
     } as unknown as CanvasRenderingContext2D);
   });
 
   afterEach(() => {
-    vi.useRealTimers();
-    vi.restoreAllMocks();
-    // Restore the src property so other tests are not affected.
-    delete (HTMLImageElement.prototype as unknown as Record<string, unknown>).src;
+    try {
+      // Unmount first: abort pending fill work while its clock/mocks still exist.
+      cleanup();
+    } finally {
+      vi.clearAllTimers();
+      vi.useRealTimers();
+      vi.restoreAllMocks();
+      vi.unstubAllGlobals();
+      resetZoneEditorHistoryForTests();
+      localStorage.clear();
+      for (const [key, value] of storage) localStorage.setItem(key, value);
+    }
+    expect(vi.isFakeTimers()).toBe(false);
+    expect(Object.getOwnPropertyDescriptor(HTMLImageElement.prototype, "src")).toEqual(originalSrc);
+    expect(document.querySelector("[data-floor-plan-viewbox]")).toBeNull();
   });
 
   it("click in fill mode sets pendingRect to a non-null rect", async () => {
-    let container!: HTMLElement;
+    expect(globalThis.setImmediate).toBe(realSetImmediate);
+    let editor!: ReturnType<typeof render>;
     await act(async () => {
-      ({ container } = render(<ZoneEditor />));
+      editor = render(<ZoneEditor />);
+    });
+    const { container } = editor;
+    expect(container.querySelector("[data-floor-plan-viewbox]")?.getAttribute("data-floor-plan-viewbox"))
+      .toBe("0 0 200 100");
+    expect(container.querySelector("#fill-test-room")).not.toBeNull();
+    expect(editor.queryByText("New Zone", { exact: true })).toBeNull();
+    expect(editor.queryByRole("button", { name: "Save Zone" })).toBeNull();
+
+    await act(async () => {
+      fireEvent.click(editor.getByRole("button", { name: /Fill$/ }));
     });
 
-    // Click the "Fill" mode button.
-    const fillBtn = Array.from(container.querySelectorAll("button")).find(
-      (b) => b.textContent?.includes("Fill"),
-    );
-    expect(fillBtn).toBeDefined();
-    await act(async () => {
-      fillBtn!.click();
-    });
-
-    // Find the SVG canvas and stub its bounding rect for coordinate mapping.
-    const svgEl = container.querySelector("svg") as SVGSVGElement;
+    // Select the actual floor-plan canvas, not an unrelated icon's SVG.
+    const svgEl = container.querySelector("[data-floor-plan-viewbox]")!.closest("svg")!;
     vi.spyOn(svgEl, "getBoundingClientRect").mockReturnValue({
       left: 0, top: 0, right: 800, bottom: 600,
       width: 800, height: 600, x: 0, y: 0,
       toJSON: () => ({}),
     });
 
-    // Dispatch mousedown on the SVG (starts a fillPending interaction state).
+    // INITIAL_SCALE is 0.18: client (9, 5.4) lands on light pixel (50, 30).
     await act(async () => {
-      svgEl.dispatchEvent(
-        new MouseEvent("mousedown", { clientX: 50, clientY: 50, bubbles: true }),
-      );
+      fireEvent.mouseDown(svgEl, { clientX: 9, clientY: 5.4, button: 0 });
+    });
+    await act(async () => {
+      fireEvent.mouseUp(document, { clientX: 9, clientY: 5.4, button: 0 });
     });
 
-    // Dispatch mouseup on the document (< 5 px movement → triggers fill).
+    // These checkpoints distinguish event/image/raster failures from feedback
+    // scheduling. No direct call or mock of the fill handler/BFS is involved.
+    expect(URL.createObjectURL).toHaveBeenCalledOnce();
+    expect(drawImage).toHaveBeenCalledWith(expect.any(HTMLImageElement), 0, 0);
+    expect(getImageData).toHaveBeenCalledWith(0, 0, RASTER_W, RASTER_H);
+    expect(URL.revokeObjectURL).toHaveBeenCalledWith("blob:fake-svg");
+    expect(editor.queryByRole("button", { name: "Save Zone" })).toBeNull();
     await act(async () => {
-      document.dispatchEvent(
-        new MouseEvent("mouseup", { clientX: 50, clientY: 50, bubbles: true }),
-      );
+      await vi.advanceTimersByTimeAsync(299);
     });
+    expect(editor.queryByRole("button", { name: "Save Zone" })).toBeNull();
+    await act(async () => { await vi.advanceTimersByTimeAsync(1); });
 
-    // Allow the Image microtask (onload) to settle, then advance past the
-    // 300 ms visual-feedback flash before pendingRect is committed.
-    await act(async () => {
-      await Promise.resolve(); // flush microtasks (Image onload → rasterizeSvg resolves)
-      vi.advanceTimersByTime(350);
-      await Promise.resolve(); // flush any follow-on microtasks
-    });
-
-    // "New Zone" label appears in the sidebar only when pendingRect is non-null.
-    expect(container.textContent).toContain("New Zone");
+    expect(editor.getByText("New Zone", { exact: true })).toBeTruthy();
+    expect(editor.getByRole("button", { name: "Save Zone" })).toBeTruthy();
+    expect(editor.getByPlaceholderText("e.g. 09 or 22")).toBeTruthy();
+    expect(editor.getByText("20,10 · 60×40", { exact: true })).toBeTruthy();
+    const pending = svgEl.querySelector('rect[fill="rgba(0,112,255,0.15)"]');
+    expect(pending).not.toBeNull();
+    expect(["x", "y", "width", "height"].map((name) => pending!.getAttribute(name)))
+      .toEqual(["20", "10", "60", "40"]);
   });
 });

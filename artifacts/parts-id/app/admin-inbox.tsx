@@ -9,7 +9,7 @@
  */
 import { Feather } from "@expo/vector-icons";
 import { useRouter } from "expo-router";
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   ActivityIndicator,
   FlatList,
@@ -26,6 +26,7 @@ import { useApp } from "@/contexts/AppContext";
 import { useColors } from "@/hooks/useColors";
 import { shouldRedirectNonAdmin } from "@/utils/adminGuard";
 import { API_BASE } from "@/utils/apiBase";
+import { DEFAULT_FETCH_TIMEOUT_MS, fetchWithAuth } from "@/utils/appAuth";
 import { useTrackScreen } from "@/utils/useTrackScreen";
 
 type MessageRow = {
@@ -56,27 +57,48 @@ function MessageItem({
   colors,
   adminToken,
   onMarkRead,
+  accessRef,
+  onExpired,
 }: {
   row: MessageRow;
   colors: ReturnType<typeof useColors>;
   adminToken: string;
   onMarkRead: (id: number) => void;
+  accessRef: React.RefObject<boolean>;
+  onExpired: () => void;
 }) {
   const [expanded, setExpanded] = useState(false);
   const [readError, setReadError] = useState(false);
+  const controllerRef = useRef<AbortController | null>(null);
+  const busyRef = useRef(false);
+  useEffect(() => () => { controllerRef.current?.abort(); }, []);
   const isUnread = !row.readAt;
 
   const markRead = async () => {
+    if (!accessRef.current || busyRef.current) return;
+    busyRef.current = true;
+    const controller = new AbortController();
+    controllerRef.current = controller;
     try {
-      const response = await fetch(`${API_BASE}/contact/${row.id}/read`, {
+      const response = await fetchWithAuth(`${API_BASE}/contact/${row.id}/read`, {
         method: "PATCH",
         headers: { Authorization: `Bearer ${adminToken}` },
-      });
+        signal: controller.signal,
+      }, DEFAULT_FETCH_TIMEOUT_MS);
+      if (response.status === 401) {
+        accessRef.current = false;
+        onExpired();
+        return;
+      }
+      if (controller.signal.aborted || !accessRef.current) return;
       if (!response.ok) throw new Error(`Server error ${response.status}`);
       onMarkRead(row.id);
       setReadError(false);
     } catch {
-      setReadError(true);
+      if (!controller.signal.aborted && accessRef.current) setReadError(true);
+    } finally {
+      busyRef.current = false;
+      if (controllerRef.current === controller) controllerRef.current = null;
     }
   };
 
@@ -185,40 +207,81 @@ export default function AdminInboxScreen() {
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [refreshError, setRefreshError] = useState<string | null>(null);
+  const accessRef = useRef(false);
+  const expiredTokenRef = useRef<string | null>(null);
+  const requestRef = useRef<AbortController | null>(null);
+  const versionRef = useRef(0);
+  React.useLayoutEffect(() => {
+    accessRef.current = !isLoading && isAdmin && Boolean(adminToken) && adminToken !== expiredTokenRef.current;
+  }, [adminToken, isAdmin, isLoading]);
+  useEffect(() => {
+    if (accessRef.current) return;
+    versionRef.current++;
+    requestRef.current?.abort();
+  }, [isLoading, isAdmin, adminToken]);
+  useEffect(() => () => { versionRef.current++; requestRef.current?.abort(); }, []);
 
   const unreadCount = rows.filter((r) => !r.readAt).length;
 
   const fetchMessages = useCallback(async (isRefresh = false) => {
-    if (!adminToken) return;
-    if (isRefresh) setRefreshing(true);
-    else setLoading(true);
-    if (isRefresh) setRefreshError(null);
-    else setError(null);
-    try {
-      const res = await fetch(`${API_BASE}/contact`, {
+    if (!adminToken || !accessRef.current) return;
+    requestRef.current?.abort();
+    const controller = new AbortController();
+    requestRef.current = controller;
+    const version = ++versionRef.current;
+    const active = () => version === versionRef.current && !controller.signal.aborted && accessRef.current;
+    await Promise.resolve().then(() => fetchWithAuth(`${API_BASE}/contact`, {
         headers: { Authorization: `Bearer ${adminToken}` },
-      });
+        signal: controller.signal,
+      }, DEFAULT_FETCH_TIMEOUT_MS)).then(async (res) => {
+      if (res.status === 401) {
+        expiredTokenRef.current = adminToken;
+        accessRef.current = false;
+        requestRef.current?.abort();
+        setRows([]);
+        setLoading(false);
+        setRefreshing(false);
+        return;
+      }
+      if (!active() || res.status === 401) return;
       if (!res.ok) throw new Error(`Server error ${res.status}`);
       const data = (await res.json()) as Array<MessageRow>;
-      setRows(data);
-    } catch (err) {
+      if (active()) setRows(data);
+    }).catch((err: unknown) => {
+      if (!active()) return;
       if (err instanceof TypeError) reportNetworkFailure();
       const message = err instanceof Error ? err.message : "Failed to load inbox";
       if (isRefresh) setRefreshError(message);
       else setError(message);
-    } finally {
-      if (isRefresh) setRefreshing(false);
-      else setLoading(false);
-    }
+    }).finally(() => {
+      if (active()) {
+        if (isRefresh) setRefreshing(false);
+        else setLoading(false);
+      }
+    });
   }, [adminToken, reportNetworkFailure]);
 
+  const [inboxScope, setInboxScope] = useState({ adminToken: null as string | null, isLoading: !isLoading, isAdmin });
+  if (inboxScope.adminToken !== adminToken || inboxScope.isLoading !== isLoading || inboxScope.isAdmin !== isAdmin) {
+    setInboxScope({ adminToken, isLoading, isAdmin });
+    setRows([]);
+    setLoading(!isLoading && isAdmin && Boolean(adminToken));
+    setRefreshing(false);
+    setError(null);
+    setRefreshError(null);
+  }
+  const requestMessages = (isRefresh = false) => {
+    if (isRefresh) { setRefreshing(true); setRefreshError(null); }
+    else { setLoading(true); setError(null); }
+    void fetchMessages(isRefresh);
+  };
   useEffect(() => {
     if (shouldRedirectNonAdmin(isLoading, isAdmin)) {
       router.replace("/(tabs)");
       return;
     }
     if (!isLoading && isAdmin) {
-      fetchMessages();
+      void fetchMessages();
     }
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isLoading, adminToken, isAdmin, fetchMessages, router]);
@@ -228,6 +291,14 @@ export default function AdminInboxScreen() {
       prev.map((r) => (r.id === id ? { ...r, readAt: new Date().toISOString() } : r))
     );
   }, []);
+  const handleExpired = useCallback(() => {
+    expiredTokenRef.current = adminToken;
+    accessRef.current = false;
+    versionRef.current++;
+    requestRef.current?.abort();
+    setLoading(false);
+    setRefreshing(false);
+  }, [adminToken]);
 
   return (
     <SafeAreaView style={[styles.safe, { backgroundColor: colors.background }]}>
@@ -252,7 +323,7 @@ export default function AdminInboxScreen() {
           </Text>
         </View>
         <Pressable
-          onPress={() => fetchMessages(true)}
+          onPress={() => requestMessages(true)}
           style={styles.refreshBtn}
           accessibilityRole="button"
           accessibilityLabel="Refresh inbox"
@@ -269,7 +340,7 @@ export default function AdminInboxScreen() {
       ) : error ? (
         <View style={styles.centered}>
           <Text style={[styles.errorText, { color: colors.destructive }]}>⚠ {error}</Text>
-          <Pressable onPress={() => fetchMessages()} style={[styles.retryBtn, { borderColor: colors.border }]}>
+          <Pressable onPress={() => requestMessages()} style={[styles.retryBtn, { borderColor: colors.border }]}>
             <Text style={[styles.retryText, { color: colors.primary }]}>Retry</Text>
           </Pressable>
         </View>
@@ -284,7 +355,7 @@ export default function AdminInboxScreen() {
           refreshControl={
             <RefreshControl
               refreshing={refreshing}
-              onRefresh={() => fetchMessages(true)}
+              onRefresh={() => requestMessages(true)}
               tintColor={colors.primary}
               colors={[colors.primary]}
             />
@@ -300,7 +371,7 @@ export default function AdminInboxScreen() {
                   Could not refresh the inbox. Your loaded messages are still shown.
                 </Text>
                 <Pressable
-                  onPress={() => fetchMessages(true)}
+                  onPress={() => requestMessages(true)}
                   accessibilityRole="button"
                   accessibilityLabel="Retry inbox refresh"
                   style={[styles.refreshRetryBtn, { borderColor: colors.destructive }]}
@@ -310,7 +381,7 @@ export default function AdminInboxScreen() {
                   </Text>
                 </Pressable>
               </View>
-            ) : null
+            ) : undefined
           }
           renderItem={({ item }) =>
             adminToken ? (
@@ -319,6 +390,8 @@ export default function AdminInboxScreen() {
                 colors={colors}
                 adminToken={adminToken}
                 onMarkRead={handleMarkRead}
+                accessRef={accessRef}
+                onExpired={handleExpired}
               />
             ) : null
           }

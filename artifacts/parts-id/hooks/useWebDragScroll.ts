@@ -19,7 +19,7 @@ interface DragState {
  * threshold prevents accidental drags from interfering with clicks.
  * No-ops on iOS / Android.
  */
-export function useWebDragScroll(ref: React.RefObject<ScrollView | FlatList | null>) {
+export function useWebDragScroll(ref: React.RefObject<React.ComponentRef<typeof ScrollView> | FlatList | null>) {
   const drag = useRef<DragState>({
     active: false,
     moved: false,

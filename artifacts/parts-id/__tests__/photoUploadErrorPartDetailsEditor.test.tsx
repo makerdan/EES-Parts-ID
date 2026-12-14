@@ -58,6 +58,7 @@ const mockFetch = jest.fn();
 // ─── Remaining module mocks ───────────────────────────────────────────────────
 
 jest.mock("@workspace/api-client-react", () => ({
+  ...jest.requireActual("@workspace/api-client-react"),
   useUpdateItemBins:        jest.fn(() => ({ mutateAsync: jest.fn().mockResolvedValue(undefined) })),
   useUpdateItemKeywords:    jest.fn(() => ({ mutateAsync: jest.fn().mockResolvedValue(undefined) })),
   getListInventoryQueryKey: jest.fn(() => ["inventory"]),

@@ -7,6 +7,7 @@
 
 import type { InventoryItem, InventoryListResponse, SearchInventoryResponse, SearchResult } from "@workspace/api-client-react";
 import { getListInventoryQueryKey } from "@workspace/api-client-react";
+import { Platform } from "react-native";
 
 import { FUSE_CACHE_KEY } from "@/utils/offlineBarcode";
 import type { QueryCache } from "@/utils/searchHelpers";
@@ -60,6 +61,102 @@ export type CacheCleanupResult = {
   failures: Array<unknown>;
   ok: boolean;
 };
+
+type SavedItemEdit = Pick<
+  InventoryItem,
+  "id" | "orderPurchase" | "orderQuantity" | "totalOpOq"
+> & {
+  revision: number;
+  savedAt: number;
+};
+
+const MAX_RECENT_SAVED_ITEM_EDITS = 500;
+const RECENT_SAVED_ITEM_EDIT_TTL_MS = 60_000;
+let savedItemEditRevision = 0;
+const recentSavedItemEdits = new Map<number, SavedItemEdit>();
+
+function pruneRecentSavedItemEdits(now = Date.now()): void {
+  for (const [id, edit] of recentSavedItemEdits) {
+    if (now - edit.savedAt > RECENT_SAVED_ITEM_EDIT_TTL_MS) {
+      recentSavedItemEdits.delete(id);
+    }
+  }
+  while (recentSavedItemEdits.size > MAX_RECENT_SAVED_ITEM_EDITS) {
+    const oldestId = recentSavedItemEdits.keys().next().value as number | undefined;
+    if (oldestId === undefined) break;
+    recentSavedItemEdits.delete(oldestId);
+  }
+}
+
+/** Capture the latest successful-save revision before starting a search. */
+export function getSavedItemEditRevision(): number {
+  pruneRecentSavedItemEdits();
+  return savedItemEditRevision;
+}
+
+/** Drop edit snapshots when the authenticated user's in-memory state is reset. */
+export function clearRecentSavedItemEdits(): void {
+  recentSavedItemEdits.clear();
+}
+
+function rememberSavedItemEdit(item: InventoryItem): void {
+  savedItemEditRevision += 1;
+  recentSavedItemEdits.delete(item.id);
+  recentSavedItemEdits.set(item.id, {
+    id: item.id,
+    orderPurchase: item.orderPurchase,
+    orderQuantity: item.orderQuantity,
+    totalOpOq: item.totalOpOq,
+    revision: savedItemEditRevision,
+    savedAt: Date.now(),
+  });
+  pruneRecentSavedItemEdits();
+}
+
+/**
+ * Reapply OP/OQ values saved after a search began. A response may have been
+ * generated from older inventory data even though it is still the active search.
+ */
+export function reconcileSearchResponseWithSavedItemEdits(
+  response: SearchInventoryResponse,
+  afterRevision: number,
+): SearchInventoryResponse {
+  pruneRecentSavedItemEdits();
+  const edits = new Map(
+    [...recentSavedItemEdits.values()]
+      .filter((edit) => edit.revision > afterRevision)
+      .map((edit) => [edit.id, edit]),
+  );
+  if (edits.size === 0) return response;
+
+  const patchResult = (result: SearchInventoryResponse["results"][number]) => {
+    const patchItem = (item: InventoryItem): InventoryItem => {
+      const edit = edits.get(item.id);
+      return edit
+        ? {
+            ...item,
+            orderPurchase: edit.orderPurchase,
+            orderQuantity: edit.orderQuantity,
+            totalOpOq: edit.totalOpOq,
+          }
+        : item;
+    };
+    const item = patchItem(result.item);
+    const variants = result.variants?.map(patchItem);
+    return item === result.item &&
+      (!variants || variants.every((variant, index) => variant === result.variants?.[index]))
+      ? result
+      : { ...result, item, ...(variants ? { variants } : {}) };
+  };
+
+  return {
+    ...response,
+    results: response.results.map(patchResult),
+    ...(response.sizeUnknownResults !== undefined
+      ? { sizeUnknownResults: response.sizeUnknownResults.map(patchResult) }
+      : {}),
+  };
+}
 
 /** User-facing state for a committed write whose follow-up refresh was partial. */
 export const INVENTORY_REFRESH_WARNING = "Saved, but refresh failed. Search may be stale.";
@@ -117,9 +214,15 @@ function patchItemInQueryCaches(
     { predicate: (q) => Array.isArray(q.queryKey) && q.queryKey[0] === "searchInventory" },
     (old) => {
       if (!old) return old;
-      const patchResult = (result: SearchInventoryResponse["results"][number]) => (
-        result.item.id === updatedItem.id ? { ...result, item: patchItem(result.item) } : result
-      );
+      const patchResult = (result: SearchInventoryResponse["results"][number]) => {
+        const item = patchItem(result.item);
+        const existingVariants = result.variants;
+        const variants = existingVariants?.map(patchItem);
+        return item === result.item &&
+          (!variants || variants.every((variant, index) => variant === existingVariants[index]))
+          ? result
+          : { ...result, item, ...(variants ? { variants } : {}) };
+      };
       return {
         ...old,
         results: old.results.map(patchResult),
@@ -226,25 +329,37 @@ export async function updateItemInAllCaches(opts: {
   queryClient: QueryClientLikeWithSetQueries;
   asyncStorage: AsyncStorageLike;
   updatedItem: InventoryItem;
+  savedOrderValuesChanged?: boolean;
 }): Promise<CacheCleanupResult> {
   const failures: Array<unknown> = [];
+  if (opts.savedOrderValuesChanged) rememberSavedItemEdit(opts.updatedItem);
+  if (Platform.OS !== "web") {
+    try {
+      await (await import("@/utils/offlineInventory")).upsertOfflineItem(opts.updatedItem);
+    } catch (error) {
+      failures.push(error);
+    }
+  }
   try {
     patchItemInQueryCaches(opts.queryClient, opts.updatedItem);
   } catch (error) {
     failures.push(error);
   }
 
-  const listResult = await invalidateListCache(opts).then(
-    () => null,
-    (error) => error,
-  );
-  if (listResult) failures.push(listResult);
-
-  const searchResult = await invalidateSearchAndEvictItem({
-    ...opts,
-    itemId: opts.updatedItem.id,
-  });
-  failures.push(...searchResult.failures);
+  const [listResult, searchResult] = await Promise.all([
+    invalidateListCache(opts).then(
+      () => [] as Array<unknown>,
+      (error) => [error],
+    ),
+    invalidateSearchAndEvictItem({
+      ...opts,
+      itemId: opts.updatedItem.id,
+    }).then(
+      (result) => result.failures,
+      (error) => [error],
+    ),
+  ]);
+  failures.push(...listResult, ...searchResult);
   return cleanupResult(failures);
 }
 
@@ -258,6 +373,7 @@ export async function invalidateAllCachesAfterSave(opts: {
   asyncStorage: AsyncStorageLike;
   itemId: number;
   updatedItem?: InventoryItem;
+  savedOrderValuesChanged?: boolean;
 }): Promise<CacheCleanupResult> {
   if (opts.updatedItem) {
     if (!("setQueriesData" in opts.queryClient)) {
@@ -267,17 +383,24 @@ export async function invalidateAllCachesAfterSave(opts: {
       queryClient: opts.queryClient as QueryClientLikeWithSetQueries,
       asyncStorage: opts.asyncStorage,
       updatedItem: opts.updatedItem,
+      ...(opts.savedOrderValuesChanged !== undefined
+        ? { savedOrderValuesChanged: opts.savedOrderValuesChanged }
+        : {}),
     });
   }
 
   const failures: Array<unknown> = [];
-  const listResult = await invalidateListCache(opts).then(
-    () => null,
-    (error) => error,
-  );
-  if (listResult) failures.push(listResult);
-  const searchResult = await invalidateSearchAndEvictItem(opts);
-  failures.push(...searchResult.failures);
+  const [listResult, searchResult] = await Promise.all([
+    invalidateListCache(opts).then(
+      () => [] as Array<unknown>,
+      (error) => [error],
+    ),
+    invalidateSearchAndEvictItem(opts).then(
+      (result) => result.failures,
+      (error) => [error],
+    ),
+  ]);
+  failures.push(...listResult, ...searchResult);
   return cleanupResult(failures);
 }
 
@@ -346,6 +469,15 @@ export async function evictDeletedItemFromAllCaches(opts: {
     },
   );
 
+  // Keep synchronous query updates synchronous for callers. A routed editor
+  // may not have Search mounted, so also evict the native disk snapshot.
+  if (Platform.OS !== "web") {
+    try {
+      await (await import("@/utils/offlineInventory")).deleteOfflineItem(itemId);
+    } catch {
+      // The server write has committed. Continue query-cache cleanup.
+    }
+  }
   try {
     const raw = await asyncStorage.getItem(QUERY_CACHE_KEY);
     if (raw) {

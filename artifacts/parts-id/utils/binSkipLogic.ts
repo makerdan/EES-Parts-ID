@@ -10,15 +10,25 @@ export type ParsedRow = {
   description: string;
   binLocations: Array<string>;
   barcodes: Array<string>;
+  descriptionProvided?: boolean;
+  binLocationsProvided?: boolean;
+  primaryBinProvided?: boolean;
+  secondaryBinProvided?: boolean;
+  barcodesProvided?: boolean;
   op?: number;
   oq?: number;
   opProvided?: boolean;
   oqProvided?: boolean;
+  opValueProvided?: boolean;
+  oqValueProvided?: boolean;
 };
+
+export type SelectiveUpdateField = "opoq" | "binLocations" | "description" | "barcodes";
 
 export type BinDiffRow = {
   vendor: string;
   catalog: string;
+  known?: boolean;
   status: "replace" | "add" | "preserve" | "none";
   existingBins: Array<string>;
   incomingBins: Array<string>;
@@ -90,22 +100,38 @@ export function preservedBinCount(
  * Serialize parsed rows back to CSV, blanking the bin cell for any row
  * whose index is in skipBinRows (so the server keeps the existing assignment).
  */
-export function serializeToCsv(rows: Array<ParsedRow>, skipBinRows: Set<number>): string {
+export function serializeToCsv(
+  rows: Array<ParsedRow>,
+  skipBinRows: Set<number>,
+  options: { preserveSourceColumns?: boolean } = {},
+): string {
+  const preserveSourceColumns = options.preserveSourceColumns === true;
+  const includeDescription = !preserveSourceColumns || rows.some(row => row.descriptionProvided);
+  const includeBins = !preserveSourceColumns || rows.some(row => row.binLocationsProvided);
+  const includeBarcodes = !preserveSourceColumns || rows.some(row => row.barcodesProvided);
   const includeOp = rows.some((row) => row.opProvided);
   const includeOq = rows.some((row) => row.oqProvided);
   const header = [
-    "Vendor", "Catalog", "Description", "BinLocation", "Barcodes",
+    "Vendor", "Catalog",
+    ...(includeDescription ? ["Description"] : []),
+    ...(includeBins ? ["BinLocation"] : []),
+    ...(includeBarcodes ? ["Barcodes"] : []),
     ...(includeOp ? ["OP"] : []),
     ...(includeOq ? ["OQ"] : []),
   ].join(",");
   const escapeField = (v: string) => `"${v.replace(/"/g, '""')}"`;
   const lines = rows.map((row, i) => {
-    const bin = skipBinRows.has(i) ? "" : row.binLocations.join(";");
-    const barcodes = row.barcodes.join(";");
+    const bin = skipBinRows.has(i) || (preserveSourceColumns && !row.binLocationsProvided)
+      ? ""
+      : row.binLocations.join(";");
+    const barcodes = preserveSourceColumns && !row.barcodesProvided ? "" : row.barcodes.join(";");
     return [
-      row.vendor, row.catalog, row.description, bin, barcodes,
-      ...(includeOp ? [String(row.op ?? 0)] : []),
-      ...(includeOq ? [String(row.oq ?? 0)] : []),
+      row.vendor, row.catalog,
+      ...(includeDescription ? [preserveSourceColumns && !row.descriptionProvided ? "" : row.description] : []),
+      ...(includeBins ? [bin] : []),
+      ...(includeBarcodes ? [barcodes] : []),
+      ...(includeOp ? [preserveSourceColumns && !row.opValueProvided ? "" : String(row.op ?? 0)] : []),
+      ...(includeOq ? [preserveSourceColumns && !row.oqValueProvided ? "" : String(row.oq ?? 0)] : []),
     ]
       .map(escapeField)
       .join(",");

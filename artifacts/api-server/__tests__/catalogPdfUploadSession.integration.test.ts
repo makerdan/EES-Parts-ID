@@ -40,7 +40,7 @@ jest.mock("../src/lib/objectStorage", () => ({
   }),
   readCatalogPdfPart: jest.fn(async (sessionId: string, index: number) => {
     const bytes = staged.get(`${sessionId}/${index}`);
-    if (!bytes) throw new Error("missing staged object");
+    if (!bytes) throw Object.assign(new Error("missing staged object"), { code: 404 });
     return bytes;
   }),
   deleteCatalogPdfPart: jest.fn(async (sessionId: string, index: number) => {
@@ -53,18 +53,23 @@ jest.mock("../src/utils/pdfProcessor", () => ({
   validatePdf: jest.fn(),
 }));
 
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import supertest from "supertest";
 import { eq, inArray } from "drizzle-orm";
 
 import app from "../src/app";
+import { deleteCatalogPdfPart, readCatalogPdfPart } from "../src/lib/objectStorage";
+import { appReadiness } from "../src/lib/readiness";
 import { awaitJobTermination } from "../src/routes/catalogPdf";
+import { recoverCatalogPdfUploadSessions } from "../src/routes/catalogPdfUpload";
 import { ADMIN_TEST_USER_ID, signAdminToken } from "./helpers/adminAuth";
 import {
   catalogPdfUploadPartTable,
   catalogPdfUploadSessionTable,
+  catalogPdfJobTable,
   db,
 } from "@workspace/db";
+import { bestEffortFixtureCleanup } from "./helpers/testDb";
 
 const adminToken = signAdminToken();
 const auth = { Authorization: `Bearer ${adminToken}` };
@@ -75,16 +80,154 @@ function sha256(bytes: Buffer): string {
 
 describe("durable catalog PDF upload session", () => {
   const sessionIds: string[] = [];
+  const jobIds: number[] = [];
 
   afterEach(async () => {
     if (sessionIds.length > 0) {
-      await db.delete(catalogPdfUploadPartTable)
-        .where(inArray(catalogPdfUploadPartTable.sessionId, sessionIds));
-      await db.delete(catalogPdfUploadSessionTable)
-        .where(inArray(catalogPdfUploadSessionTable.id, sessionIds));
+      await bestEffortFixtureCleanup("catalog PDF upload parts", async () => {
+        await db.delete(catalogPdfUploadPartTable)
+          .where(inArray(catalogPdfUploadPartTable.sessionId, sessionIds));
+      });
+      await bestEffortFixtureCleanup("catalog PDF upload sessions", async () => {
+        await db.delete(catalogPdfUploadSessionTable)
+          .where(inArray(catalogPdfUploadSessionTable.id, sessionIds));
+      });
     }
+    if (jobIds.length > 0) {
+      await bestEffortFixtureCleanup("catalog PDF recovery jobs", async () => {
+        await db.delete(catalogPdfJobTable).where(inArray(catalogPdfJobTable.id, jobIds));
+      });
+    }
+    appReadiness.reset();
     staged.clear();
     sessionIds.length = 0;
+    jobIds.length = 0;
+  });
+
+  it("isolates an unreadable completed session and recovers a later healthy one", async () => {
+    const pdf = Buffer.from("%PDF-1.4\n%%EOF");
+    const brokenId = randomUUID();
+    const healthyId = randomUUID();
+    sessionIds.push(brokenId, healthyId);
+
+    const [brokenJob, healthyJob] = await db.insert(catalogPdfJobTable).values([
+      { ownerClerkUserId: ADMIN_TEST_USER_ID, vendor: "EATON", filename: "broken.pdf", status: "pending" },
+      { ownerClerkUserId: ADMIN_TEST_USER_ID, vendor: "EATON", filename: "healthy.pdf", status: "pending" },
+    ]).returning({ id: catalogPdfJobTable.id });
+    if (!brokenJob || !healthyJob) throw new Error("Could not create recovery fixtures");
+    jobIds.push(brokenJob.id, healthyJob.id);
+
+    await db.insert(catalogPdfUploadSessionTable).values([
+      {
+        id: brokenId, ownerClerkUserId: ADMIN_TEST_USER_ID, vendor: "EATON",
+        filename: "broken.pdf", totalBytes: pdf.length, partSize: pdf.length, partCount: 1,
+        status: "completed", processingJobId: brokenJob.id,
+        createdAt: new Date("2020-01-01T00:00:00Z"), expiresAt: new Date(Date.now() + 60_000),
+      },
+      {
+        id: healthyId, ownerClerkUserId: ADMIN_TEST_USER_ID, vendor: "EATON",
+        filename: "healthy.pdf", totalBytes: pdf.length, partSize: pdf.length, partCount: 1,
+        status: "completed", processingJobId: healthyJob.id,
+        createdAt: new Date("2020-01-02T00:00:00Z"), expiresAt: new Date(Date.now() + 60_000),
+      },
+    ]);
+    await db.insert(catalogPdfUploadPartTable).values([
+      { sessionId: brokenId, partIndex: 0, offset: 0, byteLength: pdf.length, sha256: sha256(pdf), objectPath: "/private/missing" },
+      { sessionId: healthyId, partIndex: 0, offset: 0, byteLength: pdf.length, sha256: sha256(pdf), objectPath: "/private/healthy" },
+    ]);
+    staged.set(`${healthyId}/0`, pdf);
+
+    await recoverCatalogPdfUploadSessions();
+    appReadiness.markReady();
+    const health = await supertest(app).get("/api/healthz").expect(200);
+    expect(health.body.status).toMatch(/^(ok|degraded)$/);
+    expect(health.text).not.toContain(brokenId);
+
+    const broken = await supertest(app)
+      .get(`/api/admin/catalog-pdf/upload-sessions/${brokenId}`).set(auth).expect(200);
+    expect(broken.body).toMatchObject({
+      status: "failed",
+      errorCode: "STAGED_PART_UNAVAILABLE",
+      processingJobId: String(brokenJob.id),
+      processingReady: false,
+    });
+    await supertest(app)
+      .post(`/api/admin/catalog-pdf/upload-sessions/${brokenId}/complete`)
+      .set(auth).send({}).expect(409);
+    const [failedJob] = await db.select().from(catalogPdfJobTable)
+      .where(eq(catalogPdfJobTable.id, brokenJob.id));
+    expect(failedJob).toMatchObject({
+      status: "failed",
+      errorMessage: "Staged PDF upload data is unavailable. Start a new upload.",
+    });
+
+    await awaitJobTermination(healthyJob.id);
+    const [healthy] = await db.select().from(catalogPdfUploadSessionTable)
+      .where(eq(catalogPdfUploadSessionTable.id, healthyId));
+    if (!healthy) throw new Error("Healthy recovery fixture missing");
+    expect(healthy.status).toBe("completed");
+    expect(healthy.cleanupAt).not.toBeNull();
+
+    const readsBeforeRetry = jest.mocked(readCatalogPdfPart).mock.calls
+      .filter(([sessionId]) => sessionId === brokenId).length;
+    expect(readsBeforeRetry).toBe(1);
+    await recoverCatalogPdfUploadSessions();
+    expect(jest.mocked(readCatalogPdfPart).mock.calls
+      .filter(([sessionId]) => sessionId === brokenId)).toHaveLength(readsBeforeRetry);
+    const [stillFailed] = await db.select().from(catalogPdfUploadSessionTable)
+      .where(eq(catalogPdfUploadSessionTable.id, brokenId));
+    if (!stillFailed) throw new Error("Failed recovery fixture missing");
+    expect(stillFailed.errorCode).toBe("STAGED_PART_UNAVAILABLE");
+    await supertest(app).get("/api/healthz").expect(200);
+  });
+
+  it("keeps a completed upload recoverable after a transient storage read failure", async () => {
+    const pdf = Buffer.from("%PDF-1.4\n%%EOF");
+    const sessionId = randomUUID();
+    sessionIds.push(sessionId);
+    const [job] = await db.insert(catalogPdfJobTable).values({
+      ownerClerkUserId: ADMIN_TEST_USER_ID, vendor: "EATON",
+      filename: "retry.pdf", status: "pending",
+    }).returning({ id: catalogPdfJobTable.id });
+    if (!job) throw new Error("Could not create recovery job");
+    jobIds.push(job.id);
+    await db.insert(catalogPdfUploadSessionTable).values({
+      id: sessionId, ownerClerkUserId: ADMIN_TEST_USER_ID, vendor: "EATON",
+      filename: "retry.pdf", totalBytes: pdf.length, partSize: pdf.length,
+      partCount: 1, status: "completed", processingJobId: job.id,
+      expiresAt: new Date(Date.now() + 60_000),
+    });
+    await db.insert(catalogPdfUploadPartTable).values({
+      sessionId, partIndex: 0, offset: 0, byteLength: pdf.length,
+      sha256: sha256(pdf), objectPath: "/private/retry",
+    });
+    staged.set(`${sessionId}/0`, pdf);
+
+    jest.mocked(readCatalogPdfPart).mockRejectedValueOnce(
+      Object.assign(new Error("storage temporarily unavailable"), { code: 503 }),
+    );
+    await recoverCatalogPdfUploadSessions();
+    const [stillPending] = await db.select().from(catalogPdfJobTable)
+      .where(eq(catalogPdfJobTable.id, job.id));
+    const [stillCompleted] = await db.select().from(catalogPdfUploadSessionTable)
+      .where(eq(catalogPdfUploadSessionTable.id, sessionId));
+    expect(stillPending?.status).toBe("pending");
+    expect(stillCompleted).toMatchObject({
+      status: "completed", errorCode: null, cleanupAt: null,
+    });
+    expect(staged.has(`${sessionId}/0`)).toBe(true);
+
+    await recoverCatalogPdfUploadSessions();
+    await awaitJobTermination(job.id);
+    const [processed] = await db.select().from(catalogPdfJobTable)
+      .where(eq(catalogPdfJobTable.id, job.id));
+    const [recovered] = await db.select().from(catalogPdfUploadSessionTable)
+      .where(eq(catalogPdfUploadSessionTable.id, sessionId));
+    expect(processed?.status).toBe("done");
+    expect(recovered?.status).toBe("completed");
+    expect(recovered?.cleanupAt).not.toBeNull();
+    expect(jest.mocked(readCatalogPdfPart).mock.calls
+      .filter(([id]) => id === sessionId)).toHaveLength(2);
   });
 
   it("validates ranges/checksums, converges identical retries, isolates owners, and completes once", async () => {
@@ -224,5 +367,71 @@ describe("durable catalog PDF upload session", () => {
       .set(auth)
       .expect(200);
     expect(cancelled.body.status).toBe("cancelled");
+  });
+
+  it("reconciles a committed cancellation after object deletion fails without a client retry", async () => {
+    const part = Buffer.from("%PDF");
+    const start = await supertest(app)
+      .post("/api/admin/catalog-pdf/upload-sessions")
+      .set(auth)
+      .send({ vendor: "EATON", totalBytes: part.length, partSize: part.length })
+      .expect(201);
+    const sessionId = start.body.sessionId as string;
+    sessionIds.push(sessionId);
+
+    await supertest(app)
+      .put(`/api/admin/catalog-pdf/upload-sessions/${sessionId}/parts/0`)
+      .set(auth)
+      .set("Content-Type", "application/octet-stream")
+      .set("Content-Range", `bytes 0-${part.length - 1}/${part.length}`)
+      .set("X-Part-SHA256", sha256(part))
+      .send(part)
+      .expect(201);
+
+    jest.mocked(deleteCatalogPdfPart).mockRejectedValueOnce(new Error("storage unavailable"));
+    const cancelled = await supertest(app)
+      .post(`/api/admin/catalog-pdf/upload-sessions/${sessionId}/cancel`)
+      .set(auth)
+      .expect(202);
+    expect(cancelled.body).toMatchObject({ status: "cancelled", cleanupPending: true });
+    expect(staged.has(`${sessionId}/0`)).toBe(true);
+    const [pending] = await db.select().from(catalogPdfUploadSessionTable)
+      .where(eq(catalogPdfUploadSessionTable.id, sessionId));
+    expect(pending).toMatchObject({ status: "cancelled", cleanupAt: null });
+    expect(await db.select().from(catalogPdfUploadPartTable)
+      .where(eq(catalogPdfUploadPartTable.sessionId, sessionId))).toHaveLength(1);
+
+    const status = await supertest(app)
+      .get(`/api/admin/catalog-pdf/upload-sessions/${sessionId}`)
+      .set(auth)
+      .expect(200);
+    expect(status.body).toMatchObject({ status: "cancelled", cleanupPending: true });
+
+    // Older cancellations recorded cleanupAt before deleting parts. Their
+    // durable part rows must still make them eligible for recovery.
+    await db.update(catalogPdfUploadSessionTable)
+      .set({ cleanupAt: new Date() })
+      .where(eq(catalogPdfUploadSessionTable.id, sessionId));
+    const legacyStatus = await supertest(app)
+      .get(`/api/admin/catalog-pdf/upload-sessions/${sessionId}`)
+      .set(auth)
+      .expect(200);
+    expect(legacyStatus.body.cleanupPending).toBe(true);
+
+    // This is the same entry point used by the periodic server reconciliation;
+    // no second client cancel request is involved in removing the part.
+    await recoverCatalogPdfUploadSessions();
+    expect(staged.has(`${sessionId}/0`)).toBe(false);
+    expect(await db.select().from(catalogPdfUploadPartTable)
+      .where(eq(catalogPdfUploadPartTable.sessionId, sessionId))).toHaveLength(0);
+    const [recovered] = await db.select().from(catalogPdfUploadSessionTable)
+      .where(eq(catalogPdfUploadSessionTable.id, sessionId));
+    expect(recovered?.status).toBe("cancelled");
+    expect(recovered?.cleanupAt).not.toBeNull();
+
+    await supertest(app)
+      .post(`/api/admin/catalog-pdf/upload-sessions/${sessionId}/cancel`)
+      .set(auth)
+      .expect(200, { sessionId, status: "cancelled", cleanupPending: false });
   });
 });

@@ -33,15 +33,19 @@ jest.mock("@workspace/integrations-openai-ai-server/batch", () => ({
 
 // ── Imports ───────────────────────────────────────────────────────────────────
 import supertest from "supertest";
-import { sql } from "drizzle-orm";
-import { db, inventoryTable } from "@workspace/db";
+import { inArray } from "drizzle-orm";
+import { db, inventoryTable, vendorMapTable } from "@workspace/db";
 import app from "../src/app";
+import { buildReverseVendorMap } from "../src/lib/vendorMap";
 import { ADMIN_TEST_USER_ID } from "./helpers/adminAuth";
+import { workerQualifiedUserId } from "./helpers/testDb";
 
 // ── Constants ─────────────────────────────────────────────────────────────────
 
 /** Prefix for all JEST fixture rows in this suite (used for cleanup). */
-const JEST_VNR_PREFIX = "JEST-VNR-";
+const INVOCATION = `${process.pid}-${process.env.JEST_WORKER_ID ?? "single"}`;
+const JEST_VNR_PREFIX = `${workerQualifiedUserId("JEST-VNR", INVOCATION)}-`;
+const DECOY_CATALOG = `${workerQualifiedUserId("JEST-VNR", `other-${INVOCATION}`)}-concurrent-decoy`;
 
 /**
  * Shared nonsense token embedded in every fixture row's description.
@@ -59,26 +63,60 @@ const SHARED_DESCRIPTION_TOKEN = "JESTVENDREGRESSIONMULTIVND";
  *   - catalog:    unique catalog string for the fixture row (JEST-VNR-* prefix)
  */
 const VENDOR_PAIRS: Array<{ code: string; vendorName: string; catalog: string }> = [
-  { code: "CRS", vendorName: "CROUSE-HINDS",     catalog: "JEST-VNR-CRS-MV01" },
-  { code: "SQD", vendorName: "SQUARE D",         catalog: "JEST-VNR-SQD-MV01" },
-  { code: "CHD", vendorName: "EATON",            catalog: "JEST-VNR-CHD-MV01" },
-  { code: "HBL", vendorName: "HUBBELL",          catalog: "JEST-VNR-HBL-MV01" },
-  { code: "LEV", vendorName: "LEVITON",          catalog: "JEST-VNR-LEV-MV01" },
-  { code: "SIE", vendorName: "SIEMENS",          catalog: "JEST-VNR-SIE-MV01" },
-  { code: "KLE", vendorName: "KLEIN TOOLS",      catalog: "JEST-VNR-KLE-MV01" },
-  { code: "MIL", vendorName: "MILWAUKEE",        catalog: "JEST-VNR-MIL-MV01" },
-  { code: "LUT", vendorName: "LUTRON",           catalog: "JEST-VNR-LUT-MV01" },
-  { code: "PAS", vendorName: "PASS & SEYMOUR",   catalog: "JEST-VNR-PAS-MV01" },
-  { code: "IDE", vendorName: "IDEAL INDUSTRIES", catalog: "JEST-VNR-IDE-MV01" },
-  { code: "GRD", vendorName: "GREENLEE",         catalog: "JEST-VNR-GRD-MV01" },
+  ...(["CRS","SQD","CHD","HBL","LEV","SIE","KLE","MIL","LUT","PAS","IDE","GRD"] as const).map((code) => ({
+    code, vendorName: ({ CRS:"CROUSE-HINDS",SQD:"SQUARE D",CHD:"EATON",HBL:"HUBBELL",LEV:"LEVITON",SIE:"SIEMENS",KLE:"KLEIN TOOLS",MIL:"MILWAUKEE",LUT:"LUTRON",PAS:"PASS & SEYMOUR",IDE:"IDEAL INDUSTRIES",GRD:"GREENLEE" } as Record<string,string>)[code]!,
+    catalog: `${JEST_VNR_PREFIX}${code}-MV01`,
+  })),
 ];
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
+const ownedVendorIds = new Set<number>();
+const ownedControlIds = new Set<number>();
+const DECOY_VENDOR_CODE = `${JEST_VNR_PREFIX}vendor-decoy`;
+let controlSnapshot: Array<typeof vendorMapTable.$inferSelect> = [];
+
+async function insertVendorControl(
+  values: typeof vendorMapTable.$inferInsert,
+): Promise<void> {
+  const inserted = await db.insert(vendorMapTable).values(values)
+    .onConflictDoNothing().returning({ id: vendorMapTable.id });
+  for (const { id } of inserted) ownedControlIds.add(id);
+}
+
+/** Reused canonical rows are never adopted, overwritten, or removed. */
+async function seedVendorLookups(
+  pairs: ReadonlyArray<{ code: string; vendorName: string }> = VENDOR_PAIRS,
+): Promise<void> {
+  const inserted = await db.insert(vendorMapTable).values(
+    pairs.map(({ code, vendorName }) => ({
+      code, names: [vendorName], isPrimary: true, notes: JEST_VNR_PREFIX,
+    })),
+  ).onConflictDoNothing().returning({ id: vendorMapTable.id });
+  for (const { id } of inserted) ownedVendorIds.add(id);
+
+  const rows = await db.select().from(vendorMapTable);
+  const resolved = buildReverseVendorMap(rows);
+  for (const { code, vendorName } of pairs) {
+    const row = rows.find((candidate) => candidate.code === code);
+    if (!row?.names.some((name) => name.toLowerCase() === vendorName.toLowerCase())
+      || resolved.get(vendorName.toLowerCase()) !== code) {
+      throw new Error(`Incompatible vendor fixture mapping: ${vendorName} -> ${code}`);
+    }
+  }
+}
+
+async function cleanupVendorIds(ids: Set<number>): Promise<void> {
+  if (ids.size === 0) return;
+  const snapshot = [...ids];
+  await db.delete(vendorMapTable).where(inArray(vendorMapTable.id, snapshot));
+  for (const id of snapshot) ids.delete(id);
+}
+
 async function cleanupVnrRows(): Promise<void> {
   await db
     .delete(inventoryTable)
-    .where(sql`${inventoryTable.catalog} LIKE ${JEST_VNR_PREFIX + "%"}`);
+    .where(inArray(inventoryTable.catalog, VENDOR_PAIRS.map(({ catalog }) => catalog)));
 }
 
 /** Insert all 12 fixture rows with the shared description token. */
@@ -114,13 +152,44 @@ async function searchWithVendorName(vendorName: string) {
 
 beforeAll(async () => {
   process.env.TEST_DEFAULT_AUTH_USER = ADMIN_TEST_USER_ID;
+  // These controls predate lookup setup. On an already-seeded database CRS
+  // may belong to someone else; in either case setup must leave it unchanged.
+  await insertVendorControl({
+    code: "CRS", names: ["CROUSE-HINDS"], isPrimary: true,
+    notes: `${JEST_VNR_PREFIX}pre-existing-required-control`,
+  });
+  await insertVendorControl({
+    code: DECOY_VENDOR_CODE, names: [DECOY_VENDOR_CODE],
+    notes: `${JEST_VNR_PREFIX}unrelated-control`,
+  });
+  controlSnapshot = await db.select().from(vendorMapTable)
+    .where(inArray(vendorMapTable.code, ["CRS", DECOY_VENDOR_CODE]))
+    .orderBy(vendorMapTable.id);
+  await seedVendorLookups();
   await cleanupVnrRows();
   await insertAllFixtureRows();
+  await db.insert(inventoryTable).values({
+    vendor: "JEST", catalog: DECOY_CATALOG, description: "concurrent decoy",
+    binLocations: [], aiKeywords: [],
+  }).onConflictDoNothing();
 }, 30_000);
 
 afterAll(async () => {
   delete process.env.TEST_DEFAULT_AUTH_USER;
-  await cleanupVnrRows();
+  // Attempt independent cleanup even after partial setup or another cleanup
+  // failure. Failed deletions retain their ownership IDs for a retry.
+  const outcomes = await Promise.allSettled([
+    cleanupVnrRows(),
+    db.delete(inventoryTable).where(inArray(inventoryTable.catalog, [DECOY_CATALOG])),
+    cleanupVendorIds(ownedVendorIds),
+    cleanupVendorIds(ownedControlIds),
+  ]);
+  const failures = outcomes.filter(
+    (outcome): outcome is PromiseRejectedResult => outcome.status === "rejected",
+  );
+  if (failures.length) {
+    throw new AggregateError(failures.map(({ reason }) => reason), "Vendor fixture cleanup failed");
+  }
 }, 10_000);
 
 // ── Per-vendor HTTP tests ─────────────────────────────────────────────────────
@@ -136,6 +205,43 @@ afterAll(async () => {
 // fixture rows are therefore excluded from results with mathematical certainty.
 
 describe("POST /api/inventory/search — vendor name filter is the deciding constraint", () => {
+  it("cleans only inserted vendor IDs and preserves pre-existing required and unrelated rows", async () => {
+    // A unique owned mapping ensures deletion is exercised even when all
+    // twelve canonical mappings already existed before this invocation.
+    await seedVendorLookups([
+      VENDOR_PAIRS[0]!,
+      { code: `${JEST_VNR_PREFIX}owned`, vendorName: `${JEST_VNR_PREFIX}owned-alias` },
+    ]);
+    const insertedIds = [...ownedVendorIds];
+    try {
+      // This must exercise actual deletion, not merely empty ownership.
+      expect(insertedIds.length).toBeGreaterThan(0);
+      expect(controlSnapshot).toHaveLength(2);
+      expect(insertedIds.some((id) => controlSnapshot.some((row) => row.id === id))).toBe(false);
+      await cleanupVendorIds(ownedVendorIds);
+      expect(ownedVendorIds.size).toBe(0);
+      expect(await db.select().from(vendorMapTable)
+        .where(inArray(vendorMapTable.id, insertedIds))).toEqual([]);
+      expect(await db.select().from(vendorMapTable)
+        .where(inArray(vendorMapTable.code, ["CRS", DECOY_VENDOR_CODE]))
+        .orderBy(vendorMapTable.id)).toEqual(controlSnapshot);
+    } finally {
+      // No HTTP search has run yet, so the dictionary cache will see these.
+      await seedVendorLookups();
+    }
+  });
+
+  it("does not delete a similarly-prefixed concurrent invocation fixture", async () => {
+    try {
+      await cleanupVnrRows();
+      const rows = await db.select({ catalog: inventoryTable.catalog }).from(inventoryTable)
+        .where(inArray(inventoryTable.catalog, [DECOY_CATALOG]));
+      expect(rows).toEqual([{ catalog: DECOY_CATALOG }]);
+    } finally {
+      await insertAllFixtureRows();
+    }
+  });
+
   for (const pair of VENDOR_PAIRS) {
     describe(`vendor '${pair.vendorName}' → code '${pair.code}'`, () => {
       let results: Array<{ item: { vendor: string; catalog: string; description: string } }>;

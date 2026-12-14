@@ -186,6 +186,9 @@ export function createMapViewportMock(): object {
     runFocusAisleEffect: jest.fn().mockReturnValue(null),
     tileGridSize:        jest.fn().mockReturnValue(1),
     zoomStopForScale:    jest.fn().mockReturnValue(0),
+    tileLevelForScale:   jest.fn().mockReturnValue(0),
+    pinchSnapStop:       jest.fn().mockReturnValue(0),
+    MAX_TILE_LEVEL:      4,
     visibleTileRange:    jest.fn().mockReturnValue({ c0: 0, c1: 0, r0: 0, r1: 0 }),
   };
 }

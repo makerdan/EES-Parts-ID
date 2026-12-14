@@ -5,7 +5,8 @@ import express, { type Express, type NextFunction, type Request, type Response }
 import helmet from "helmet";
 import pinoHttp from "pino-http";
 
-import { logger } from "./lib/logger";
+import { approvalCheckDiagnostic, beginApprovalCheckDiagnostics } from "./lib/approvalCheckDiagnostics";
+import { boundedErrorDiagnostic, logger } from "./lib/logger";
 import {
   CLERK_PROXY_PATH,
   clerkProxyMiddleware,
@@ -65,6 +66,13 @@ app.use(CLERK_PROXY_PATH, clerkProxyMiddleware());
 app.use(
   pinoHttp({
     logger,
+    // pino-http otherwise serializes an Error and its stack for every 5xx.
+    customErrorObject(_req, res, _err, value) {
+      return {
+        res: { statusCode: res.statusCode },
+        responseTime: value.responseTime,
+      };
+    },
     customProps(_req, res) {
       const requestId = (res as Response).locals?.requestId as string | undefined;
       return requestId ? { requestId } : {};
@@ -105,6 +113,13 @@ const allowedOrigins: Array<string> = rawAllowedOrigins
   ? rawAllowedOrigins.split(",").map((o) => o.trim()).filter(Boolean)
   : [];
 
+class CorsOriginDeniedError extends Error {
+  constructor() {
+    super("Origin not allowed");
+    this.name = "CorsOriginDeniedError";
+  }
+}
+
 app.use(
   cors({
     origin(origin, callback) {
@@ -126,7 +141,7 @@ app.use(
         return callback(null, true);
       }
 
-      callback(new Error(`CORS: origin ${origin} is not allowed`));
+      callback(new CorsOriginDeniedError());
     },
     credentials: true,
   }),
@@ -156,6 +171,7 @@ app.use("/api/inventory/estimate-dimensions/search", (req, res, next) => {
 // Keep Clerk and the common app guard before body parsers. Protected uploads
 // must not cause Express to buffer a large unauthenticated body before rejecting
 // the request. Public routes are explicitly selected by routeAccessMatrix.
+app.use(beginApprovalCheckDiagnostics);
 app.use(
   clerkMiddleware((req) => ({
     publishableKey: publishableKeyFromHost(
@@ -167,6 +183,25 @@ app.use(
 app.use("/api", requireAppAuth);
 
 // ── Per-route body size limits ─────────────────────────────────────────────────
+// Keep Clerk's exact bytes for Svix verification. This parser is narrowly
+// scoped, rejects compressed requests, and runs only after the exact webhook
+// path has passed its public-route check.
+app.use(
+  /^\/api\/webhooks\/clerk$/,
+  (req, res, next) => {
+    const contentEncoding = req.get("content-encoding")?.trim().toLowerCase();
+    if (contentEncoding && contentEncoding !== "identity") {
+      res.status(415).json({ error: "Compressed webhook bodies are not supported" });
+      return;
+    }
+    next();
+  },
+);
+app.use(
+  /^\/api\/webhooks\/clerk$/,
+  express.raw({ type: "application/json", limit: "256kb", inflate: false }),
+);
+
 // Upload routes accept large base64 payloads. All other routes are capped at
 // 1 MB to prevent resource exhaustion via oversized payloads on lightweight
 // endpoints (search, auth status, barcode lookup, etc.).
@@ -212,17 +247,43 @@ app.use(express.urlencoded({ extended: true, limit: "1mb" }));
 app.use("/api", router);
 
 // ── Global error handler ─────────────────────────────────────────────────────
-// Any error passed to next(err) by upstream middleware or route handlers (e.g.
-// an unexpected DB failure inside requireAppAuth) lands here. Log it through the
-// structured logger so it reaches the error log instead of being silently
-// swallowed by Express's default handler, then return a generic 500 JSON
-// response without leaking internal error details.
-//
+// Only recognize errors emitted by the body parsers and our own CORS policy.
+// Never trust arbitrary error.status or error.message from route handlers.
+function classifyRequestError(err: unknown): { status: number; error: string; category: string } | null {
+  if (err instanceof CorsOriginDeniedError) {
+    return { status: 403, error: "Origin not allowed", category: "cors_denied" };
+  }
+  if (err && typeof err === "object" && "type" in err && "status" in err) {
+    if (err.type === "entity.parse.failed" && err.status === 400) {
+      return { status: 400, error: "Invalid request body", category: "invalid_body" };
+    }
+    if (err.type === "entity.too.large" && err.status === 413) {
+      return { status: 413, error: "Request body too large", category: "body_too_large" };
+    }
+    if (err.type === "charset.unsupported" && err.status === 415) {
+      return { status: 415, error: "Unsupported request body charset", category: "unsupported_body_charset" };
+    }
+    if (err.type === "encoding.unsupported" && err.status === 415) {
+      return { status: 415, error: "Unsupported request body encoding", category: "unsupported_body_encoding" };
+    }
+  }
+  return null;
+}
+
 // The 4-argument signature is required for Express to treat this as an error
 // handler rather than a normal middleware.
+//
 app.use((err: unknown, _req: Request, res: Response, next: NextFunction) => {
   const requestId = res.locals.requestId as string | undefined;
-  logger.error({ err, requestId }, "Unhandled error reached the global error handler");
+  const known = classifyRequestError(err);
+  if (known) {
+    logger.warn({ requestId, errorCategory: known.category }, "Request rejected by middleware");
+  } else {
+    logger.error(
+      { requestId, ...boundedErrorDiagnostic(err), ...approvalCheckDiagnostic(res) },
+      "Unhandled error reached the global error handler",
+    );
+  }
   // If the response has already started, we cannot rewrite the status/body;
   // hand off to Express's default handler so the connection is torn down
   // correctly rather than left hanging.
@@ -230,7 +291,10 @@ app.use((err: unknown, _req: Request, res: Response, next: NextFunction) => {
     next(err);
     return;
   }
-  res.status(500).json({ error: "Internal server error", requestId });
+  res.status(known?.status ?? 500).json({
+    error: known?.error ?? "Internal server error",
+    requestId,
+  });
 });
 
 export default app;

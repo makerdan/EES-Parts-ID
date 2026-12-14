@@ -45,6 +45,7 @@ jest.mock("@tanstack/react-query", () => ({
 // ─── @workspace/api-client-react ─────────────────────────────────────────────
 
 jest.mock("@workspace/api-client-react", () => ({
+  ...jest.requireActual("@workspace/api-client-react"),
   useUpdateItemBarcodes: jest.fn(() => ({ mutateAsync: jest.fn() })),
   lookupByBarcode: jest.fn(),
 }));

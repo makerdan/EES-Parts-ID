@@ -17,13 +17,14 @@ interface SearchedAsRowProps {
   terms: Array<string>;
   interpretation: string;
   onDismiss: () => void;
+  onAddNewPart?: (() => void) | undefined;
 }
 
-export function SearchedAsRow({ terms, interpretation, onDismiss }: SearchedAsRowProps) {
+export function SearchedAsRow({ terms, interpretation, onDismiss, onAddNewPart }: SearchedAsRowProps) {
   const colors = useColors();
   if (terms.length === 0) return null;
   return (
-    <View style={[rowStyles.container, { backgroundColor: colors.muted, borderColor: colors.border }]}>
+    <View testID="search-translation-hint" style={[rowStyles.container, { backgroundColor: colors.muted, borderColor: colors.border }]}>
       <View style={rowStyles.left}>
         <Text style={[rowStyles.label, { color: colors.mutedForeground }]}>Searched as:</Text>
         <View style={rowStyles.chips}>
@@ -39,9 +40,30 @@ export function SearchedAsRow({ terms, interpretation, onDismiss }: SearchedAsRo
           </Text>
         ) : null}
       </View>
-      <Pressable onPress={onDismiss} hitSlop={8} style={rowStyles.dismiss} accessibilityLabel="Dismiss translation hint">
-        <Text style={[rowStyles.dismissText, { color: colors.mutedForeground }]}>✕</Text>
-      </Pressable>
+      <View style={rowStyles.actions}>
+        {onAddNewPart ? (
+          <Pressable
+            onPress={onAddNewPart}
+            style={[rowStyles.addNewPart, { backgroundColor: colors.primary }]}
+            accessibilityRole="button"
+            accessibilityLabel="Add New Part"
+            testID="add-new-part-from-search"
+          >
+            <Text style={[rowStyles.addNewPartText, { color: colors.primaryForeground }]}>
+              Add New Part
+            </Text>
+          </Pressable>
+        ) : null}
+        <Pressable
+          onPress={onDismiss}
+          hitSlop={8}
+          style={rowStyles.dismiss}
+          accessibilityLabel="Dismiss translation hint"
+          accessibilityRole="button"
+        >
+          <Text style={[rowStyles.dismissText, { color: colors.mutedForeground }]}>✕</Text>
+        </Pressable>
+      </View>
     </View>
   );
 }
@@ -59,6 +81,20 @@ const rowStyles = StyleSheet.create({
     gap: 8,
   },
   left: { flex: 1, gap: 4 },
+  actions: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+  },
+  addNewPart: {
+    paddingHorizontal: 8,
+    paddingVertical: 5,
+    borderRadius: 6,
+  },
+  addNewPartText: {
+    fontSize: 11,
+    fontFamily: "Inter_600SemiBold",
+  },
   label: {
     fontSize: 11,
     fontFamily: "Inter_600SemiBold",
@@ -86,7 +122,7 @@ const rowStyles = StyleSheet.create({
     lineHeight: 15,
     marginTop: 2,
   },
-  dismiss: { paddingTop: 2 },
+  dismiss: { paddingTop: 2, paddingHorizontal: 2 },
   dismissText: { fontSize: 14 },
 });
 

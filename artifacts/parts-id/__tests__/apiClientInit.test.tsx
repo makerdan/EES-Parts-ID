@@ -46,11 +46,18 @@ jest.mock("../utils/logoutRegistry", () => {
   };
 });
 
-jest.mock("../utils/sessionStorage", () => ({
-  SEARCH_CACHE_KEYS: [],
-  SESSION_KEY:       "parts_id_session",
-  clearSessionStorage: jest.fn(() => Promise.resolve()),
-}));
+jest.mock("../utils/sessionStorage", () => {
+  const actual = jest.requireActual<typeof import("../utils/sessionStorage")>("../utils/sessionStorage");
+  if (typeof actual.discardLegacyUserHistoryStorage !== "function") {
+    throw new TypeError("sessionStorage mock requires discardLegacyUserHistoryStorage");
+  }
+  return {
+    ...actual,
+    SEARCH_CACHE_KEYS: [],
+    SESSION_KEY:       "parts_id_session",
+    clearSessionStorage: jest.fn(() => Promise.resolve()),
+  };
+});
 
 jest.mock("../utils/storageErrorReporter", () => ({
   reportStorageError:      jest.fn(),

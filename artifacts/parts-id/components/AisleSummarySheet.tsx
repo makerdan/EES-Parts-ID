@@ -7,7 +7,9 @@ import type { InventoryItem } from "@workspace/api-client-react";
 import React, { useMemo } from "react";
 import {
   Modal,
+  Platform,
   Pressable,
+  ScrollView,
   StyleSheet,
   Text,
   View,
@@ -15,6 +17,12 @@ import {
 
 import { useColors } from "@/hooks/useColors";
 import { filterSections, parseBin, type WarehouseZone } from "@/lib/aisleHierarchy";
+
+function SheetBody({ children }: { children: React.ReactNode }) {
+  return Platform.OS === "web"
+    ? <ScrollView testID="aisle-sheet-body" style={{ minHeight: 0, flexShrink: 1 }}>{children}</ScrollView>
+    : <>{children}</>;
+}
 
 interface SummaryStats {
   skuCount: number;
@@ -91,8 +99,10 @@ export function AisleSummarySheet({ zone, inventory, onClose, onBrowse }: AisleS
         onRequestClose={onClose}
       >
         <Pressable style={[sheetStyles.backdrop, { backgroundColor: colors.overlay }]} onPress={onClose} />
-        <View style={[sheetStyles.sheet, { backgroundColor: colors.card, borderColor: colors.border }]}>
+        <View testID="aisle-summary-panel" style={[sheetStyles.sheet, { backgroundColor: colors.card, borderColor: colors.border },
+          Platform.OS === "web" ? { maxHeight: "100%", minHeight: 0 } : undefined]}>
           <View style={[sheetStyles.handle, { backgroundColor: colors.border }]} />
+          <SheetBody>
           <Text style={[sheetStyles.title, { color: colors.foreground }]}>{`Aisle ${zone.aisleNum}`}</Text>
           <View style={sheetStyles.emptyState}>
             <Text style={[sheetStyles.emptyIcon]}>📦</Text>
@@ -103,6 +113,7 @@ export function AisleSummarySheet({ zone, inventory, onClose, onBrowse }: AisleS
               Sync your inventory to see parts stored here.
             </Text>
           </View>
+          </SheetBody>
           <Pressable
             onPress={onClose}
             style={[sheetStyles.cta, { backgroundColor: colors.muted }]}
@@ -128,10 +139,12 @@ export function AisleSummarySheet({ zone, inventory, onClose, onBrowse }: AisleS
       onRequestClose={onClose}
     >
       <Pressable style={[sheetStyles.backdrop, { backgroundColor: colors.overlay }]} onPress={onClose} />
-      <View style={[sheetStyles.sheet, { backgroundColor: colors.card, borderColor: colors.border }]}>
+      <View testID="aisle-summary-panel" style={[sheetStyles.sheet, { backgroundColor: colors.card, borderColor: colors.border },
+        Platform.OS === "web" ? { maxHeight: "100%", minHeight: 0 } : undefined]}>
         {/* Handle bar */}
         <View style={[sheetStyles.handle, { backgroundColor: colors.border }]} />
 
+        <SheetBody>
         <Text style={[sheetStyles.title, { color: colors.foreground }]}>{`Aisle ${zone.aisleNum}`}</Text>
 
         {sectionHint ? (
@@ -161,6 +174,12 @@ export function AisleSummarySheet({ zone, inventory, onClose, onBrowse }: AisleS
           </View>
         ) : null}
 
+        </SheetBody>
+        {Platform.OS === "web" ? (
+          <Pressable onPress={onClose} accessibilityRole="button" accessibilityLabel="Close aisle summary" style={{ paddingVertical: 10 }}>
+            <Text style={{ color: colors.foreground }}>Close</Text>
+          </Pressable>
+        ) : null}
         {/* CTA */}
         <Pressable
           onPress={() => { onBrowse(zone); onClose(); }}

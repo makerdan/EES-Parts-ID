@@ -1,6 +1,9 @@
 import {
+  DEFAULT_POOL_IDLE_TIMEOUT_MS,
   DEFAULT_POOL_MAX,
+  getPoolIdleTimeoutMillis,
   getPoolMax,
+  JEST_POOL_IDLE_TIMEOUT_MS,
   JEST_POOL_MAX,
 } from "@workspace/db";
 
@@ -16,6 +19,10 @@ const testConnectionBudget = require("../../test-connection-budget.cjs") as {
   testConnectionBudget: number;
   totalClientCeiling: number;
 };
+const jestConfig = require("../../jest.config.cjs") as {
+  maxWorkers: number;
+  projects: Array<{ displayName: string; maxWorkers?: number }>;
+};
 
 describe("API Jest database connection budget", () => {
   it("keeps the test pool smaller while preserving the application default", () => {
@@ -26,24 +33,42 @@ describe("API Jest database connection budget", () => {
     expect(JEST_POOL_MAX).toBeLessThan(DEFAULT_POOL_MAX);
   });
 
-  it("bounds both Jest projects within the documented shared-database ceiling", () => {
-    const workerCount =
-      testConnectionBudget.parallelMaxWorkers +
-      testConnectionBudget.dbSerialMaxWorkers;
+  it("expires idle Jest clients promptly without changing the application pool timeout", () => {
+    expect(getPoolIdleTimeoutMillis(true)).toBe(JEST_POOL_IDLE_TIMEOUT_MS);
+    expect(JEST_POOL_IDLE_TIMEOUT_MS).toBe(1_000);
+    expect(getPoolIdleTimeoutMillis(false)).toBe(DEFAULT_POOL_IDLE_TIMEOUT_MS);
+    expect(DEFAULT_POOL_IDLE_TIMEOUT_MS).toBe(30_000);
+  });
+
+  it("bounds sequential Jest phases within the documented shared-database ceiling", () => {
+    const peakWorkerCount = Math.max(
+      testConnectionBudget.parallelMaxWorkers,
+      testConnectionBudget.dbSerialMaxWorkers,
+    );
     const testConnections =
-      workerCount * testConnectionBudget.poolMaxPerWorker;
+      peakWorkerCount * testConnectionBudget.poolMaxPerWorker;
 
     expect(testConnectionBudget.parallelMaxWorkers).toBe(2);
     expect(testConnectionBudget.dbSerialMaxWorkers).toBe(1);
+    expect(jestConfig.maxWorkers).toBe(
+      testConnectionBudget.parallelMaxWorkers,
+    );
+    expect(jestConfig.projects.map((project) => project.displayName)).toEqual([
+      "db-serial",
+      "parallel",
+    ]);
+    expect(jestConfig.projects.every((project) => project.maxWorkers == null)).toBe(
+      true,
+    );
     expect(testConnectionBudget.poolMaxPerWorker).toBe(JEST_POOL_MAX);
     expect(testConnections).toBe(testConnectionBudget.testConnectionBudget);
-    expect(testConnectionBudget.testConnectionBudget).toBe(6);
+    expect(testConnectionBudget.testConnectionBudget).toBe(4);
     expect(testConnectionBudget.totalClientCeiling).toBe(
       testConnections +
         testConnectionBudget.globalSetupMaxConnections +
         testConnectionBudget.developmentServiceReservedConnections,
     );
-    expect(testConnectionBudget.totalClientCeiling).toBe(17);
+    expect(testConnectionBudget.totalClientCeiling).toBe(15);
   });
 
   it("keeps at least two clients available for concurrent-request coverage", () => {

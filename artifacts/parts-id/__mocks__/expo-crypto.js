@@ -11,4 +11,5 @@ module.exports = {
   CryptoDigestAlgorithm,
   CryptoEncoding: { HEX: "hex", BASE64: "base64" },
   digest,
+  randomUUID: () => nodeCrypto.randomUUID(),
 };

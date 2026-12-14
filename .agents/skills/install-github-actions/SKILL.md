@@ -36,8 +36,8 @@ Present this decision before continuing:
    GitHub Actions work continues.
 2. **Private path:** If the user declines to make the repository public, record
    that the current private plan may paywall branch-protection and ruleset
-   capabilities. Any available paid-plan choices must be selected by the user outside
-   this skill; do not invent membership or plan names and do not choose
+   capabilities. Any available paid-plan choice must be selected by the user
+   outside this skill; do not invent membership or plan names and do not choose
    one for them. Record the resulting limitations as unavailable or unknown
    evidence before proceeding with the private path.
 
@@ -47,18 +47,6 @@ variables, environments, branch policies, workflows, or remote workflow runs
 automatically. Require explicit authorization separately for any later remote
  mutation, and require the user to perform and provide confirmation of any
  visibility change.
-
-Record the gate outcome before continuing, using all four fields below:
-
-- **Observed visibility:** `public`, `private`, or `unknown`, with the exact
-  read-only evidence source.
-- **User-selected path:** public or private. No response is not a selection.
-- **Visibility-change confirmation:** required only for the public path; record
-  the user's confirmation and the subsequent read-only re-check.
-- **Private-plan limitations:** required only for the private path; record each
-  branch-protection or ruleset capability as available, unavailable, or unknown
-  from read-only evidence. Never convert an unavailable or unknown capability
-  into a claim that merge protection is active.
 
 ### Selected package inventory
 

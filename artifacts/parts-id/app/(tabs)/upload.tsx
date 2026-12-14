@@ -2,17 +2,17 @@ import { useAuth } from "@clerk/expo";
 import { Feather } from "@expo/vector-icons";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import type { InventoryItem } from "@workspace/api-client-react";
-import { useListInventory } from "@workspace/api-client-react";
+import { applyAdminUpload, previewAdminUpload, useListInventory } from "@workspace/api-client-react";
 import * as DocumentPicker from "expo-document-picker";
 import { File as FsFile, Paths as FsPaths } from "expo-file-system";
-import { useRouter } from "expo-router";
+import { useFocusEffect, useLocalSearchParams, useNavigation, useRouter } from "expo-router";
 import * as Sharing from "expo-sharing";
-import { isLiDARSupported } from "lidar-measure";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
   Alert,
   Animated,
+  AppState,
   FlatList,
   Platform,
   Pressable,
@@ -29,10 +29,12 @@ import { readSheet } from "read-excel-file/universal";
 import { z } from "zod";
 
 import { AddPartForm } from "@/components/AddPartForm";
+import { type AdminWorkflow, AdminWorkflowTabs } from "@/components/AdminWorkflowTabs";
 import { BarcodeAddPart } from "@/components/BarcodeAddPart";
 import { BinEditor } from "@/components/BinEditor";
 import { BulkShelfAssign } from "@/components/BulkShelfAssign";
 import { CatalogPdfUpload } from "@/components/CatalogPdfUpload";
+import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { ErrorBoundary } from "@/components/ErrorBoundary";
 import { KeyboardDoneInput } from "@/components/KeyboardDoneInput";
 import type { PartDimensions } from "@/components/MeasurePartScreen";
@@ -40,10 +42,12 @@ import { MeasurePartScreen } from "@/components/MeasurePartScreen";
 import { ReferenceModal } from "@/components/ReferenceModal";
 import { ShelfCatalogEntry } from "@/components/ShelfCatalogEntry";
 import { UserAdminButtonRow } from "@/components/UserAdminButtonRow";
+import { WebTableViewport } from "@/components/WebTableViewport";
 import { useApiHealth } from "@/contexts/ApiHealthContext";
 import { useApp } from "@/contexts/AppContext";
 import type { RestartState } from "@/hooks/useApiStatus";
 import { useColors } from "@/hooks/useColors";
+import { useCommittedCallback } from "@/hooks/useCommittedCallback";
 import { secondaryBtnBase } from "@/styles/shared";
 import {
   deleteAdminUser,
@@ -52,11 +56,13 @@ import {
   handleUserAction as runUserAction,
 } from "@/utils/adminUserActions";
 import { API_BASE } from "@/utils/apiBase";
+import { DEFAULT_FETCH_TIMEOUT_MS, fetchWithAuth } from "@/utils/appAuth";
 import {
   activeReplacementCount,
   type BinDiffRow,
   type ParsedRow,
   preservedBinCount,
+  type SelectiveUpdateField,
   serializeToCsv,
   toggleSkipAll,
   toggleSkipRow,
@@ -67,6 +73,7 @@ import {
   runSaveAll,
 } from "@/utils/expandDescHandlers";
 import { serializeInventoryToCsv } from "@/utils/exportCsv";
+import { fetchInventoryForExport } from "@/utils/fetchInventoryForExport";
 import {
   clearImportDraft,
   loadImportDraft,
@@ -83,8 +90,11 @@ import {
   OQ_ALIASES,
   parseBinCell,
   parseOds,
+  PRIMARY_BIN_ALIASES,
+  SECONDARY_BIN_ALIASES,
   VENDOR_ALIASES,
 } from "@/utils/importSpreadsheet";
+import { searchRefreshEvent } from "@/utils/searchResetEvent";
 import { reportStorageError } from "@/utils/storageErrorReporter";
 import { useTrackScreen } from "@/utils/useTrackScreen";
 
@@ -139,6 +149,20 @@ function getRestartNotice(state: RestartState): { title: string; message: string
     default:
       return null;
   }
+}
+
+function getApiFailure(error: unknown, fallback: string): { status?: number; message: string } {
+  if (!error || typeof error !== "object") return { message: fallback };
+  const value = error as { status?: unknown; data?: unknown; message?: unknown };
+  const body = value.data && typeof value.data === "object"
+    ? value.data as { error?: unknown }
+    : null;
+  return {
+    ...(typeof value.status === "number" ? { status: value.status } : {}),
+    message: typeof body?.error === "string"
+      ? body.error
+      : typeof value.message === "string" ? value.message : fallback,
+  };
 }
 type AiStatusPayload = {
   provider: "poe" | "openai";
@@ -272,7 +296,13 @@ type BinDiffSummary = {
   willBarcodeConflicts: number;
 };
 
-type ImportMode = "full" | "opoq";
+type ImportMode = "full" | "selective";
+const SELECTIVE_UPDATE_OPTIONS: Array<{ value: SelectiveUpdateField; label: string }> = [
+  { value: "opoq", label: "OP/OQ" },
+  { value: "binLocations", label: "Bin Locations" },
+  { value: "description", label: "Description" },
+  { value: "barcodes", label: "Barcodes" },
+];
 type ImportFileType = "csv" | "xlsx" | "ods";
 type SelectedImportFile = {
   name: string;
@@ -280,24 +310,6 @@ type SelectedImportFile = {
   rowCount: number;
   status: "parsing" | "ready" | "failed";
 };
-type OpoqUnknownRow = ParsedRow & {
-  hasBin: boolean;
-  orderPurchase: number;
-  orderQuantity: number;
-};
-type OpoqPreview = {
-  known: number;
-  unknownWithBins: number;
-  unknownWithoutBins: number;
-  unknownRows: Array<OpoqUnknownRow>;
-};
-type OpoqResult = {
-  knownUpdated: number;
-  unknownAdded: number;
-  unknownSkipped: number;
-  failures: number;
-};
-
 type EnrichProgress = {
   progress: number;
   total: number;
@@ -309,6 +321,7 @@ type EnrichProgress = {
 };
 
 type BulkJobStatus = {
+  status: "idle" | "running" | "stopping" | "completed" | "cancelled" | "failed";
   running: boolean;
   stopRequested: boolean;
   force: boolean;
@@ -321,6 +334,23 @@ type BulkJobStatus = {
   model: string | null;
 };
 
+type DescriptionExpansionJobStatus = {
+  status: "idle" | "running" | "stopping" | "completed" | "cancelled" | "failed";
+  running: boolean;
+  stopRequested: boolean;
+  cursor: number;
+  model: string | null;
+  startedAt: string | null;
+  finishedAt: string | null;
+  total: number | null;
+  processed: number;
+  saved: number;
+  discarded: number;
+  errors: number;
+  remaining: number | null;
+  lastError: string | null;
+};
+
 type MeasureJobStatus = {
   running: boolean;
   startedAt: string | null;
@@ -331,6 +361,26 @@ type MeasureJobStatus = {
   lastError: string | null;
 };
 
+type ManualInventoryBackupStatus = {
+  status: "running" | "completed" | "failed";
+  persistence: "saved" | "unavailable";
+  startedAt: string;
+  finishedAt: string | null;
+  rowCount: number | null;
+  snapshotId: string | null;
+  error: string | null;
+  warning: string | null;
+};
+
+type ManualInventoryBackupHistoryEntry = {
+  id: number;
+  adminClerkUserId: string;
+  snapshotId: string;
+  rowCount: number | null;
+  outcome: "completed" | "failed";
+  createdAt: string;
+};
+
 type EnrichSummary = {
   total: number;
   enriched: number;
@@ -339,6 +389,7 @@ type EnrichSummary = {
 
 const EnrichSummarySchema = z.object({ total: z.number(), enriched: z.number(), unenriched: z.number() });
 const BulkJobStatusSchema = z.object({
+  status: z.enum(["idle", "running", "stopping", "completed", "cancelled", "failed"]).default("idle"),
   running: z.boolean(),
   stopRequested: z.boolean(),
   force: z.boolean(),
@@ -358,6 +409,27 @@ const MeasureJobStatusSchema = z.object({
   total: z.number().nullable(),
   finishedAt: z.string().nullable(),
   lastError: z.string().nullable(),
+});
+const ManualInventoryBackupStatusSchema = z.object({
+  status: z.enum(["running", "completed", "failed"]),
+  persistence: z.enum(["saved", "unavailable"]),
+  startedAt: z.string().min(1),
+  finishedAt: z.string().nullable(),
+  rowCount: z.number().int().nonnegative().nullable(),
+  snapshotId: z.string().nullable(),
+  error: z.string().nullable(),
+  warning: z.string().nullable(),
+});
+const ManualInventoryBackupHistoryPageSchema = z.object({
+  rows: z.array(z.object({
+    id: z.number().int().positive(),
+    adminClerkUserId: z.string().min(1),
+    snapshotId: z.string().min(1),
+    rowCount: z.number().int().nonnegative().nullable(),
+    outcome: z.enum(["completed", "failed"]),
+    createdAt: z.string().min(1),
+  })),
+  nextCursor: z.number().int().positive().nullable(),
 });
 const SseExpandDescDataSchema = z.object({
   status: z.string().optional(),
@@ -387,21 +459,30 @@ const BinDiffSummarySchema = z.object({
   willBarcodeConflicts: z.number(),
 });
 const BulkJobWrapperSchema = z.object({ job: BulkJobStatusSchema });
+const DescriptionExpansionJobStatusSchema = z.object({
+  status: z.enum(["idle", "running", "stopping", "completed", "cancelled", "failed"]),
+  running: z.boolean(),
+  stopRequested: z.boolean(),
+  cursor: z.number(),
+  model: z.string().nullable(),
+  startedAt: z.string().nullable(),
+  finishedAt: z.string().nullable(),
+  total: z.number().nullable(),
+  processed: z.number(),
+  saved: z.number(),
+  discarded: z.number(),
+  errors: z.number(),
+  remaining: z.number().nullable(),
+  lastError: z.string().nullable(),
+});
+const DescriptionExpansionJobWrapperSchema = z.object({ job: DescriptionExpansionJobStatusSchema });
 const MeasureJobWrapperSchema = z.object({ job: MeasureJobStatusSchema });
 const ApiErrorSchema = z.object({ error: z.string().optional(), code: z.string().optional() });
-const UploadResultSchema = z.object({ inserted: z.number(), updated: z.number(), total: z.number() });
-const OpoqPreviewSchema = z.object({
-  known: z.number(),
-  unknownWithBins: z.number(),
-  unknownWithoutBins: z.number(),
-  rows: z.array(z.object({
-    vendor: z.string(),
-    catalog: z.string(),
-    known: z.boolean(),
-    hasBins: z.boolean(),
-    orderPurchase: z.number(),
-    orderQuantity: z.number(),
-  })),
+const UploadResultSchema = z.object({
+  inserted: z.number(),
+  updated: z.number(),
+  total: z.number(),
+  unknownSkipped: z.number().optional(),
 });
 const QueryResultSchema = z.object({
   columns: z.array(z.string().min(1)),
@@ -421,14 +502,104 @@ const QueryErrorResponseSchema = z.object({ error: z.string().min(1) });
 function parseCSV(rawText: string): Array<ParsedRow> {
   // Strip UTF-8 BOM (\uFEFF) if present so Excel-exported files parse correctly.
   const text = rawText.startsWith("\uFEFF") ? rawText.slice(1) : rawText;
-  const lines = text.split(/\r?\n/).filter(l => l.trim());
-  if (lines.length < 2) return [];
+  const records: Array<Array<string>> = [];
+  let fields: Array<string> = [];
+  let current = "";
+  let inQuotes = false;
+  let afterQuote = false;
+  let recordHasInput = false;
+  let lineNumber = 1;
+  let quoteStartLine = 1;
 
-  const headers = lines[0]!.split(",").map(h => h.trim().toLowerCase().replace(/['"]/g, ""));
+  const pushField = () => {
+    fields.push(current.trim());
+    current = "";
+    afterQuote = false;
+  };
+  const pushRecord = () => {
+    pushField();
+    if (recordHasInput || fields.length > 1) records.push(fields);
+    fields = [];
+    recordHasInput = false;
+  };
+  const advanceLineBreak = (index: number, appendToField: boolean): number => {
+    const isCrLf = text[index] === "\r" && text[index + 1] === "\n";
+    if (appendToField) current += isCrLf ? "\r\n" : text[index]!;
+    lineNumber++;
+    return isCrLf ? index + 1 : index;
+  };
+
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]!;
+    if (inQuotes) {
+      if (ch === '"') {
+        if (text[i + 1] === '"') {
+          current += '"';
+          i++;
+        } else {
+          inQuotes = false;
+          afterQuote = true;
+        }
+      } else if (ch === "\r" || ch === "\n") {
+        i = advanceLineBreak(i, true);
+      } else {
+        current += ch;
+      }
+      continue;
+    }
+
+    if (afterQuote) {
+      if (ch === ",") {
+        pushField();
+        recordHasInput = true;
+      } else if (ch === "\r" || ch === "\n") {
+        pushRecord();
+        i = advanceLineBreak(i, false);
+      } else if (ch !== " " && ch !== "\t") {
+        throw new Error(
+          `Malformed CSV on line ${lineNumber}: unexpected text after a closing quote. Put a comma or line break after the closing quote.`,
+        );
+      }
+      continue;
+    }
+
+    if (ch === ",") {
+      pushField();
+      recordHasInput = true;
+    } else if (ch === "\r" || ch === "\n") {
+      pushRecord();
+      i = advanceLineBreak(i, false);
+    } else if (ch === '"') {
+      if (current.trim().length > 0) {
+        throw new Error(
+          `Malformed CSV on line ${lineNumber}: unexpected quote inside an unquoted field. Wrap the whole field in double quotes and write embedded quotes as "".`,
+        );
+      }
+      current = "";
+      inQuotes = true;
+      recordHasInput = true;
+      quoteStartLine = lineNumber;
+    } else {
+      current += ch;
+      if (!/\s/.test(ch)) recordHasInput = true;
+    }
+  }
+
+  if (inQuotes) {
+    throw new Error(
+      `Malformed CSV: quoted field opened on line ${quoteStartLine} is not closed. Add a closing double quote.`,
+    );
+  }
+  if (recordHasInput || fields.length > 0 || current.length > 0) pushRecord();
+  if (records.length < 2) return [];
+
+  const headers = records[0]!.map(h => h.trim().toLowerCase().replace(/['"]/g, ""));
   const vendorCol = findSpreadsheetColumn(headers, VENDOR_ALIASES);
   const catalogCol = findSpreadsheetColumn(headers, CATALOG_ALIASES);
   const descCol = findSpreadsheetColumn(headers, DESC_ALIASES);
   const binCol = findSpreadsheetColumn(headers, BIN_ALIASES);
+  const primaryBinCol = findSpreadsheetColumn(headers, PRIMARY_BIN_ALIASES);
+  const secondaryBinCol = findSpreadsheetColumn(headers, SECONDARY_BIN_ALIASES);
   const barcodeCol = findSpreadsheetColumn(headers, BARCODE_ALIASES);
   const opCol = findSpreadsheetColumn(headers, OP_ALIASES);
   const oqCol = findSpreadsheetColumn(headers, OQ_ALIASES);
@@ -442,42 +613,35 @@ function parseCSV(rawText: string): Array<ParsedRow> {
   };
 
   const rows: Array<ParsedRow> = [];
-  for (let i = 1; i < lines.length; i++) {
-    const cells = splitCSVLine(lines[i]!);
+  for (let i = 1; i < records.length; i++) {
+    const cells = records[i]!;
     const vendor = vendorCol >= 0 ? cells[vendorCol]?.trim() ?? "" : "";
     const catalog = catalogCol >= 0 ? cells[catalogCol]?.trim() ?? "" : "";
     if (!vendor && !catalog) continue;
+    const primaryBin = primaryBinCol >= 0 ? cells[primaryBinCol]?.trim() ?? "" : "";
+    const secondaryBin = secondaryBinCol >= 0 ? cells[secondaryBinCol]?.trim() ?? "" : "";
+    const opValue = opCol >= 0 ? cells[opCol]?.trim() ?? "" : "";
+    const oqValue = oqCol >= 0 ? cells[oqCol]?.trim() ?? "" : "";
     rows.push({
       vendor: vendor || "UNKNOWN",
       catalog: catalog || "UNKNOWN",
       description: descCol >= 0 ? cells[descCol]?.trim() ?? "" : "",
-      binLocations: binCol >= 0 ? parseBinCell(cells[binCol] ?? "") : [],
+      binLocations: [...new Set([
+        ...(binCol >= 0 ? parseBinCell(cells[binCol] ?? "") : []),
+        ...parseBinCell(primaryBin),
+        ...parseBinCell(secondaryBin),
+      ])],
       barcodes: barcodeCol >= 0 ? (cells[barcodeCol] ?? "").trim().split(/[,;|]/).map(b => b.trim()).filter(b => b.length > 0) : [],
-      ...(opCol >= 0 ? { op: parseInteger(cells[opCol] ?? "", "OP", i + 1), opProvided: true } : {}),
-      ...(oqCol >= 0 ? { oq: parseInteger(cells[oqCol] ?? "", "OQ", i + 1), oqProvided: true } : {}),
+      descriptionProvided: descCol >= 0,
+      binLocationsProvided: binCol >= 0 || primaryBinCol >= 0 || secondaryBinCol >= 0,
+      primaryBinProvided: primaryBinCol >= 0,
+      secondaryBinProvided: secondaryBinCol >= 0,
+      barcodesProvided: barcodeCol >= 0,
+      ...(opCol >= 0 ? { op: parseInteger(opValue, "OP", i + 1), opProvided: true, opValueProvided: Boolean(opValue) } : {}),
+      ...(oqCol >= 0 ? { oq: parseInteger(oqValue, "OQ", i + 1), oqProvided: true, oqValueProvided: Boolean(oqValue) } : {}),
     });
   }
   return rows;
-}
-
-function splitCSVLine(line: string): Array<string> {
-  const cells: Array<string> = [];
-  let current = "";
-  let inQuotes = false;
-  for (let i = 0; i < line.length; i++) {
-    const ch = line[i];
-    if (ch === '"') {
-      if (inQuotes && line[i + 1] === '"') { current += '"'; i++; }
-      else inQuotes = !inQuotes;
-    } else if (ch === "," && !inQuotes) {
-      cells.push(current);
-      current = "";
-    } else {
-      current += ch;
-    }
-  }
-  cells.push(current);
-  return cells.map(c => c.replace(/^"|"$/g, ""));
 }
 
 // ── Parse .xlsx/.xlsm via read-excel-file ─────────────────────────────────
@@ -508,7 +672,7 @@ async function parseXlsx(uri: string): Promise<Array<ParsedRow>> {
   return normalizeSpreadsheetRows(bestRows);
 }
 
-function normalizeOpoqIdentity(value: string): string {
+function normalizeImportIdentity(value: string): string {
   return value.normalize("NFKC").trim().toLowerCase();
 }
 
@@ -517,9 +681,9 @@ function getImportFileType(name: string): ImportFileType {
   return ext === "ods" ? "ods" : ext === "xlsx" || ext === "xlsm" ? "xlsx" : "csv";
 }
 
-function mergeOpoqRowsInto(merged: Map<string, ParsedRow>, rows: Array<ParsedRow>): void {
+function mergeRowsInto(merged: Map<string, ParsedRow>, rows: Array<ParsedRow>): void {
   for (const row of rows) {
-    const key = `${normalizeOpoqIdentity(row.vendor)}\u0000${normalizeOpoqIdentity(row.catalog)}`;
+    const key = `${normalizeImportIdentity(row.vendor)}\u0000${normalizeImportIdentity(row.catalog)}`;
     merged.set(key, row);
   }
 }
@@ -624,8 +788,8 @@ const gateStyles = StyleSheet.create({
 // Defined outside UploadScreen (which has "use no memo") so React.memo works.
 // Typing in the text box only re-renders this card; the parent screen is
 // not re-rendered on each keystroke, preventing ScrollView scroll-to-top
-// and TextInput focus loss.  The parent's editedText is synced on blur so
-// that "Save All" sees the latest text.
+// and TextInput focus loss. Keep edits in the parent as they are typed so a
+// workflow switch cannot lose the focused field before its blur event.
 const ExpandDescResultCard = React.memo(function ExpandDescResultCard({
   result,
   onSave,
@@ -692,7 +856,10 @@ const ExpandDescResultCard = React.memo(function ExpandDescResultCard({
       ) : (
         <TextInput
           value={localText}
-          onChangeText={setLocalText}
+          onChangeText={text => {
+            setLocalText(text);
+            onTextBlur(result.id, text);
+          }}
           onBlur={() => onTextBlur(result.id, localText)}
           multiline
           numberOfLines={2}
@@ -781,6 +948,7 @@ const ExpandDescResultCard = React.memo(function ExpandDescResultCard({
 // ── Main screen ───────────────────────────────────────────────────────────
 export default function UploadScreen() {
   "use no memo";
+  const isMountedRef = useRef(true);
   useTrackScreen("Upload");
   const { width: screenWidth, height: screenHeight } = useWindowDimensions();
   const isLandscape = screenWidth > screenHeight;
@@ -790,8 +958,12 @@ export default function UploadScreen() {
   const isNarrow = screenWidth <= 320;
   const colors = useColors();
   const router = useRouter();
+  const navigation = useNavigation();
+  const { adminAction } = useLocalSearchParams<{ adminAction?: string }>();
   const { userId: currentClerkUserId } = useAuth();
   const { isAdmin, logoutAdmin, adminToken, showToast } = useApp();
+  const adminTokenRef = useRef(adminToken);
+  useEffect(() => { adminTokenRef.current = adminToken; }, [adminToken]);
   const {
     status: apiStatus,
     checking: apiChecking,
@@ -804,7 +976,8 @@ export default function UploadScreen() {
     bots: apiBots,
     probeSingleBot,
   } = useApiHealth();
-  const apiCheckAnim = useRef(new Animated.Value(1)).current;
+  const [apiCheckAnim] = useState(() => new Animated.Value(1));
+  const [manualBackupPressAnim] = useState(() => new Animated.Value(1));
   const [activeBadge, setActiveBadge] = useState<string | null>(null);
   const probingBotsRef = useRef<Set<string>>(new Set());
   const [probingBots, setProbingBots] = useState<Set<string>>(new Set());
@@ -860,17 +1033,14 @@ export default function UploadScreen() {
     aiProviderControllerRef.current = null;
   }, []);
 
-  const fetchAiStatus = useCallback(async () => {
+  const loadAiStatus = useCallback(async () => {
     if (!adminToken || !API_BASE) return;
     cancelAiStatusRequests();
     const generation = aiStatusGenerationRef.current + 1;
     aiStatusGenerationRef.current = generation;
     const controller = new AbortController();
     aiStatusFetchControllerRef.current = controller;
-    setAiStatusLoading(true);
-    setAiStatusError(null);
-    setAiControlAnnouncement("Loading AI status.");
-    try {
+    await Promise.resolve().then(async () => {
       const res = await fetch(`${API_BASE}/admin/ai-status`, {
         headers: { Authorization: `Bearer ${adminToken}` },
         signal: controller.signal,
@@ -899,7 +1069,7 @@ export default function UploadScreen() {
       setAiControlAnnouncement(
         `AI status loaded. Configured registry version ${data.registry.version} is active.`,
       );
-    } catch (err) {
+    }).catch((err: unknown) => {
       if (
         isMountedRef.current &&
         generation === aiStatusGenerationRef.current &&
@@ -909,7 +1079,7 @@ export default function UploadScreen() {
         setAiStatusError(message);
         setAiControlAnnouncement(`AI status request rejected: ${message}`);
       }
-    } finally {
+    }).finally(() => {
       if (aiStatusFetchControllerRef.current === controller) {
         aiStatusFetchControllerRef.current = null;
       }
@@ -920,7 +1090,7 @@ export default function UploadScreen() {
       ) {
         setAiStatusLoading(false);
       }
-    }
+    });
   }, [adminToken, cancelAiStatusRequests]);
 
   const saveAiProvider = useCallback(async (provider: AiStatusPayload["provider"]) => {
@@ -1202,25 +1372,26 @@ export default function UploadScreen() {
     }
   }, [adminToken, aiRoutesSaving, cancelAiRoutes]);
 
+  const [aiScopeToken, setAiScopeToken] = useState<string | null>(null);
+  if (aiScopeToken !== adminToken) {
+    setAiScopeToken(adminToken);
+    setAiRoutesSaving(false);
+    setAiProviderSaving(false);
+    setAiProviderSaveState(null);
+    setAiProviderError(null);
+    setAiStatus(null);
+    setAiStatusBots({});
+    setAiStatusLoading(Boolean(adminToken));
+    setAiStatusProbing(false);
+    setAiStatusError(null);
+    setAiControlAnnouncement(adminToken ? "Loading AI status." : "");
+  }
   useEffect(() => {
     cancelAiStatusRequests();
     cancelAiRoutes();
     cancelAiProviderSave();
-    if (isMountedRef.current) {
-      setAiRoutesSaving(false);
-      setAiProviderSaving(false);
-      setAiProviderSaveState(null);
-      setAiProviderError(null);
-      if (adminToken) {
-        setAiStatus(null);
-        setAiStatusBots({});
-      }
-    }
     if (adminToken) {
-      void fetchAiStatus();
-    } else if (isMountedRef.current) {
-      setAiStatusLoading(false);
-      setAiStatusProbing(false);
+      void loadAiStatus();
     }
     return () => {
       cancelAiStatusRequests();
@@ -1232,7 +1403,7 @@ export default function UploadScreen() {
     cancelAiProviderSave,
     cancelAiRoutes,
     cancelAiStatusRequests,
-    fetchAiStatus,
+    loadAiStatus,
   ]);
 
   const handleRestartPress = useCallback(() => {
@@ -1263,22 +1434,40 @@ export default function UploadScreen() {
     await checkStatus();
   }, [apiCheckAnim, apiChecking, apiRestarting, checkStatus]);
 
-  const lidarSupported = isLiDARSupported();
   const [parsedRows, setParsedRows] = useState<Array<ParsedRow>>([]);
   const [rawCsv, setRawCsv] = useState<string | null>(null);
   const [fileName, setFileName] = useState<string | null>(null);
   const [fileType, setFileType] = useState<ImportFileType | null>(null);
   const [selectedImportFiles, setSelectedImportFiles] = useState<Array<SelectedImportFile>>([]);
   const [importMode, setImportMode] = useState<ImportMode>("full");
+  const [selectedUpdateFields, setSelectedUpdateFields] = useState<Array<SelectiveUpdateField>>(["opoq"]);
+  const [updateFieldMenuOpen, setUpdateFieldMenuOpen] = useState(false);
   const [enrichProgress, setEnrichProgress] = useState<EnrichProgress | null>(null);
   const [activeSection, setActiveSectionState] = useState<AdminSection | null>(null);
+  const [workflowTabs, setWorkflowTabs] = useState<Record<"enrichment" | "warehouse" | "people", AdminWorkflow>>({
+    enrichment: "enrichment", warehouse: "inventory", people: "people",
+  });
+  const enrichmentVisible = activeSection === "enrichment" && workflowTabs.enrichment === "enrichment";
+  const setupVisible = activeSection === "enrichment" && workflowTabs.enrichment === "setup";
+  const inventoryVisible = activeSection === "warehouse" && workflowTabs.warehouse === "inventory";
+  const scanningVisible = activeSection === "warehouse" && workflowTabs.warehouse === "scanning";
+  const operationsVisible = activeSection === "people" && workflowTabs.people === "operations";
+  const stackAdminHeader = activeSection !== null && screenWidth <= 600;
   const [activeSectionStorageReady, setActiveSectionStorageReady] = useState(false);
   const [activeSectionStorageError, setActiveSectionStorageError] = useState<"read" | "write" | null>(null);
   const [addpartScrollY, setAddpartScrollY] = useState(0);
+  const warehouseListRef = useRef<FlatList<InventoryItem> | null>(null);
+  const manualAddFormOffsetRef = useRef<number | null>(null);
+  const manualAddFocusPendingRef = useRef(false);
   const [measureVisible, setMeasureVisible] = useState(false);
   const [measuredDims, setMeasuredDims] = useState<PartDimensions | null>(null);
   const [pasteText, setPasteText] = useState("");
-  const [uploadSuccess, setUploadSuccess] = useState<{ inserted: number; updated: number; total: number } | null>(null);
+  const [uploadSuccess, setUploadSuccess] = useState<{
+    inserted: number;
+    updated: number;
+    total: number;
+    unknownSkipped?: number;
+  } | null>(null);
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [uploadPending, setUploadPending] = useState(false);
   const [inventoryPage, setInventoryPage] = useState(1);
@@ -1289,6 +1478,10 @@ export default function UploadScreen() {
 
   // Bulk enrichment state
   const [bulkJobStatus, setBulkJobStatus] = useState<BulkJobStatus | null>(null);
+  const [descriptionExpansionJobStatus, setDescriptionExpansionJobStatus] = useState<DescriptionExpansionJobStatus | null>(null);
+  const [descriptionExpansionError, setDescriptionExpansionError] = useState<string | null>(null);
+  const [descriptionExpansionPending, setDescriptionExpansionPending] = useState(false);
+  const [descriptionExpansionStopPending, setDescriptionExpansionStopPending] = useState(false);
   const [enrichSummary, setEnrichSummary] = useState<EnrichSummary | null>(null);
   const [bulkEnrichError, setBulkEnrichError] = useState<string | null>(null);
   const [bulkEnrichPending, setBulkEnrichPending] = useState(false);
@@ -1330,6 +1523,16 @@ export default function UploadScreen() {
     users: true,
     requests: true,
   });
+  const [manualBackupStatus, setManualBackupStatus] = useState<ManualInventoryBackupStatus | null>(null);
+  const [manualBackupPending, setManualBackupPending] = useState(false);
+  const [manualBackupConfirmVisible, setManualBackupConfirmVisible] = useState(false);
+  const [manualBackupError, setManualBackupError] = useState<string | null>(null);
+  const [manualBackupAnnouncement, setManualBackupAnnouncement] = useState<string | null>(null);
+  const [manualBackupHistory, setManualBackupHistory] = useState<Array<ManualInventoryBackupHistoryEntry>>([]);
+  const [manualBackupHistoryLoading, setManualBackupHistoryLoading] = useState(false);
+  const [manualBackupHistoryLoadingMore, setManualBackupHistoryLoadingMore] = useState(false);
+  const [manualBackupHistoryError, setManualBackupHistoryError] = useState<string | null>(null);
+  const [manualBackupHistoryNextCursor, setManualBackupHistoryNextCursor] = useState<number | null>(null);
 
   // Bin diff / replace-warning state
   const [exportPending, setExportPending] = useState(false);
@@ -1343,6 +1546,23 @@ export default function UploadScreen() {
     mimeType?: string;
   } | null>(null);
   const [floorPlanUploading, setFloorPlanUploading] = useState(false);
+  const floorPlanAbortRef = useRef<AbortController | null>(null);
+  const floorPlanVersionRef = useRef(0);
+  const floorPlanExpiredTokenRef = useRef<string | null>(null);
+  const [floorPlanScope, setFloorPlanScope] = useState({ adminToken, isAdmin });
+  if (floorPlanScope.adminToken !== adminToken || floorPlanScope.isAdmin !== isAdmin) {
+    setFloorPlanScope({ adminToken, isAdmin });
+    setFloorPlanUploading(false);
+  }
+  useEffect(() => {
+    const version = floorPlanVersionRef;
+    floorPlanVersionRef.current++;
+    floorPlanAbortRef.current?.abort();
+    return () => {
+      version.current++;
+      floorPlanAbortRef.current?.abort();
+    };
+  }, [adminToken, isAdmin]);
   const [floorPlanResult, setFloorPlanResult] = useState<{ success: boolean; message: string } | null>(null);
 
   const [binDiff, setBinDiff] = useState<BinDiffSummary | null>(null);
@@ -1352,11 +1572,7 @@ export default function UploadScreen() {
   const [skipBinRows, setSkipBinRows] = useState<Set<number>>(new Set());
   const [replaceListOpen, setReplaceListOpen] = useState(false);
   const [replaceListSearch, setReplaceListSearch] = useState("");
-  const [opoqPreview, setOpoqPreview] = useState<OpoqPreview | null>(null);
-  const [opoqPreviewPending, setOpoqPreviewPending] = useState(false);
-  const [opoqPreviewFailed, setOpoqPreviewFailed] = useState(false);
   const [selectedUnknownRows, setSelectedUnknownRows] = useState<Set<number>>(new Set());
-  const [opoqResult, setOpoqResult] = useState<OpoqResult | null>(null);
   const [importDraftReadyUserId, setImportDraftReadyUserId] = useState<string | null>(null);
   const [restoredImportNeedsReview, setRestoredImportNeedsReview] = useState(false);
   const importDraftLoadGenerationRef = useRef(0);
@@ -1364,12 +1580,36 @@ export default function UploadScreen() {
   const restoredUnknownRowsRef = useRef<Set<number> | null>(null);
 
   const inventoryQuery = useListInventory({ page: inventoryPage, limit: 50 });
-  const isMountedRef = useRef(true);
   const screenGenerationRef = useRef(0);
   const fileSelectionGenerationRef = useRef(0);
   const pasteDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const activeSectionSelectionRef = useRef(false);
   const activeSectionPersistenceGenerationRef = useRef(0);
+  const manualBackupSectionRef = useRef(activeSection);
+  React.useLayoutEffect(() => { manualBackupSectionRef.current = activeSection; }, [activeSection]);
+  const manualBackupFocusedRef = useRef(true);
+  const manualBackupConfirmRef = useRef(false);
+  const manualBackupPendingRef = useRef(false);
+
+  const dismissManualBackupConfirm = useCallback(() => {
+    manualBackupConfirmRef.current = false;
+    setManualBackupConfirmVisible(false);
+  }, []);
+  const [confirmScope, setConfirmScope] = useState({ isAdmin, activeSection });
+  if (confirmScope.isAdmin !== isAdmin || confirmScope.activeSection !== activeSection) {
+    setConfirmScope({ isAdmin, activeSection });
+    if (!isAdmin || activeSection !== "people") setManualBackupConfirmVisible(false);
+  }
+  useEffect(() => {
+    if (!isAdmin || activeSection !== "people") manualBackupConfirmRef.current = false;
+  }, [activeSection, isAdmin]);
+  useFocusEffect(useCallback(() => {
+    manualBackupFocusedRef.current = true;
+    return () => {
+      manualBackupFocusedRef.current = false;
+      dismissManualBackupConfirm();
+    };
+  }, [dismissManualBackupConfirm]));
 
   // Build admin auth headers for protected API calls
   const adminHeaders = useMemo<Record<string, string>>(
@@ -1378,8 +1618,9 @@ export default function UploadScreen() {
   );
   const importHeaders = adminHeaders;
 
-  useEffect(() => {
-    const generation = ++importDraftLoadGenerationRef.current;
+  const [draftScopeUser, setDraftScopeUser] = useState<string | null | undefined>(undefined);
+  if (draftScopeUser !== currentClerkUserId) {
+    setDraftScopeUser(currentClerkUserId);
     setImportDraftReadyUserId(null);
     setParsedRows([]);
     setRawCsv(null);
@@ -1387,12 +1628,18 @@ export default function UploadScreen() {
     setFileType(null);
     setSelectedImportFiles([]);
     setPasteText("");
+    setImportMode("full");
+    setSelectedUpdateFields(["opoq"]);
+    setUpdateFieldMenuOpen(false);
     setSkipBinRows(new Set());
     setSelectedUnknownRows(new Set());
     setBinDiff(null);
-    setOpoqPreview(null);
+    setUpdateFieldMenuOpen(false);
     setReplaceConfirmed(false);
     setRestoredImportNeedsReview(false);
+  }
+  useEffect(() => {
+    const generation = ++importDraftLoadGenerationRef.current;
     restoredSkipBinRowsRef.current = null;
     restoredUnknownRowsRef.current = null;
     if (!currentClerkUserId) {
@@ -1406,12 +1653,12 @@ export default function UploadScreen() {
         setFileName(draft.fileName);
         setFileType(draft.fileType);
         setImportMode(draft.importMode);
+        setSelectedUpdateFields(draft.selectedUpdateFields);
         setSkipBinRows(new Set(draft.skipBinRows));
         setSelectedUnknownRows(new Set(draft.selectedUnknownRows));
         restoredSkipBinRowsRef.current = new Set(draft.skipBinRows);
         restoredUnknownRowsRef.current = new Set(draft.selectedUnknownRows);
         setBinDiff(null);
-        setOpoqPreview(null);
         setReplaceConfirmed(false);
         setRestoredImportNeedsReview(true);
         setActiveSectionState("import");
@@ -1436,6 +1683,7 @@ export default function UploadScreen() {
         fileName,
         fileType,
         importMode,
+        selectedUpdateFields,
         skipBinRows: [...skipBinRows],
         selectedUnknownRows: [...selectedUnknownRows],
       })
@@ -1447,6 +1695,7 @@ export default function UploadScreen() {
     fileType,
     importDraftReadyUserId,
     importMode,
+    selectedUpdateFields,
     parsedRows,
     rawCsv,
     selectedUnknownRows,
@@ -1455,8 +1704,19 @@ export default function UploadScreen() {
 
   const selectActiveSection = useCallback((section: AdminSection | null) => {
     activeSectionSelectionRef.current = true;
+    manualBackupSectionRef.current = section;
+    if (section !== "people") dismissManualBackupConfirm();
     setActiveSectionState(section);
-  }, []);
+  }, [dismissManualBackupConfirm]);
+
+  useEffect(() => {
+    const tabNavigation = navigation as unknown as {
+      addListener: (event: "tabPress", listener: () => void) => () => void;
+    };
+    return tabNavigation.addListener("tabPress", () => {
+      if (activeSection !== null) selectActiveSection(null);
+    });
+  }, [activeSection, navigation, selectActiveSection]);
 
   // Keep the section setter name stable for existing admin navigation contracts,
   // while routing every user selection through the persistence guard.
@@ -1466,8 +1726,7 @@ export default function UploadScreen() {
 
   const ACTIVE_SECTION_KEY = "admin_activeSection";
   const restoreActiveSection = useCallback(async () => {
-    try {
-      const val = await AsyncStorage.getItem(ACTIVE_SECTION_KEY);
+    await Promise.resolve().then(() => AsyncStorage.getItem(ACTIVE_SECTION_KEY)).then((val) => {
       if (!isMountedRef.current) return;
       if (
         !activeSectionSelectionRef.current &&
@@ -1475,19 +1734,19 @@ export default function UploadScreen() {
       ) {
         setActiveSectionState(val);
       }
-    } catch (err) {
+    }).catch((err: unknown) => {
       if (isMountedRef.current) {
         reportStorageError("AsyncStorage read failed (ACTIVE_SECTION_KEY)", err);
         setActiveSectionStorageError("read");
       }
-    } finally {
+    }).finally(() => {
       if (isMountedRef.current) setActiveSectionStorageReady(true);
-    }
+    });
   }, []);
 
   const persistActiveSection = useCallback(async (section: AdminSection | null) => {
     const generation = ++activeSectionPersistenceGenerationRef.current;
-    try {
+    await Promise.resolve().then(async () => {
       if (section === null) {
         await AsyncStorage.removeItem(ACTIVE_SECTION_KEY);
       } else {
@@ -1496,7 +1755,7 @@ export default function UploadScreen() {
       if (isMountedRef.current && generation === activeSectionPersistenceGenerationRef.current) {
         setActiveSectionStorageError(null);
       }
-    } catch (err) {
+    }).catch((err: unknown) => {
       if (isMountedRef.current && generation === activeSectionPersistenceGenerationRef.current) {
         reportStorageError(
           `AsyncStorage ${section === null ? "remove" : "write"} failed (ACTIVE_SECTION_KEY)`,
@@ -1504,12 +1763,47 @@ export default function UploadScreen() {
         );
         setActiveSectionStorageError("write");
       }
-    }
+    });
   }, []);
 
   useEffect(() => {
     void restoreActiveSection();
   }, [restoreActiveSection]);
+
+  const [actionScope, setActionScope] = useState({ adminAction: undefined as typeof adminAction, isAdmin: false });
+  if (actionScope.adminAction !== adminAction || actionScope.isAdmin !== isAdmin) {
+    setActionScope({ adminAction, isAdmin });
+    if (adminAction === "add-part" && isAdmin) {
+      setActiveSectionState("warehouse");
+      setWorkflowTabs(tabs => ({ ...tabs, warehouse: "inventory" }));
+      setManualBackupConfirmVisible(false);
+    }
+  }
+  useEffect(() => {
+    if (adminAction !== "add-part" || !isAdmin) return;
+    manualAddFocusPendingRef.current = true;
+    activeSectionSelectionRef.current = true;
+    manualBackupSectionRef.current = "warehouse";
+    manualBackupConfirmRef.current = false;
+    router.setParams({ adminAction: undefined });
+  }, [adminAction, isAdmin, router, selectActiveSection]);
+
+  useEffect(() => {
+    if (activeSection !== "warehouse") {
+      manualAddFormOffsetRef.current = null;
+    }
+  }, [activeSection]);
+
+  useEffect(() => {
+    if (activeSection !== "warehouse" || !manualAddFocusPendingRef.current) return;
+    const offset = manualAddFormOffsetRef.current;
+    if (offset === null) return;
+
+    manualAddFocusPendingRef.current = false;
+    requestAnimationFrame(() => {
+      warehouseListRef.current?.scrollToOffset({ offset, animated: true });
+    });
+  }, [activeSection, adminAction]);
 
   useEffect(() => {
     if (!activeSectionStorageReady) return;
@@ -1526,19 +1820,17 @@ export default function UploadScreen() {
     }
   }, [activeSection, activeSectionStorageError, persistActiveSection, restoreActiveSection]);
 
-  // Keep a ref so interval callbacks always see the current token
-  const adminTokenRef = useRef(adminToken);
-  useEffect(() => { adminTokenRef.current = adminToken; }, [adminToken]);
 
-  useEffect(() => {
-    const pageItems = inventoryQuery.data?.items;
-    if (!pageItems) return;
-    setInventoryItems(previous => {
+  const pageItems = inventoryQuery.data?.items;
+  const [previousInventoryPage, setPreviousInventoryPage] = useState({ page: inventoryPage, items: undefined as typeof pageItems });
+  if (previousInventoryPage.page !== inventoryPage || previousInventoryPage.items !== pageItems) {
+    setPreviousInventoryPage({ page: inventoryPage, items: pageItems });
+    if (pageItems) setInventoryItems(previous => {
       if (inventoryPage === 1) return pageItems;
       const existingIds = new Set(previous.map(item => item.id));
       return [...previous, ...pageItems.filter(item => !existingIds.has(item.id))];
     });
-  }, [inventoryPage, inventoryQuery.data?.items]);
+  }
 
   // SSE reader refs — cancelled on unmount to prevent setState on unmounted component
   const enrichReaderRef = useRef<ReadableStreamDefaultReader<Uint8Array> | null>(null);
@@ -1577,7 +1869,18 @@ export default function UploadScreen() {
   // and the admin must retry (pick file again) or re-authenticate.
   // An AbortController cancels any in-flight request when rawCsv or token
   // change, preventing stale responses from overwriting state for a newer file.
-  useEffect(() => {
+  const updateFieldsSignature = selectedUpdateFields.slice().sort().join("|");
+  const [previewScope, setPreviewScope] = useState({
+    rawCsv: null as typeof rawCsv,
+    rows: null as typeof parsedRows | null,
+    adminToken: null as typeof adminToken,
+    importMode,
+    updateFieldsSignature,
+  });
+  if (previewScope.rawCsv !== rawCsv || previewScope.rows !== parsedRows ||
+      previewScope.adminToken !== adminToken || previewScope.importMode !== importMode ||
+      previewScope.updateFieldsSignature !== updateFieldsSignature) {
+    setPreviewScope({ rawCsv, rows: parsedRows, adminToken, importMode, updateFieldsSignature });
     if (!rawCsv || parsedRows.length === 0) {
       setBinDiff(null);
       setBinDiffFailed(false);
@@ -1585,87 +1888,38 @@ export default function UploadScreen() {
       setReplaceConfirmed(false);
       setSkipBinRows(new Set());
       setReplaceListOpen(false);
-      setOpoqPreview(null);
-      setOpoqPreviewPending(false);
-      setOpoqPreviewFailed(false);
       setSelectedUnknownRows(new Set());
-      return;
+    } else if (adminToken) {
+      setBinDiffPending(true);
+      setBinDiffFailed(false);
+      setBinDiff(null);
+      setReplaceConfirmed(false);
+    } else {
+      setBinDiff(null);
+      setBinDiffFailed(false);
+      setBinDiffPending(false);
+      setReplaceConfirmed(false);
     }
+  }
+  useEffect(() => {
+    if (!rawCsv || parsedRows.length === 0) return;
     const requestToken = adminToken;
     if (!requestToken) return;
     const controller = new AbortController();
-    if (importMode === "opoq") {
-      setOpoqPreviewPending(true);
-      setOpoqPreviewFailed(false);
-      setOpoqPreview(null);
-      fetch(`${API_BASE}/admin/upload/orders/preview`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json", Authorization: `Bearer ${requestToken}` },
+    previewAdminUpload(
+      {
+        csv: rawCsv,
+        ...(importMode === "selective"
+          ? { updateFields: updateFieldsSignature.split("|").filter(Boolean) as Array<SelectiveUpdateField> }
+          : {}),
+      },
+      {
         signal: controller.signal,
-        body: JSON.stringify({ csv: rawCsv }),
-      }).then(async (response) => {
-        if (!response.ok) {
-          const body = await response.json().catch(() => ({})) as { error?: string };
-          throw new Error(body.error ?? "OP/OQ preview failed");
-        }
-        const parsed = OpoqPreviewSchema.safeParse(await response.json());
-        if (!parsed.success) throw new Error("Unexpected OP/OQ preview response");
-        const unknownRows = parsed.data.rows
-          .map((row, index) => ({ row, source: parsedRows[index] }))
-          .filter(({ row }) => !row.known)
-          .map(({ row, source }) => ({
-            vendor: row.vendor,
-            catalog: row.catalog,
-            description: source?.description ?? "",
-            binLocations: source?.binLocations ?? [],
-            barcodes: source?.barcodes ?? [],
-            op: source?.op ?? row.orderPurchase,
-            oq: source?.oq ?? row.orderQuantity,
-            orderPurchase: row.orderPurchase,
-            orderQuantity: row.orderQuantity,
-            hasBin: row.hasBins,
-          }));
-        setOpoqPreview({
-          known: parsed.data.known,
-          unknownWithBins: parsed.data.unknownWithBins,
-          unknownWithoutBins: parsed.data.unknownWithoutBins,
-          unknownRows,
-        });
-        const restoredUnknownRows = restoredUnknownRowsRef.current;
-        restoredUnknownRowsRef.current = null;
-        setSelectedUnknownRows(restoredUnknownRows
-          ? new Set([...restoredUnknownRows].filter(index => parsed.data.rows[index]?.known === false && parsed.data.rows[index]?.hasBins))
-          : new Set());
-      }).catch((err) => {
-        if (err instanceof Error && err.name === "AbortError") return;
-        if (isMountedRef.current) {
-          setOpoqPreviewFailed(true);
-          setUploadError(err instanceof Error ? err.message : "OP/OQ preview failed");
-        }
-      }).finally(() => {
-        if (!controller.signal.aborted && isMountedRef.current) setOpoqPreviewPending(false);
-      });
-      return () => controller.abort();
-    }
-    setBinDiffPending(true);
-    setBinDiffFailed(false);
-    setBinDiff(null);
-    const token = requestToken;
-    fetch(`${API_BASE}/admin/upload/preview`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
-      signal: controller.signal,
-      body: JSON.stringify({ csv: rawCsv }),
-    })
-      .then(async r => {
-        if (r.status === 401) {
-          logoutAdmin();
-          setUploadError("Admin session expired. Please unlock again.");
-          setBinDiffFailed(true);
-          return;
-        }
-        if (!r.ok) throw new Error("preview failed");
-        const binParsed = BinDiffSummarySchema.safeParse(await r.json());
+        headers: { Authorization: `Bearer ${requestToken}` },
+      },
+    )
+      .then(result => {
+        const binParsed = BinDiffSummarySchema.safeParse(result);
         if (!binParsed.success) { console.warn("[upload] bin-diff unexpected shape:", binParsed.error.message); setBinDiffFailed(true); setUploadError("Unexpected response from server — please try again."); return; }
         const data = binParsed.data as BinDiffSummary;
         setBinDiff(data);
@@ -1676,13 +1930,28 @@ export default function UploadScreen() {
         setSkipBinRows(restoredSkipBinRows
           ? new Set([...restoredSkipBinRows].filter(index => data.rows[index]?.status === "replace"))
           : new Set());
+        const restoredUnknownRows = restoredUnknownRowsRef.current;
+        restoredUnknownRowsRef.current = null;
+        setSelectedUnknownRows(restoredUnknownRows
+          ? new Set([...restoredUnknownRows].filter(index =>
+            data.rows[index]?.known === false && (parsedRows[index]?.binLocations.length ?? 0) > 0,
+          ))
+          : new Set());
         setReplaceListOpen(false);
+        setUploadError(null);
       })
       .catch(err => {
-        // Ignore abort errors — the effect re-ran with new data
         if (err instanceof Error && err.name === "AbortError") return;
+        const failure = getApiFailure(err, "Could not preview this import.");
+        if (failure.status === 401) {
+          logoutAdmin();
+          setUploadError("Admin session expired. Please unlock again.");
+          setBinDiffFailed(true);
+          return;
+        }
         setBinDiff(null);
         setBinDiffFailed(true);
+        setUploadError(failure.message);
       })
       .finally(() => {
         if (!controller.signal.aborted) setBinDiffPending(false);
@@ -1690,7 +1959,7 @@ export default function UploadScreen() {
     return () => {
       controller.abort();
     };
-  }, [rawCsv, parsedRows, adminToken, logoutAdmin, importMode]);
+  }, [rawCsv, parsedRows, adminToken, logoutAdmin, importMode, updateFieldsSignature]);
 
   const bulkPollRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const measurePollRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -1700,6 +1969,22 @@ export default function UploadScreen() {
   const measurePollGenerationRef = useRef(0);
   const bulkPollControllerRef = useRef<AbortController | null>(null);
   const measurePollControllerRef = useRef<AbortController | null>(null);
+  const descriptionExpansionPollRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const descriptionExpansionPollInFlightRef = useRef(false);
+  const descriptionExpansionPollGenerationRef = useRef(0);
+  const descriptionExpansionPollControllerRef = useRef<AbortController | null>(null);
+  const manualBackupPollRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const manualBackupPollInFlightRef = useRef(false);
+  const manualBackupPollGenerationRef = useRef(0);
+  const manualBackupPollControllerRef = useRef<AbortController | null>(null);
+  const manualBackupHistoryControllerRef = useRef<AbortController | null>(null);
+  const manualBackupHistoryGenerationRef = useRef(0);
+  const manualBackupHistoryInFlightRef = useRef(false);
+  const manualBackupHistoryNextCursorRef = useRef<number | null>(null);
+  const manualBackupPollCallbackRef = useRef<() => Promise<void>>(async () => {});
+  const bulkPollCallbackRef = useRef<() => Promise<void>>(async () => {});
+  const measurePollCallbackRef = useRef<() => Promise<void>>(async () => {});
+  const descriptionPollCallbackRef = useRef<() => Promise<void>>(async () => {});
 
   const stopBulkPoll = useCallback(() => {
     if (bulkPollRef.current !== null) {
@@ -1720,6 +2005,294 @@ export default function UploadScreen() {
     measurePollControllerRef.current?.abort();
     measurePollControllerRef.current = null;
   }, []);
+
+  const stopDescriptionExpansionPoll = useCallback(() => {
+    if (descriptionExpansionPollRef.current !== null) {
+      clearTimeout(descriptionExpansionPollRef.current);
+      descriptionExpansionPollRef.current = null;
+    }
+    descriptionExpansionPollGenerationRef.current += 1;
+    descriptionExpansionPollControllerRef.current?.abort();
+    descriptionExpansionPollControllerRef.current = null;
+  }, []);
+
+  const stopManualBackupPoll = useCallback(() => {
+    if (manualBackupPollRef.current !== null) {
+      clearTimeout(manualBackupPollRef.current);
+      manualBackupPollRef.current = null;
+    }
+    manualBackupPollGenerationRef.current += 1;
+    manualBackupPollControllerRef.current?.abort();
+    manualBackupPollControllerRef.current = null;
+    manualBackupPollInFlightRef.current = false;
+  }, []);
+
+  const fetchManualBackupHistory = useCallback(async (append = false) => {
+    if (
+      !isMountedRef.current ||
+      !isAdmin ||
+      activeSection !== "people" ||
+      !adminTokenRef.current ||
+      (append && manualBackupHistoryNextCursorRef.current === null)
+    ) return;
+    if (manualBackupHistoryInFlightRef.current) return;
+
+    const generation = ++manualBackupHistoryGenerationRef.current;
+    manualBackupHistoryControllerRef.current?.abort();
+    const controller = new AbortController();
+    manualBackupHistoryControllerRef.current = controller;
+    manualBackupHistoryInFlightRef.current = true;
+    await Promise.resolve().then(async () => {
+      const beforeId = append ? manualBackupHistoryNextCursorRef.current : null;
+      const query = beforeId === null
+        ? "limit=50"
+        : `limit=50&before_id=${beforeId}`;
+      const response = await fetch(`${API_BASE}/admin/snapshots/history?${query}`, {
+        headers: { Authorization: `Bearer ${adminTokenRef.current}` },
+        signal: controller.signal,
+        cache: "no-store",
+      });
+      if (!response.ok) throw new Error(`Could not load backup history (HTTP ${response.status}).`);
+      const parsed = ManualInventoryBackupHistoryPageSchema.safeParse(await response.json());
+      if (!parsed.success) throw new Error("The server returned an unexpected backup history.");
+      if (
+        !isMountedRef.current ||
+        generation !== manualBackupHistoryGenerationRef.current ||
+        controller.signal.aborted
+      ) return;
+      setManualBackupHistory(previous => append ? [...previous, ...parsed.data.rows] : parsed.data.rows);
+      manualBackupHistoryNextCursorRef.current = parsed.data.nextCursor;
+      setManualBackupHistoryNextCursor(parsed.data.nextCursor);
+      setManualBackupHistoryError(null);
+    }).catch((error: unknown) => {
+      if (controller.signal.aborted || !isMountedRef.current || generation !== manualBackupHistoryGenerationRef.current) return;
+      setManualBackupHistoryError(error instanceof Error ? error.message : "Could not load database backup history.");
+    }).finally(() => {
+      if (manualBackupHistoryControllerRef.current === controller) {
+        manualBackupHistoryControllerRef.current = null;
+        manualBackupHistoryInFlightRef.current = false;
+        if (append) setManualBackupHistoryLoadingMore(false);
+        else setManualBackupHistoryLoading(false);
+      }
+    });
+  }, [activeSection, isAdmin]);
+
+  const backupFinishedAt = manualBackupStatus?.finishedAt;
+  const [historyScope, setHistoryScope] = useState({
+    activeSection: null as typeof activeSection,
+    adminToken: null as typeof adminToken,
+    isAdmin: false,
+    finishedAt: undefined as typeof backupFinishedAt,
+  });
+  if (historyScope.activeSection !== activeSection || historyScope.adminToken !== adminToken ||
+      historyScope.isAdmin !== isAdmin || historyScope.finishedAt !== backupFinishedAt) {
+    if (historyScope.activeSection !== activeSection || historyScope.adminToken !== adminToken || historyScope.isAdmin !== isAdmin) {
+      setManualBackupHistory([]);
+      setManualBackupHistoryNextCursor(null);
+    }
+    setHistoryScope({ activeSection, adminToken, isAdmin, finishedAt: backupFinishedAt });
+    setManualBackupHistoryError(null);
+    setManualBackupHistoryLoading(isAdmin && activeSection === "people" && Boolean(adminToken));
+    setManualBackupHistoryLoadingMore(false);
+  }
+  const requestBackupHistory = (append = false) => {
+    if (append) setManualBackupHistoryLoadingMore(true);
+    else setManualBackupHistoryLoading(true);
+    setManualBackupHistoryError(null);
+    void fetchManualBackupHistory(append);
+  };
+  useEffect(() => {
+    if (!isAdmin || activeSection !== "people" || !adminToken) {
+      manualBackupHistoryControllerRef.current?.abort();
+      manualBackupHistoryControllerRef.current = null;
+      manualBackupHistoryGenerationRef.current += 1;
+      manualBackupHistoryInFlightRef.current = false;
+      manualBackupHistoryNextCursorRef.current = null;
+      return;
+    }
+    void fetchManualBackupHistory();
+    return () => {
+      manualBackupHistoryControllerRef.current?.abort();
+      manualBackupHistoryControllerRef.current = null;
+      manualBackupHistoryGenerationRef.current += 1;
+      manualBackupHistoryInFlightRef.current = false;
+    };
+  }, [activeSection, adminToken, fetchManualBackupHistory, isAdmin]);
+
+  useEffect(() => {
+    if (
+      activeSection === "people" &&
+      manualBackupStatus?.finishedAt &&
+      manualBackupStatus.status !== "running"
+    ) {
+      void fetchManualBackupHistory();
+    }
+  }, [activeSection, fetchManualBackupHistory, manualBackupStatus?.finishedAt, manualBackupStatus?.status]);
+
+  const pollManualBackupStatus = useCallback(async () => {
+    if (
+      !isMountedRef.current ||
+      !isAdmin ||
+      activeSection !== "people" ||
+      AppState.currentState !== "active" ||
+      manualBackupPollInFlightRef.current
+    ) return;
+    const generation = manualBackupPollGenerationRef.current;
+    const controller = new AbortController();
+    manualBackupPollControllerRef.current = controller;
+    manualBackupPollInFlightRef.current = true;
+    let timeoutId: ReturnType<typeof setTimeout> | null = null;
+    let timedOut = false;
+    try {
+      const token = adminTokenRef.current;
+      const headers: Record<string, string> = token ? { Authorization: `Bearer ${token}` } : {};
+      const { res, raw } = await Promise.race([
+        (async () => {
+          const res = await fetch(`${API_BASE}/admin/snapshots/status`, {
+            headers,
+            signal: controller.signal,
+            cache: "no-store",
+          });
+          return { res, raw: res.ok ? await res.json() : null };
+        })(),
+        new Promise<never>((_, reject) => {
+          timeoutId = setTimeout(() => {
+            timedOut = true;
+            controller.abort();
+            reject(new Error("Database backup status request timed out."));
+          }, 10000);
+        }),
+      ]);
+      if (!isMountedRef.current || generation !== manualBackupPollGenerationRef.current || controller.signal.aborted) return;
+      if (res.status === 401) {
+        stopManualBackupPoll();
+        logoutAdmin();
+        setUploadError("Admin session expired. Please unlock again.");
+        return;
+      }
+      if (!res.ok) {
+        setManualBackupError(`Could not load database backup status (HTTP ${res.status}).`);
+        return;
+      }
+      if (raw === null) {
+        setManualBackupStatus(null);
+        setManualBackupError(null);
+        stopManualBackupPoll();
+        return;
+      }
+      const parsed = ManualInventoryBackupStatusSchema.safeParse(raw);
+      if (!parsed.success) {
+        setManualBackupError("The server returned an unexpected database backup status.");
+        return;
+      }
+      setManualBackupStatus(parsed.data);
+      setManualBackupError(null);
+      if (parsed.data.status === "running") {
+        setManualBackupAnnouncement("Database backup is in progress.");
+      } else {
+        stopManualBackupPoll();
+        setManualBackupAnnouncement(
+          parsed.data.status === "completed"
+            ? "Database backup completed."
+            : "Database backup failed. Retry is available.",
+        );
+      }
+    } catch (error) {
+      if (isMountedRef.current && generation === manualBackupPollGenerationRef.current && timedOut) {
+        setManualBackupError("Database backup status timed out. Retrying automatically; the backup may still be running.");
+      } else if (isMountedRef.current && generation === manualBackupPollGenerationRef.current && !controller.signal.aborted) {
+        console.error("[upload] pollManualBackupStatus", error);
+        setManualBackupError("Could not load database backup status. Check your connection.");
+      }
+    } finally {
+      if (timeoutId !== null) clearTimeout(timeoutId);
+      if (manualBackupPollControllerRef.current === controller) {
+        manualBackupPollControllerRef.current = null;
+        manualBackupPollInFlightRef.current = false;
+      }
+      if (
+        isMountedRef.current &&
+        isAdmin &&
+        activeSection === "people" &&
+        AppState.currentState === "active" &&
+        generation === manualBackupPollGenerationRef.current &&
+        manualBackupPollRef.current === null
+      ) {
+        manualBackupPollRef.current = setTimeout(() => {
+          manualBackupPollRef.current = null;
+          void manualBackupPollCallbackRef.current();
+        }, 2000);
+      }
+    }
+  }, [activeSection, isAdmin, logoutAdmin, stopManualBackupPoll]);
+  React.useLayoutEffect(() => { manualBackupPollCallbackRef.current = pollManualBackupStatus; }, [pollManualBackupStatus]);
+
+  const startManualBackupPoll = useCallback(() => {
+    stopManualBackupPoll();
+    manualBackupPollGenerationRef.current += 1;
+    const generation = manualBackupPollGenerationRef.current;
+    void Promise.resolve().then(() => {
+      if (isMountedRef.current && generation === manualBackupPollGenerationRef.current) {
+        return pollManualBackupStatus();
+      }
+    });
+  }, [pollManualBackupStatus, stopManualBackupPoll]);
+
+  const handleStartManualBackup = useCallback(async () => {
+    if (!isAdmin || !adminTokenRef.current || manualBackupPendingRef.current || manualBackupStatus?.status === "running") return;
+    manualBackupPendingRef.current = true;
+    setManualBackupPending(true);
+    setManualBackupError(null);
+    try {
+      const res = await fetch(`${API_BASE}/admin/snapshots`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${adminTokenRef.current}` },
+      });
+      if (res.status === 401) {
+        logoutAdmin();
+        setUploadError("Admin session expired. Please unlock again.");
+        return;
+      }
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const parsed = ManualInventoryBackupStatusSchema.safeParse(await res.json());
+      if (!parsed.success) throw new Error("The server returned an unexpected database backup response.");
+      setManualBackupStatus(parsed.data);
+      setManualBackupAnnouncement(
+        parsed.data.status === "running"
+          ? "Database backup accepted and is now in progress."
+          : parsed.data.status === "failed"
+            ? "Database backup could not be started. Retry is available."
+            : "Database backup completed.",
+      );
+      if (parsed.data.status === "running") startManualBackupPoll();
+    } catch (error) {
+      console.error("[upload] handleStartManualBackup", error);
+      setManualBackupError("Could not start the database backup. Please try again.");
+      setManualBackupAnnouncement("Database backup could not be started.");
+    } finally {
+      manualBackupPendingRef.current = false;
+      setManualBackupPending(false);
+    }
+  }, [isAdmin, logoutAdmin, manualBackupStatus?.status, startManualBackupPoll]);
+
+  const confirmManualBackup = useCallback(() => {
+    if (!isAdmin || !adminTokenRef.current || !manualBackupFocusedRef.current ||
+        manualBackupSectionRef.current !== "people" || manualBackupConfirmRef.current ||
+        manualBackupPendingRef.current || manualBackupStatus?.status === "running") return;
+    Animated.sequence([
+      Animated.timing(manualBackupPressAnim, { toValue: 0.96, duration: 90, useNativeDriver: Platform.OS !== "web" }),
+      Animated.timing(manualBackupPressAnim, { toValue: 1, duration: 130, useNativeDriver: Platform.OS !== "web" }),
+    ]).start();
+    manualBackupConfirmRef.current = true;
+    setManualBackupConfirmVisible(true);
+  }, [isAdmin, manualBackupPressAnim, manualBackupStatus?.status]);
+
+  const acceptManualBackup = useCallback(() => {
+    if (!manualBackupConfirmRef.current) return;
+    dismissManualBackupConfirm();
+    if (!manualBackupFocusedRef.current || manualBackupSectionRef.current !== "people") return;
+    void handleStartManualBackup();
+  }, [dismissManualBackupConfirm, handleStartManualBackup]);
 
   const fetchEnrichSummary = useCallback(async () => {
     try {
@@ -1778,11 +2351,12 @@ export default function UploadScreen() {
       if (isMountedRef.current && generation === bulkPollGenerationRef.current && bulkPollRef.current === null) {
         bulkPollRef.current = setTimeout(() => {
           bulkPollRef.current = null;
-          void pollBulkStatus();
+          void bulkPollCallbackRef.current();
         }, 2000);
       }
     }
   }, [stopBulkPoll, fetchEnrichSummary, logoutAdmin]);
+  React.useLayoutEffect(() => { bulkPollCallbackRef.current = pollBulkStatus; }, [pollBulkStatus]);
 
   const startBulkPoll = useCallback(() => {
     stopBulkPoll();
@@ -1828,17 +2402,91 @@ export default function UploadScreen() {
       if (isMountedRef.current && generation === measurePollGenerationRef.current && measurePollRef.current === null) {
         measurePollRef.current = setTimeout(() => {
           measurePollRef.current = null;
-          void pollMeasureStatus();
+          void measurePollCallbackRef.current();
         }, 2000);
       }
     }
   }, [stopMeasurePoll, fetchEnrichSummary, logoutAdmin]);
+  React.useLayoutEffect(() => { measurePollCallbackRef.current = pollMeasureStatus; }, [pollMeasureStatus]);
 
   const startMeasurePoll = useCallback(() => {
     stopMeasurePoll();
     measurePollGenerationRef.current += 1;
     void pollMeasureStatus();
   }, [stopMeasurePoll, pollMeasureStatus]);
+
+  const pollDescriptionExpansionStatus = useCallback(async () => {
+    if (
+      !isMountedRef.current ||
+      !isAdmin ||
+      descriptionExpansionPollInFlightRef.current
+    ) return;
+    const generation = descriptionExpansionPollGenerationRef.current;
+    const controller = new AbortController();
+    descriptionExpansionPollControllerRef.current = controller;
+    descriptionExpansionPollInFlightRef.current = true;
+    try {
+      const token = adminTokenRef.current;
+      const headers: Record<string, string> = token ? { Authorization: `Bearer ${token}` } : {};
+      const res = await fetch(`${API_BASE}/inventory/description-expansion/status`, {
+        headers,
+        signal: controller.signal,
+      });
+      if (!isMountedRef.current || generation !== descriptionExpansionPollGenerationRef.current || controller.signal.aborted) return;
+      if (res.status === 401) {
+        stopDescriptionExpansionPoll();
+        logoutAdmin();
+        setUploadError("Admin session expired. Please unlock again.");
+        return;
+      }
+      if (!res.ok) {
+        setDescriptionExpansionError(`Could not load description expansion status (HTTP ${res.status}).`);
+        return;
+      }
+      const parsed = DescriptionExpansionJobStatusSchema.safeParse(await res.json());
+      if (!parsed.success) {
+        console.warn("[upload] description expansion status unexpected shape:", parsed.error.message);
+        setDescriptionExpansionError("The server returned an unexpected description expansion status.");
+        return;
+      }
+      setDescriptionExpansionJobStatus(parsed.data);
+      setDescriptionExpansionError(null);
+      if (!parsed.data.running) stopDescriptionExpansionPoll();
+    } catch (err) {
+      if (!controller.signal.aborted) {
+        console.error("[upload] pollDescriptionExpansionStatus", err);
+        setDescriptionExpansionError("Could not load description expansion status. Check your connection.");
+      }
+    } finally {
+      descriptionExpansionPollInFlightRef.current = false;
+      if (descriptionExpansionPollControllerRef.current === controller) {
+        descriptionExpansionPollControllerRef.current = null;
+      }
+      if (
+        isMountedRef.current &&
+        isAdmin &&
+        generation === descriptionExpansionPollGenerationRef.current &&
+        descriptionExpansionPollRef.current === null
+      ) {
+        descriptionExpansionPollRef.current = setTimeout(() => {
+          descriptionExpansionPollRef.current = null;
+          void descriptionPollCallbackRef.current();
+        }, 2000);
+      }
+    }
+  }, [isAdmin, logoutAdmin, stopDescriptionExpansionPoll]);
+  React.useLayoutEffect(() => { descriptionPollCallbackRef.current = pollDescriptionExpansionStatus; }, [pollDescriptionExpansionStatus]);
+
+  const startDescriptionExpansionPoll = useCallback(() => {
+    stopDescriptionExpansionPoll();
+    descriptionExpansionPollGenerationRef.current += 1;
+    const generation = descriptionExpansionPollGenerationRef.current;
+    void Promise.resolve().then(() => {
+      if (isMountedRef.current && generation === descriptionExpansionPollGenerationRef.current) {
+        return pollDescriptionExpansionStatus();
+      }
+    });
+  }, [pollDescriptionExpansionStatus, stopDescriptionExpansionPoll]);
 
   const handleQueryExport = useCallback(async (format: "csv" | "xlsx") => {
     if (!adminToken || queryExportPending || !queryText.trim()) return;
@@ -1894,24 +2542,37 @@ export default function UploadScreen() {
 
   // On admin login, load coverage summary and check if jobs are already running.
   // On admin logout (isAdmin → false), stop any active polling immediately.
+  const [pollUiScope, setPollUiScope] = useState({ isAdmin: false, activeSection: null as typeof activeSection });
+  if (pollUiScope.isAdmin !== isAdmin || pollUiScope.activeSection !== activeSection) {
+    if (isAdmin && !pollUiScope.isAdmin) {
+      setUploadError(null);
+      setBulkEnrichError(null);
+      setMeasureEnrichError(null);
+    }
+    if (isAdmin && activeSection === "people") {
+      setDescriptionExpansionError(null);
+      setManualBackupError(null);
+    }
+    setPollUiScope({ isAdmin, activeSection });
+  }
   useEffect(() => {
     if (!isAdmin) {
       stopBulkPoll();
       stopMeasurePoll();
       return;
     }
-    setUploadError(null);
-    setBulkEnrichError(null);
-    setMeasureEnrichError(null);
-    fetchEnrichSummary();
-    (async () => {
+    const controller = new AbortController();
+    void Promise.resolve().then(async () => {
+      if (controller.signal.aborted) return;
+      void fetchEnrichSummary();
       try {
         const token = adminTokenRef.current;
         const headers: Record<string, string> = token ? { Authorization: `Bearer ${token}` } : {};
         const [bulkRes, measureRes] = await Promise.all([
-          fetch(`${API_BASE}/inventory/bulk-enrich/status`, { headers }),
-          fetch(`${API_BASE}/inventory/enrich-measurements/status`, { headers }),
+          fetch(`${API_BASE}/inventory/bulk-enrich/status`, { headers, signal: controller.signal }),
+          fetch(`${API_BASE}/inventory/enrich-measurements/status`, { headers, signal: controller.signal }),
         ]);
+        if (controller.signal.aborted || !isMountedRef.current) return;
         if (bulkRes.status === 401 || measureRes.status === 401) {
           logoutAdmin();
           setUploadError("Admin session expired. Please unlock again.");
@@ -1919,31 +2580,76 @@ export default function UploadScreen() {
         }
         if (bulkRes.ok) {
           const bulkParsed = BulkJobStatusSchema.safeParse(await bulkRes.json());
-          if (bulkParsed.success) {
+          if (bulkParsed.success && !controller.signal.aborted) {
             setBulkJobStatus(bulkParsed.data);
             if (bulkParsed.data.running) startBulkPoll();
           }
         }
         if (measureRes.ok) {
           const measureParsed = MeasureJobStatusSchema.safeParse(await measureRes.json());
-          if (measureParsed.success) {
+          if (measureParsed.success && !controller.signal.aborted) {
             setMeasureJobStatus(measureParsed.data);
             if (measureParsed.data.running) startMeasurePoll();
           }
         }
       } catch (err) {
+        if (controller.signal.aborted || !isMountedRef.current) return;
         console.error('[upload] load initial job status', err);
         setUploadError("Could not load enrichment status. Check your connection.");
       }
-    })();
+    });
+    return () => {
+      controller.abort();
+      stopBulkPoll();
+      stopMeasurePoll();
+    };
   }, [isAdmin, fetchEnrichSummary, startBulkPoll, stopBulkPoll, startMeasurePoll, stopMeasurePoll, logoutAdmin]);
+
+  useEffect(() => {
+    if (!isAdmin) {
+      stopDescriptionExpansionPoll();
+      return;
+    }
+    startDescriptionExpansionPoll();
+    return () => {
+      stopDescriptionExpansionPoll();
+    };
+  }, [
+    isAdmin,
+    startDescriptionExpansionPoll,
+    stopDescriptionExpansionPoll,
+  ]);
+
+  useEffect(() => {
+    if (!isAdmin || activeSection !== "people") {
+      stopManualBackupPoll();
+      return;
+    }
+    startManualBackupPoll();
+    return () => {
+      stopManualBackupPoll();
+    };
+  }, [activeSection, isAdmin, startManualBackupPoll, stopManualBackupPoll]);
+
+  useEffect(() => {
+    const subscription = AppState.addEventListener("change", (nextState) => {
+      if (nextState === "active" && isAdmin && activeSection === "people") {
+        startManualBackupPoll();
+      } else if (nextState !== "active") {
+        stopManualBackupPoll();
+      }
+    });
+    return () => subscription.remove();
+  }, [activeSection, isAdmin, startManualBackupPoll, stopManualBackupPoll]);
 
   // Clean up polling on unmount
   useEffect(() => () => {
     stopBulkPoll();
     stopMeasurePoll();
+    stopDescriptionExpansionPoll();
+    stopManualBackupPoll();
     if (pasteDebounceRef.current) clearTimeout(pasteDebounceRef.current);
-  }, [stopBulkPoll, stopMeasurePoll]);
+  }, [stopBulkPoll, stopMeasurePoll, stopDescriptionExpansionPoll, stopManualBackupPoll]);
 
   const handleStartBulkEnrich = async (force = false) => {
     setBulkEnrichError(null);
@@ -1991,6 +2697,95 @@ export default function UploadScreen() {
       // silently ignore — polling will detect the stopped state shortly
     } finally {
       setBulkStopPending(false);
+    }
+  };
+
+  const startDescriptionExpansion = async () => {
+    setDescriptionExpansionError(null);
+    setDescriptionExpansionPending(true);
+    try {
+      const res = await fetch(`${API_BASE}/inventory/description-expansion`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...adminHeaders },
+        body: "{}",
+      });
+      if (res.status === 401) {
+        logoutAdmin();
+        setUploadError("Admin session expired. Please unlock again.");
+        return;
+      }
+      if (res.status === 409) {
+        const parsed = DescriptionExpansionJobWrapperSchema.safeParse(await res.json());
+        if (parsed.success) setDescriptionExpansionJobStatus(parsed.data.job);
+        startDescriptionExpansionPoll();
+        return;
+      }
+      if (!res.ok) {
+        const error = ApiErrorSchema.safeParse(await res.json().catch(() => ({})));
+        setDescriptionExpansionError(
+          error.success
+            ? (error.data.error ?? "Failed to start database description expansion.")
+            : "Failed to start database description expansion.",
+        );
+        return;
+      }
+      const parsed = DescriptionExpansionJobWrapperSchema.safeParse(await res.json());
+      if (!parsed.success) {
+        console.warn("[upload] description expansion start unexpected shape:", parsed.error.message);
+        setDescriptionExpansionError("The server returned an unexpected start response.");
+        return;
+      }
+      setDescriptionExpansionJobStatus(parsed.data.job);
+      startDescriptionExpansionPoll();
+    } catch (err) {
+      console.error("[upload] startDescriptionExpansion", err);
+      setDescriptionExpansionError("Failed to start database description expansion. Check your connection and try again.");
+    } finally {
+      setDescriptionExpansionPending(false);
+    }
+  };
+
+  const handleStartDescriptionExpansion = () => {
+    if (descriptionExpansionPending || descriptionExpansionJobStatus?.running) return;
+    Alert.alert(
+      "Start database description expansion?",
+      "This will process every inventory row with a missing expanded description. Existing descriptions are preserved, and only AI results with at least 70% confidence are saved.",
+      [
+        { text: "Cancel", style: "cancel" },
+        {
+          text: "Start expansion",
+          style: "destructive",
+          onPress: () => {
+            void startDescriptionExpansion();
+          },
+        },
+      ],
+    );
+  };
+
+  const handleStopDescriptionExpansion = async () => {
+    setDescriptionExpansionStopPending(true);
+    try {
+      const res = await fetch(`${API_BASE}/inventory/description-expansion`, {
+        method: "DELETE",
+        headers: adminHeaders,
+      });
+      if (res.status === 401) {
+        logoutAdmin();
+        setUploadError("Admin session expired. Please unlock again.");
+        return;
+      }
+      if (res.ok) {
+        const parsed = DescriptionExpansionJobWrapperSchema.safeParse(await res.json());
+        if (parsed.success) setDescriptionExpansionJobStatus(parsed.data.job);
+      } else if (res.status !== 409) {
+        setDescriptionExpansionError("Could not request a stop. The server will continue reporting the current status.");
+      }
+    } catch (err) {
+      console.error("[upload] stopDescriptionExpansion", err);
+      setDescriptionExpansionError("Could not request a stop. Check your connection and try again.");
+    } finally {
+      setDescriptionExpansionStopPending(false);
     }
   };
 
@@ -2279,6 +3074,12 @@ export default function UploadScreen() {
     }).catch(err => reportStorageError('AsyncStorage read failed (EXPAND_DESC_DRAFT_KEY)', err));
   }, []);
 
+  const hasPendingExpansion = expandDescResults.some(r => r.savedStatus === "pending" || r.savedStatus === "saving");
+  const [previousExpansionResults, setPreviousExpansionResults] = useState(expandDescResults);
+  if (previousExpansionResults !== expandDescResults) {
+    setPreviousExpansionResults(expandDescResults);
+    if (!hasPendingExpansion) setExpandDescDraftSavedAt(null);
+  }
   // Save draft whenever results change (auto-clear when all resolved)
   useEffect(() => {
     if (expandDescResults.length === 0) return;
@@ -2287,7 +3088,6 @@ export default function UploadScreen() {
     );
     if (!hasPending) {
       AsyncStorage.removeItem(EXPAND_DESC_DRAFT_KEY).catch(() => {});
-      setExpandDescDraftSavedAt(null);
       return;
     }
     const draft: ExpandDescDraft = {
@@ -2320,7 +3120,7 @@ export default function UploadScreen() {
           "application/octet-stream",
           "*/*",
         ],
-        multiple: importMode === "opoq",
+        multiple: importMode === "selective",
         copyToCacheDirectory: true,
       });
 
@@ -2347,9 +3147,8 @@ export default function UploadScreen() {
       restoredSkipBinRowsRef.current = null;
       restoredUnknownRowsRef.current = null;
 
-      const mergedOpoqRows = new Map<string, ParsedRow>();
+      const mergedSelectiveRows = new Map<string, ParsedRow>();
       let singleFileRows: Array<ParsedRow> = [];
-      let opoqColumnSignature: string | null = null;
       const parsedFiles: Array<SelectedImportFile> = [];
       for (const [index, asset] of assets.entries()) {
         if (!isCurrentSelection()) return;
@@ -2376,7 +3175,7 @@ export default function UploadScreen() {
           }
         } catch (err) {
           if (!isCurrentSelection()) return;
-          const message = err instanceof Error && err.message.includes("must be")
+          const message = err instanceof Error && (err.message.includes("must be") || err.message.startsWith("Malformed CSV"))
             ? err.message
             : `Failed to read "${asset.name}". Please choose the files again.`;
           setSelectedImportFiles(assets.map((selectedAsset, selectedIndex) => ({
@@ -2400,32 +3199,8 @@ export default function UploadScreen() {
           setUploadError(`No data rows found in "${asset.name}". Ensure it has columns named: vendor, catalog (required), description, bin (optional).`);
           return;
         }
-        if (importMode === "opoq") {
-          const opProvided = rows.some(row => row.opProvided);
-          const oqProvided = rows.some(row => row.oqProvided);
-          if (!opProvided && !oqProvided) {
-            setSelectedImportFiles(assets.map((selectedAsset, selectedIndex) => ({
-              name: selectedAsset.name,
-              type: getImportFileType(selectedAsset.name),
-              rowCount: parsedFiles[selectedIndex]?.rowCount ?? 0,
-              status: selectedIndex === index ? "failed" : parsedFiles[selectedIndex] ? "ready" : "parsing",
-            })));
-            setUploadError(`No OP or OQ column found in "${asset.name}". Please choose the files again.`);
-            return;
-          }
-          const columnSignature = `${opProvided ? "op" : ""}:${oqProvided ? "oq" : ""}`;
-          if (opoqColumnSignature !== null && columnSignature !== opoqColumnSignature) {
-            setSelectedImportFiles(assets.map((selectedAsset, selectedIndex) => ({
-              name: selectedAsset.name,
-              type: getImportFileType(selectedAsset.name),
-              rowCount: parsedFiles[selectedIndex]?.rowCount ?? 0,
-              status: selectedIndex === index ? "failed" : parsedFiles[selectedIndex] ? "ready" : "parsing",
-            })));
-            setUploadError(`"${asset.name}" uses different OP/OQ columns than the earlier selected files. Choose files with matching order columns.`);
-            return;
-          }
-          opoqColumnSignature = columnSignature;
-          mergeOpoqRowsInto(mergedOpoqRows, rows);
+        if (importMode === "selective") {
+          mergeRowsInto(mergedSelectiveRows, rows);
         } else {
           singleFileRows = rows;
         }
@@ -2443,13 +3218,13 @@ export default function UploadScreen() {
       }
 
       if (!isCurrentSelection()) return;
-      const rows = importMode === "opoq" ? [...mergedOpoqRows.values()] : singleFileRows;
+      const rows = importMode === "selective" ? [...mergedSelectiveRows.values()] : singleFileRows;
       if (rows.length === 0) {
         setUploadError("No data rows found. Ensure your file has columns named: vendor, catalog (required), description, bin (optional).");
         return;
       }
       setUploadSuccess(null);
-      if (importMode === "opoq") {
+      if (importMode === "selective") {
         setSelectedImportFiles(parsedFiles);
       } else {
         setSelectedImportFiles([]);
@@ -2457,11 +3232,11 @@ export default function UploadScreen() {
         setFileName(firstFile.name);
         setFileType(firstFile.type);
       }
-      setRawCsv(serializeToCsv(rows, new Set()));
+      setRawCsv(serializeToCsv(rows, new Set(), { preserveSourceColumns: importMode === "selective" }));
       setParsedRows(rows);
     } catch (err) {
       if (!isCurrentSelection()) return;
-      setUploadError(err instanceof Error && err.message.includes("must be")
+      setUploadError(err instanceof Error && (err.message.includes("must be") || err.message.startsWith("Malformed CSV"))
         ? err.message
         : "Failed to read file. Please try again.");
     }
@@ -2483,7 +3258,7 @@ export default function UploadScreen() {
     setPasteText("");
     setUploadError(null);
     setUploadSuccess(null);
-    setOpoqResult(null);
+    setUpdateFieldMenuOpen(false);
     setRestoredImportNeedsReview(false);
     restoredSkipBinRowsRef.current = null;
     restoredUnknownRowsRef.current = null;
@@ -2515,108 +3290,63 @@ export default function UploadScreen() {
         setUploadError(null);
         setUploadSuccess(null);
         setParsedRows(rows);
-        setRawCsv(serializeToCsv(rows, new Set()));
+        setRawCsv(serializeToCsv(rows, new Set(), { preserveSourceColumns: importMode === "selective" }));
       } catch (err) {
         setParsedRows([]);
         setRawCsv(null);
-        setUploadError(err instanceof Error && err.message.includes("must be")
+        setUploadError(err instanceof Error && (err.message.includes("must be") || err.message.startsWith("Malformed CSV"))
           ? err.message
           : "Failed to parse pasted rows. Please check the spreadsheet values and try again.");
       }
     }, 400);
-  }, []);
+  }, [importMode]);
 
   const handleUpload = async () => {
     if (!parsedRows.length || !rawCsv) return;
     if (restoredImportNeedsReview) return;
+    if (importMode === "selective" && selectedUpdateFields.length === 0) return;
     // Defensive guard: never commit an upload if the preview hasn't successfully
     // loaded. The UI already keeps the button disabled in this state, but this
     // guard adds a function-level safety net in case of unexpected state drift.
-    if (importMode === "opoq") {
-      if (opoqPreviewPending || opoqPreviewFailed || !opoqPreview) return;
-    } else if (binDiffPending || binDiffFailed || binDiff === null) return;
+    if (binDiffPending || binDiffFailed || binDiff === null) return;
+    if (binDiff.willBarcodeConflicts > 0) return;
+    if (activeReplacementCount(binDiff.willReplaceBins, skipBinRows, binDiff.rows) > 0 && !replaceConfirmed) return;
     setUploadError(null);
     setUploadSuccess(null);
     setUploadPending(true);
     try {
-      if (importMode === "opoq") {
-        const response = await fetch(`${API_BASE}/admin/upload/orders`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json", ...importHeaders },
-          body: JSON.stringify({ csv: rawCsv }),
-        });
-        if (!response.ok) {
-          const body = await response.json().catch(() => ({})) as { error?: string };
-          throw new Error(body.error ?? "OP/OQ update failed");
-        }
-        const result = await response.json() as { updated?: number };
-        const eligible = opoqPreview!.unknownRows.filter((row) => row.hasBin);
-        const selected = eligible.filter((row) => selectedUnknownRows.has(opoqPreview!.unknownRows.indexOf(row)));
-        let unknownAdded = 0;
-        let failures = 0;
-        if (selected.length > 0) {
-          const addResponse = await fetch(`${API_BASE}/admin/upload`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json", ...importHeaders },
-            body: JSON.stringify({ csv: serializeToCsv(selected, new Set()) }),
-          });
-          if (!addResponse.ok) {
-            failures = 1;
-          } else {
-            const added = await addResponse.json() as { inserted?: number };
-            unknownAdded = added.inserted ?? selected.length;
-          }
-        }
-        setOpoqResult({
-          knownUpdated: result.updated ?? 0,
-          unknownAdded,
-          unknownSkipped: opoqPreview!.unknownRows.length - selected.length,
-          failures,
-        });
-        await inventoryQuery.refetch();
-        setParsedRows([]);
-        setRawCsv(null);
-        setFileName(null);
-        setFileType(null);
-        setSelectedImportFiles([]);
-        setPasteText("");
-        if (currentClerkUserId) await clearImportDraft(currentClerkUserId);
-        return;
-      }
       // Build the CSV to submit. For rows where the admin toggled "skip bin
       // update" we rebuild the CSV with those bin cells blanked so the server
       // preserves the existing assignment instead of overwriting it.
       // When no rows are skipped we send the original raw CSV unchanged.
       const csvToSubmit = skipBinRows.size > 0
-        ? serializeToCsv(parsedRows, skipBinRows)
+        ? serializeToCsv(parsedRows, skipBinRows, { preserveSourceColumns: importMode === "selective" })
         : rawCsv;
+      const addUnknown = importMode === "selective"
+        ? [...selectedUnknownRows]
+          .filter(index => binDiff.rows[index]?.known === false && (parsedRows[index]?.binLocations.length ?? 0) > 0)
+          .map(index => ({ vendor: parsedRows[index]!.vendor, catalog: parsedRows[index]!.catalog }))
+        : [];
 
-      const response = await fetch(`${API_BASE}/admin/upload`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          ...importHeaders,
+      const uploadResponse = await applyAdminUpload(
+        {
+          csv: csvToSubmit,
+          ...(importMode === "selective" ? { updateFields: selectedUpdateFields, addUnknown } : {}),
         },
-        body: JSON.stringify({ csv: csvToSubmit }),
-      });
+        { headers: importHeaders },
+      );
       if (!isMountedRef.current) return;
 
-      if (!response.ok) {
-        const bodyParsed = ApiErrorSchema.safeParse(await response.json().catch(() => ({})));
-        if (response.status === 401) {
-          logoutAdmin();
-          setUploadError("Admin session expired. Please unlock again.");
-        } else {
-          setUploadError(bodyParsed.success ? (bodyParsed.data.error ?? "Upload failed — could not save inventory items. Please try again.") : "Upload failed — could not save inventory items. Please try again.");
-        }
-        return;
-      }
-
-      const resultParsed = UploadResultSchema.safeParse(await response.json());
+      const resultParsed = UploadResultSchema.safeParse(uploadResponse);
       if (!isMountedRef.current) return;
       if (!resultParsed.success) { console.warn("[upload] upload result unexpected shape:", resultParsed.error.message); setUploadError("Unexpected response from server — please try again."); return; }
       const result = resultParsed.data;
-      setUploadSuccess({ inserted: result.inserted, updated: result.updated, total: result.total });
+      setUploadSuccess({
+        inserted: result.inserted,
+        updated: result.updated,
+        total: result.total,
+        ...(result.unknownSkipped !== undefined ? { unknownSkipped: result.unknownSkipped } : {}),
+      });
       setParsedRows([]);
       setRawCsv(null);
       setFileName(null);
@@ -2625,8 +3355,15 @@ export default function UploadScreen() {
       setPasteText("");
       if (currentClerkUserId) await clearImportDraft(currentClerkUserId);
       if (isMountedRef.current) await inventoryQuery.refetch();
-    } catch {
-      if (isMountedRef.current) setUploadError("Upload failed — could not save inventory items. Please try again.");
+    } catch (err) {
+      if (!isMountedRef.current) return;
+      const failure = getApiFailure(err, "Upload failed — could not save inventory items. Please try again.");
+      if (failure.status === 401) {
+        logoutAdmin();
+        setUploadError("Admin session expired. Please unlock again.");
+      } else {
+        setUploadError(failure.message);
+      }
     } finally {
       if (isMountedRef.current) setUploadPending(false);
     }
@@ -2715,32 +3452,7 @@ export default function UploadScreen() {
     setExportPending(true);
     setExportError(null);
     try {
-      const pageSize = 200;
-      let page = 1;
-      let allItems: Array<InventoryItem> = [];
-      let total = Infinity;
-      let maxPages = Infinity;
-      let pagesFetched = 0;
-
-      while (allItems.length < total) {
-        if (pagesFetched >= maxPages) {
-          console.warn("[handleExportCsv] page cap reached — aborting export", { page, pagesFetched, maxPages, total });
-          throw new Error("Export aborted — unexpected server response. Please try again.");
-        }
-        const url = `${API_BASE}/inventory?page=${page}&limit=${pageSize}`;
-        const res = await fetch(url, { headers: adminHeaders });
-        if (!res.ok) throw new Error(`API error ${res.status}`);
-        const data: { items: Array<InventoryItem>; total: number } = await res.json();
-        total = data.total;
-        if (maxPages === Infinity) {
-          maxPages = Math.ceil(total / pageSize) + 1;
-        }
-        allItems = allItems.concat(data.items);
-        pagesFetched++;
-        if (data.items.length < pageSize) break;
-        page++;
-      }
-
+      const allItems = await fetchInventoryForExport(API_BASE, adminHeaders);
       const csvContent = serializeInventoryToCsv(allItems);
       const exportFileName = `inventory-export-${new Date().toISOString().slice(0, 10)}.csv`;
 
@@ -2810,13 +3522,31 @@ export default function UploadScreen() {
   };
 
   const handleUploadFloorPlan = async () => {
-    if (!floorPlanFile) return;
+    if (!floorPlanFile || !isAdmin || !adminTokenRef.current ||
+        adminTokenRef.current === floorPlanExpiredTokenRef.current || floorPlanAbortRef.current) return;
+    const token = adminTokenRef.current;
+    const controller = new AbortController();
+    floorPlanAbortRef.current = controller;
+    const version = ++floorPlanVersionRef.current;
+    const active = () => version === floorPlanVersionRef.current && !controller.signal.aborted && adminTokenRef.current === token && isAdmin;
     setFloorPlanUploading(true);
     setFloorPlanResult(null);
     try {
-      const fileResponse = await fetch(floorPlanFile.uri);
-      if (!fileResponse.ok) throw new Error("file read failed");
-      const content = await fileResponse.text();
+      let readTimer: ReturnType<typeof setTimeout> | undefined;
+      const content = await Promise.race([
+        (async () => {
+          const response = await fetch(floorPlanFile.uri, { signal: controller.signal });
+          if (!response.ok) throw new Error("file read failed");
+          return response.text();
+        })(),
+        new Promise<never>((_, reject) => {
+          readTimer = setTimeout(() => {
+            controller.abort();
+            reject(new Error("File read timed out"));
+          }, DEFAULT_FETCH_TIMEOUT_MS);
+        }),
+      ]).finally(() => { if (readTimer) clearTimeout(readTimer); });
+      if (!active()) return;
       const contentBytes = new TextEncoder().encode(content).byteLength;
       if (contentBytes > FLOOR_PLAN_MAX_BYTES) {
         setFloorPlanResult({ success: false, message: "That SVG is too large. Choose a file smaller than 10 MB." });
@@ -2826,27 +3556,36 @@ export default function UploadScreen() {
         setFloorPlanResult({ success: false, message: "The selected file does not contain a complete SVG document." });
         return;
       }
-      const token = adminTokenRef.current;
-      if (!token) {
-        setFloorPlanResult({ success: false, message: "Admin session expired — please lock and unlock again" });
-        return;
-      }
-      const res = await fetch(`${API_BASE}/admin/floor-plan`, {
+      const res = await fetchWithAuth(`${API_BASE}/admin/floor-plan`, {
         method: "POST",
         headers: { "Content-Type": "application/json", "Authorization": `Bearer ${token}` },
         body: JSON.stringify({ svg: content }),
-      });
+        signal: controller.signal,
+      }, DEFAULT_FETCH_TIMEOUT_MS);
+      if (res.status === 401) {
+        floorPlanExpiredTokenRef.current = token;
+        controller.abort();
+        setFloorPlanUploading(false);
+        setFloorPlanResult({ success: false, message: "Session expired. Please sign in again." });
+        return;
+      }
+      if (!active()) return;
       if (!res.ok) {
         const fpParsed = ApiErrorSchema.safeParse(await res.json().catch(() => ({ error: "Upload failed" })));
-        setFloorPlanResult({ success: false, message: fpParsed.success ? (fpParsed.data.error ?? "Upload failed") : "Upload failed" });
+        if (!active()) return;
+        const fallback = res.status === 403
+          ? "Admin access denied (HTTP 403)."
+          : `Upload failed (HTTP ${res.status}). Try again.`;
+        setFloorPlanResult({ success: false, message: fpParsed.success && fpParsed.data.error !== "Upload failed" ? fpParsed.data.error ?? fallback : fallback });
       } else {
         setFloorPlanResult({ success: true, message: "Floor plan uploaded — the app will use the new plan on next launch." });
         setFloorPlanFile(null);
       }
-    } catch {
-      setFloorPlanResult({ success: false, message: "Network error — check connection and try again" });
+    } catch (err) {
+      if (version === floorPlanVersionRef.current && adminTokenRef.current === token) setFloorPlanResult({ success: false, message: err instanceof Error && (err.name === "TimeoutError" || err.message === "File read timed out") ? "Upload timed out — try again." : "Network error — check connection and try again" });
     } finally {
-      setFloorPlanUploading(false);
+      if (floorPlanAbortRef.current === controller) floorPlanAbortRef.current = null;
+      if (version === floorPlanVersionRef.current) setFloorPlanUploading(false);
     }
   };
 
@@ -2862,6 +3601,9 @@ export default function UploadScreen() {
     isLaterInventoryPage && hasLoadedInventory && inventoryQuery.isError;
   const hasMoreInventory = inventoryPage * 50 < inventoryTotal;
 
+  const recordUsersRefreshed = useCommittedCallback(() => {
+    if (isMountedRef.current) setUsersLastUpdatedAt(Date.now());
+  });
   const fetchUsers = async (): Promise<FetchAdminUsersResult> => {
     if (!adminToken) return { ok: false, error: "Admin session unavailable" };
     const result = await fetchAdminUsers({
@@ -2872,7 +3614,7 @@ export default function UploadScreen() {
       setUsersData,
     });
     if (!result) return { ok: true };
-    if (result.ok) setUsersLastUpdatedAt(Date.now());
+    if (result.ok) recordUsersRefreshed();
     return result;
   };
 
@@ -2950,7 +3692,10 @@ export default function UploadScreen() {
     <SafeAreaView style={[styles.safeArea, { backgroundColor: colors.background }]}>
       {/* Header */}
       <View style={[styles.header, { borderBottomColor: colors.border }]}>
-        <View style={styles.headerRow}>
+        <View
+          testID="admin-header-row"
+          style={[styles.headerRow, stackAdminHeader && styles.headerRowStacked]}
+        >
           <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexShrink: 0 }}>
             {activeSection !== null ? (
               <Pressable
@@ -2974,8 +3719,17 @@ export default function UploadScreen() {
             </View>
           </View>
           {isAdmin ? (
-            <View style={styles.headerActions}>
-              <View style={{ alignItems: "flex-end", gap: 4 }}>
+            <View
+              testID="admin-header-actions"
+              style={[styles.headerActions, stackAdminHeader && styles.headerActionsStacked]}
+            >
+              <View
+                testID="admin-status-column"
+                style={[
+                  styles.headerStatusColumn,
+                  Platform.OS === "web" && styles.headerStatusColumnWeb,
+                ]}
+              >
                 <Animated.View style={{ transform: [{ scale: apiCheckAnim }] }}>
                   <Pressable
                     onPress={handleCheckPress}
@@ -3028,8 +3782,11 @@ export default function UploadScreen() {
                   <Text style={[styles.restartApiButtonText, { color: colors.foreground }]}>Restart API</Text>
                 </Pressable>
                 {Object.keys(apiBots).length > 0 ? (
-                  <View>
-                    <View style={styles.botStatusRow}>
+                  <View
+                    testID="admin-provider-controls"
+                    style={Platform.OS === "web" && styles.headerProvidersWeb}
+                  >
+                    <View testID="admin-provider-row" style={styles.botStatusRow}>
                       {Object.entries(apiBots).map(([name, botStatus]) => {
                         const dotColor =
                           botStatus === "ok"
@@ -3229,7 +3986,9 @@ export default function UploadScreen() {
           {uploadSuccess ? (
             <View style={[styles.inlineBanner, styles.successBanner, { backgroundColor: "#10b98115", borderColor: "#10b98155" }]}>
               <Text style={[styles.inlineBannerText, { color: "#059669" }]}>
-                Upload complete — inserted {uploadSuccess.inserted}, updated {uploadSuccess.updated} ({uploadSuccess.total} total)
+                {importMode === "selective"
+                  ? `Selective update complete — ${uploadSuccess.updated} updated, ${uploadSuccess.inserted} added, ${uploadSuccess.unknownSkipped ?? 0} unknown skipped`
+                  : `Upload complete — inserted ${uploadSuccess.inserted}, updated ${uploadSuccess.updated} (${uploadSuccess.total} total)`}
               </Text>
               <View style={{ flexDirection: "row", gap: 8, alignItems: "center" }}>
                 <Pressable onPress={() => { setUploadSuccess(null); selectActiveSection("enrichment"); }}>
@@ -3241,17 +4000,50 @@ export default function UploadScreen() {
               </View>
             </View>
           ) : null}
-          {opoqResult ? (
-            <View style={[styles.inlineBanner, styles.successBanner, { backgroundColor: "#10b98115", borderColor: "#10b98155" }]}>
-              <Text style={[styles.inlineBannerText, { color: "#059669" }]}>
-                OP/OQ update complete — {opoqResult.knownUpdated} known updated · {opoqResult.unknownAdded} added · {opoqResult.unknownSkipped} skipped · {opoqResult.failures} failed
-              </Text>
-              <Pressable onPress={() => setOpoqResult(null)} style={styles.bannerClose}>
-                <Text style={{ color: "#059669", fontSize: 14 }}>✕</Text>
-              </Pressable>
-            </View>
+          {activeSection && activeSection !== "import" ? (
+            <AdminWorkflowTabs
+              section={activeSection}
+              selected={workflowTabs[activeSection]}
+              onSelect={tab => {
+                if (activeSection === "people" && tab !== "operations") dismissManualBackupConfirm();
+                setWorkflowTabs(tabs => ({ ...tabs, [activeSection]: tab }));
+                warehouseListRef.current?.scrollToOffset({ offset: 0, animated: false });
+              }}
+            />
           ) : null}
-
+          {(bulkJobStatus?.running || measureJobStatus?.running || descriptionExpansionJobStatus?.running ||
+            expandDescRunning || (enrichProgress && !enrichProgress.done) ||
+            expandDescResults.some(result => result.savedStatus === "pending")) && !enrichmentVisible ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="View enrichment activity and pending reviews"
+              testID="admin-enrichment-activity"
+              onPress={() => {
+                setWorkflowTabs(tabs => ({ ...tabs, enrichment: "enrichment" }));
+                selectActiveSection("enrichment");
+              }}
+              style={[styles.doneCard, { marginHorizontal: 16, minHeight: 44, backgroundColor: colors.card, borderColor: colors.primary, borderWidth: 1 }]}
+            >
+              <Text accessibilityLiveRegion="polite" style={{ color: colors.primary }}>
+                {bulkJobStatus?.running || measureJobStatus?.running || descriptionExpansionJobStatus?.running || expandDescRunning || (enrichProgress && !enrichProgress.done)
+                  ? "Enrichment is running. View activity"
+                  : "Description results are waiting for review"}
+              </Text>
+            </Pressable>
+          ) : null}
+          {manualBackupStatus?.status === "running" && !operationsVisible ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="View database backup activity"
+              onPress={() => {
+                setWorkflowTabs(tabs => ({ ...tabs, people: "operations" }));
+                selectActiveSection("people");
+              }}
+              style={[styles.doneCard, { marginHorizontal: 16, minHeight: 44, backgroundColor: colors.card }]}
+            >
+              <Text style={{ color: colors.primary }}>Database backup is running. View activity</Text>
+            </Pressable>
+          ) : null}
           {/* ── Hub home & section views ─────────────────────────────── */}
           {activeSection === null ? (
             /* ── Hub home ──────────────────────────────────────────────── */
@@ -3300,7 +4092,7 @@ export default function UploadScreen() {
                 >
                   <Text style={hubStyles.sectionCardIcon}>📥</Text>
                   <Text style={[hubStyles.sectionCardTitle, { color: colors.foreground }]}>Data Import</Text>
-                  <Text style={[hubStyles.sectionCardSub, { color: colors.mutedForeground }]}>CSV, Excel, floor plan</Text>
+                  <Text style={[hubStyles.sectionCardSub, { color: colors.mutedForeground }]}>Spreadsheets, PDF catalogs, floor plan</Text>
                 </Pressable>
 
                 <Pressable
@@ -3312,7 +4104,7 @@ export default function UploadScreen() {
                 >
                   <Text style={hubStyles.sectionCardIcon}>🤖</Text>
                   <Text style={[hubStyles.sectionCardTitle, { color: colors.foreground }]}>AI & Enrichment</Text>
-                  <Text style={[hubStyles.sectionCardSub, { color: colors.mutedForeground }]}>Keywords, descriptions, catalog import</Text>
+                  <Text style={[hubStyles.sectionCardSub, { color: colors.mutedForeground }]}>Keywords, descriptions, AI setup</Text>
                   {enrichSummary && enrichSummary.total > 0 ? (
                     <View style={[hubStyles.statBadge, { backgroundColor: colors.primary + "18" }]}>
                       <Text style={[hubStyles.statBadgeText, { color: colors.primary }]}>
@@ -3361,23 +4153,30 @@ export default function UploadScreen() {
               keyboardShouldPersistTaps="handled"
               keyboardDismissMode="interactive"
             >
+              <Text accessibilityRole="header" style={[styles.cardTitle, { color: colors.foreground, marginBottom: 12 }]}>Catalog</Text>
+              <CatalogPdfUpload
+                adminToken={adminToken}
+                onSessionExpired={() => setUploadError("Admin session expired. Please unlock again.")}
+              />
               {/* File upload card */}
               <View style={[styles.uploadCard, { backgroundColor: colors.card, borderColor: colors.border }]}>
                 <Text style={[styles.cardTitle, { color: colors.foreground }]}>📁 Import File</Text>
                 <Text style={[styles.cardHint, { color: colors.mutedForeground }]}>
                   Accepts: CSV, Excel (.xlsx/.xlsm), OpenDocument Spreadsheet (.ods){"\n"}
                   Required columns: vendor, catalog{"\n"}
-                  Optional: description, bin (or binLocation), barcodes (upc/ean/gtin){"\n"}
+                  Optional: description, bin location (including primary/secondary), barcodes, OP, OQ{"\n"}
                   Multiple bins per row: separate with ; or |{"\n"}
                   Multiple barcodes per row: separate with , ; or |
                 </Text>
                 <View style={{ flexDirection: "row", gap: 8, marginTop: 12 }}>
                   {([
                     ["full", "Full Catalog Import"],
-                    ["opoq", "Update OP/OQ Only"],
+                    ["selective", "Update Selected Columns"],
                   ] as const).map(([value, label]) => (
                     <Pressable
                       key={value}
+                      accessibilityRole="radio"
+                      accessibilityState={{ selected: importMode === value }}
                       onPress={() => {
                         handleImportModeChange(value);
                       }}
@@ -3397,19 +4196,88 @@ export default function UploadScreen() {
                     </Pressable>
                   ))}
                 </View>
-                {importMode === "opoq" ? (
-                  <Text style={[styles.cardHint, { color: colors.mutedForeground, marginTop: 8 }]}>
-                    Only OP/OQ values for known parts will change. Unknown rows are shown for review; rows with bins can optionally be added.
-                  </Text>
+                {importMode === "selective" ? (
+                  <View style={{ marginTop: 10 }}>
+                    <Text style={[styles.cardHint, { color: colors.mutedForeground, marginBottom: 7 }]}>
+                      Choose fields to update. OP/OQ is selected by default; Vendor and Catalog remain matching keys.
+                    </Text>
+                    <Pressable
+                      testID="select-update-fields"
+                      accessibilityRole="button"
+                      accessibilityLabel="Choose columns to update"
+                      accessibilityState={{ expanded: updateFieldMenuOpen }}
+                      onPress={() => setUpdateFieldMenuOpen(open => !open)}
+                      style={{
+                        minHeight: 44,
+                        paddingHorizontal: 12,
+                        borderWidth: 1,
+                        borderColor: colors.border,
+                        borderRadius: 8,
+                        backgroundColor: colors.muted,
+                        flexDirection: "row",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                      }}
+                    >
+                      <Text style={{ color: colors.foreground, fontSize: 13, fontFamily: "Inter_500Medium" }}>
+                        {selectedUpdateFields.length
+                          ? SELECTIVE_UPDATE_OPTIONS.filter(option => selectedUpdateFields.includes(option.value)).map(option => option.label).join(", ")
+                          : "Choose at least one field"}
+                      </Text>
+                      <Feather name={updateFieldMenuOpen ? "chevron-up" : "chevron-down"} size={16} color={colors.mutedForeground} />
+                    </Pressable>
+                    {updateFieldMenuOpen ? (
+                      <View style={{
+                        marginTop: 4,
+                        padding: 6,
+                        borderWidth: 1,
+                        borderColor: colors.border,
+                        borderRadius: 8,
+                        backgroundColor: colors.card,
+                      }}>
+                        {SELECTIVE_UPDATE_OPTIONS.map(option => {
+                          const checked = selectedUpdateFields.includes(option.value);
+                          return (
+                            <Pressable
+                              key={option.value}
+                              testID={`update-field-${option.value}`}
+                              accessibilityRole="checkbox"
+                              accessibilityLabel={option.label}
+                              accessibilityState={{ checked }}
+                              onPress={() => {
+                                setSelectedUpdateFields(current => checked
+                                  ? current.filter(field => field !== option.value)
+                                  : [...current, option.value]);
+                                setReplaceConfirmed(false);
+                                setUploadError(null);
+                              }}
+                              style={{ minHeight: 42, flexDirection: "row", alignItems: "center", gap: 10, paddingHorizontal: 8 }}
+                            >
+                              <View style={[
+                                styles.checkbox,
+                                {
+                                  borderColor: checked ? colors.primary : colors.border,
+                                  backgroundColor: checked ? colors.primary : "transparent",
+                                },
+                              ]}>
+                                {checked ? <Text style={{ color: colors.primaryForeground, fontSize: 11 }}>✓</Text> : null}
+                              </View>
+                              <Text style={{ color: colors.foreground, fontSize: 13 }}>{option.label}</Text>
+                            </Pressable>
+                          );
+                        })}
+                      </View>
+                    ) : null}
+                  </View>
                 ) : null}
 
                 <Pressable onPress={handlePickFile} style={[styles.pickBtn, { borderColor: colors.primary }]}>
                   <Text style={[styles.pickBtnText, { color: colors.primary }]}>
-                    📂 Choose CSV, Excel, or ODS File{importMode === "opoq" ? "s" : ""}
+                    📂 Choose CSV, Excel, or ODS File{importMode === "selective" ? "s" : ""}
                   </Text>
                 </Pressable>
 
-                {importMode === "opoq" && selectedImportFiles.length > 0 ? (
+                {importMode === "selective" && selectedImportFiles.length > 0 ? (
                   <View style={[styles.fileChip, { backgroundColor: colors.muted }]}>
                     {selectedImportFiles.map((file, index) => (
                       <Text key={`${index}-${file.name}`} style={[styles.fileChipText, { color: file.status === "failed" ? colors.destructive : colors.foreground }]}>
@@ -3470,54 +4338,61 @@ export default function UploadScreen() {
                   <Text style={[styles.cardTitle, { color: colors.foreground }]}>
                     Preview ({parsedRows.length} rows)
                   </Text>
-                  {importMode === "opoq" ? (
+                  {importMode === "selective" ? (
                     <View style={[styles.diffCard, { backgroundColor: colors.muted, marginBottom: 10 }]}>
-                      {opoqPreviewPending ? (
+                      {binDiffPending ? (
                         <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
                           <ActivityIndicator size="small" color={colors.primary} />
                           <Text style={[styles.diffText, { color: colors.mutedForeground }]}>Classifying known parts and review rows…</Text>
                         </View>
-                      ) : opoqPreview ? (
+                      ) : binDiff ? (
                         <>
                           <Text style={[styles.diffText, { color: colors.foreground }]}>
-                            Known parts to update: {opoqPreview.known}
+                            Known parts to update: {binDiff.rows.filter(row => row.known).length}
                           </Text>
                           <Text style={[styles.diffText, { color: colors.warning }]}>
-                            Unknown with bins: {opoqPreview.unknownWithBins} (eligible to add)
+                            Unknown rows: {binDiff.rows.filter(row => row.known === false).length} (never added unless selected)
                           </Text>
-                          <Text style={[styles.diffText, { color: colors.mutedForeground }]}>
-                            Unknown without bins: {opoqPreview.unknownWithoutBins} (skipped for review)
-                          </Text>
-                          {opoqPreview.unknownRows.map((row, index) => (
-                            <Pressable
-                              key={`${row.vendor}-${row.catalog}-${index}`}
-                              disabled={!row.hasBin}
-                              onPress={() => setSelectedUnknownRows((previous) => {
-                                const next = new Set(previous);
-                                if (next.has(index)) next.delete(index); else next.add(index);
-                                return next;
-                              })}
-                              style={{ flexDirection: "row", alignItems: "center", gap: 8, marginTop: 8, opacity: row.hasBin ? 1 : 0.55 }}
-                            >
-                              <View style={[styles.checkbox, { borderColor: row.hasBin ? colors.warning : colors.border, backgroundColor: selectedUnknownRows.has(index) ? colors.warning : "transparent" }]}>
-                                {selectedUnknownRows.has(index) ? <Text style={{ color: colors.primaryForeground, fontSize: 11 }}>✓</Text> : null}
-                              </View>
-                              <Text style={[styles.diffText, { color: colors.foreground, flex: 1 }]}>
-                                {row.vendor} {row.catalog} · OP {row.orderPurchase} / OQ {row.orderQuantity}{row.hasBin ? "" : " · no bin — review only"}
-                              </Text>
-                            </Pressable>
-                          ))}
+                          {parsedRows.map((row, index) => {
+                            if (binDiff.rows[index]?.known !== false) return null;
+                            const hasBin = row.binLocations.length > 0;
+                            const checked = selectedUnknownRows.has(index);
+                            return (
+                              <Pressable
+                                key={`${row.vendor}-${row.catalog}-${index}`}
+                                testID={`unknown-update-row-${index}`}
+                                disabled={!hasBin}
+                                accessibilityRole="checkbox"
+                                accessibilityState={{ checked, disabled: !hasBin }}
+                                accessibilityLabel={`${row.vendor} ${row.catalog}${hasBin ? " · eligible to add" : " · no bin — review only"}`}
+                                onPress={() => setSelectedUnknownRows(previous => {
+                                  const next = new Set(previous);
+                                  if (next.has(index)) next.delete(index); else next.add(index);
+                                  return next;
+                                })}
+                                style={{ flexDirection: "row", alignItems: "center", gap: 8, marginTop: 8, opacity: hasBin ? 1 : 0.55 }}
+                              >
+                                <View style={[styles.checkbox, { borderColor: hasBin ? colors.warning : colors.border, backgroundColor: checked ? colors.warning : "transparent" }]}>
+                                  {checked ? <Text style={{ color: colors.primaryForeground, fontSize: 11 }}>✓</Text> : null}
+                                </View>
+                                <Text style={[styles.diffText, { color: colors.foreground, flex: 1 }]}>
+                                  {row.vendor} {row.catalog} · {row.description || row.binLocations.join(", ") || row.barcodes.join(", ")}
+                                  {hasBin ? " · eligible to add" : " · no bin — review only"}
+                                </Text>
+                              </Pressable>
+                            );
+                          })}
                         </>
-                      ) : opoqPreviewFailed ? (
-                        <Text style={[styles.diffText, { color: colors.destructive }]}>Could not preview OP/OQ updates. Re-select the file to retry.</Text>
+                      ) : binDiffFailed ? (
+                        <Text style={[styles.diffText, { color: colors.destructive }]}>{uploadError ?? "Could not preview selected-column updates. Re-select the file to retry."}</Text>
                       ) : null}
                     </View>
                   ) : null}
 
-                  {importMode === "full" ? (() => {
+                  {(() => {
                     const hasBarcodes = parsedRows.some(r => r.barcodes.length > 0);
                     return (
-                      <>
+                      <WebTableViewport>
                         <View style={[styles.previewHeaderRow, { backgroundColor: colors.muted }]}>
                           {["VENDOR", "CATALOG", "DESCRIPTION", "BIN"].map(h => (
                             <Text
@@ -3615,9 +4490,9 @@ export default function UploadScreen() {
                             </View>
                           );
                         })}
-                      </>
+                      </WebTableViewport>
                     );
-                  })() : null}
+                  })()}
 
                   {parsedRows.length > 8 ? (
                     <Text style={[styles.moreRows, { color: colors.mutedForeground }]}>
@@ -3626,12 +4501,12 @@ export default function UploadScreen() {
                   ) : null}
 
                   {/* Bin diff summary / warning */}
-                  {importMode === "full" && binDiffPending ? (
+                  {binDiffPending ? (
                     <View style={[styles.diffCard, { backgroundColor: colors.muted }]}>
                       <ActivityIndicator size="small" color={colors.primary} />
                       <Text style={[styles.diffText, { color: colors.mutedForeground, marginLeft: 8 }]}>Checking for bin conflicts…</Text>
                     </View>
-                  ) : importMode === "full" && binDiff ? (
+                  ) : binDiff ? (
                     <>
                       {/* Summary chips */}
                       <View style={styles.diffSummaryRow}>
@@ -3845,7 +4720,7 @@ export default function UploadScreen() {
                   ) : null}
 
                   {/* Preview failed — hard block with retry hint */}
-                  {importMode === "full" && binDiffFailed ? (
+                  {binDiffFailed ? (
                     <View style={[styles.diffCard, { backgroundColor: colors.destructive + "15", borderColor: colors.destructive + "44", borderWidth: 1, marginTop: 10 }]}>
                       <Text style={[styles.diffText, { color: colors.destructive }]}>
                         ⚠ Could not check for bin conflicts. Upload is disabled until the check succeeds. Please re-select the file, re-paste, or re-authenticate and try again.
@@ -3869,21 +4744,16 @@ export default function UploadScreen() {
                     </View>
                   ) : null}
                   {(() => {
-                    const pendingReplacements = importMode === "full" && binDiff
+                    const pendingReplacements = binDiff
                       ? activeReplacementCount(binDiff.willReplaceBins, skipBinRows, binDiff.rows)
                       : 0;
                     const needsConfirm = pendingReplacements > 0 && !replaceConfirmed;
-                    const hasConflicts = importMode === "full" && binDiff ? binDiff.willBarcodeConflicts > 0 : false;
+                    const hasConflicts = binDiff ? binDiff.willBarcodeConflicts > 0 : false;
                     // Block upload if preview hasn't been fetched yet (pending or failed)
-                    const previewRequired = importMode === "opoq"
-                      ? opoqPreviewPending || opoqPreviewFailed || opoqPreview === null
-                      : binDiffPending || binDiffFailed || binDiff === null;
-                    const isDisabled = uploadPending || restoredImportNeedsReview || previewRequired || needsConfirm || hasConflicts;
-                    const btnLabel = importMode === "opoq"
-                      ? opoqPreviewPending
-                        ? "Checking OP/OQ updates…"
-                        : `Update OP/OQ (${opoqPreview?.known ?? 0})`
-                      : binDiffPending
+                    const previewRequired = binDiffPending || binDiffFailed || binDiff === null;
+                    const noSelectedFields = importMode === "selective" && selectedUpdateFields.length === 0;
+                    const isDisabled = uploadPending || restoredImportNeedsReview || previewRequired || needsConfirm || hasConflicts || noSelectedFields;
+                    const btnLabel = binDiffPending
                       ? "Checking conflicts…"
                       : hasConflicts
                         ? `✕ Fix ${binDiff!.willBarcodeConflicts} barcode conflict${binDiff!.willBarcodeConflicts !== 1 ? "s" : ""} to upload`
@@ -3891,7 +4761,11 @@ export default function UploadScreen() {
                           ? "Review restored import before upload"
                         : needsConfirm
                           ? "✓ Confirm replacement to upload"
-                          : `⬆️ Upload ${parsedRows.length} Items`;
+                          : noSelectedFields
+                            ? "Choose at least one field"
+                            : importMode === "selective"
+                              ? `Update selected columns (${binDiff?.rows.filter(row => row.known).length ?? 0} known)`
+                              : `⬆️ Upload ${parsedRows.length} Items`;
                     return (
                       <Pressable
                         onPress={handleUpload}
@@ -3960,23 +4834,32 @@ export default function UploadScreen() {
               </View>
 
             </ScrollView>
-          ) : activeSection === "enrichment" ? (
-            /* ── AI & Enrichment section ─────────────────────────────── */
-            <ScrollView
-              style={styles.adminScroll}
-              contentContainerStyle={{ padding: 16, paddingBottom: bottomClearance }}
+          ) : (
+            <FlatList
+              ref={warehouseListRef}
+              data={inventoryVisible ? inventory : []}
+              keyExtractor={item => String(item.id)}
+              renderItem={({ item }) => (
+                <InventoryRow item={item} colors={colors} onEditBins={setBinEditorItem} />
+              )}
+              contentContainerStyle={{ paddingBottom: bottomClearance }}
               keyboardShouldPersistTaps="handled"
               keyboardDismissMode="interactive"
-            >
-                    {/* PDF Catalog Import */}
-                    <CatalogPdfUpload
-                      adminToken={adminToken}
-                      onSessionExpired={() => {
-                        logoutAdmin();
-                        setUploadError("Admin session expired. Please unlock again.");
-                      }}
-                    />
-
+              scrollEventThrottle={100}
+              onScroll={(e) => setAddpartScrollY(e.nativeEvent.contentOffset.y)}
+              ListHeaderComponent={
+                <View style={{ padding: 16 }}>
+              {/* AI & Enrichment section. State and polling belong to the screen,
+                  not the selected workflow. Use an element header to avoid remounts. */}
+              {enrichmentVisible ? <>
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel="Enrich All"
+                      onPress={() => handleEnrich()}
+                      style={[styles.enrichSmallBtn, { backgroundColor: colors.primary, marginBottom: 12 }]}
+                    >
+                      <Text style={[styles.enrichSmallText, { color: colors.primaryForeground }]}>🤖 Enrich All</Text>
+                    </Pressable>
                     {/* Bulk Enrichment Coverage */}
                     <View style={[styles.enrichCard, { backgroundColor: colors.card, borderColor: colors.border }]}>
                       <Text style={[styles.cardTitle, { color: colors.foreground }]}>📊 Enrichment Coverage</Text>
@@ -4032,18 +4915,20 @@ export default function UploadScreen() {
                           <View style={[styles.bulkStatusRow]}>
                             <ActivityIndicator size="small" color={colors.primary} />
                             <Text style={[styles.aiWorkingText, { color: colors.primary, marginLeft: 8, flex: 1 }]}>
-                              {bulkJobStatus.stopRequested ? "Stopping after current batch…" : "AI enrichment is running…"}
+                              {bulkJobStatus.status === "stopping" || bulkJobStatus.stopRequested
+                                ? "Stop requested — finishing current batch…"
+                                : "AI enrichment is running…"}
                             </Text>
                             <Pressable
                               onPress={handleStopBulkEnrich}
-                              disabled={bulkStopPending || bulkJobStatus.stopRequested}
-                              style={[styles.stopBtn, { borderColor: (bulkStopPending || bulkJobStatus.stopRequested) ? colors.border : colors.destructive }]}
+                              disabled={bulkStopPending || bulkJobStatus.status === "stopping" || bulkJobStatus.stopRequested}
+                              style={[styles.stopBtn, { borderColor: (bulkStopPending || bulkJobStatus.status === "stopping" || bulkJobStatus.stopRequested) ? colors.border : colors.destructive }]}
                             >
                               {bulkStopPending ? (
                                 <ActivityIndicator size="small" color={colors.destructive} />
                               ) : (
-                                <Text style={[styles.stopBtnText, { color: bulkJobStatus.stopRequested ? colors.mutedForeground : colors.destructive }]}>
-                                  {bulkJobStatus.stopRequested ? "Stopping…" : "Stop"}
+                                <Text style={[styles.stopBtnText, { color: bulkJobStatus.status === "stopping" || bulkJobStatus.stopRequested ? colors.mutedForeground : colors.destructive }]}>
+                                  {bulkJobStatus.status === "stopping" || bulkJobStatus.stopRequested ? "Stopping…" : "Stop"}
                                 </Text>
                               )}
                             </Pressable>
@@ -4067,17 +4952,53 @@ export default function UploadScreen() {
                         </View>
                       ) : null}
                       {bulkJobStatus && !bulkJobStatus.running && bulkJobStatus.finishedAt ? (
-                        <View style={[styles.doneCard, { backgroundColor: colors.success + "11" }]}>
-                          <Text style={[styles.doneText, { color: colors.success }]}>
-                            ✓ Last run: {bulkJobStatus.processed.toLocaleString()} processed
+                        <View
+                          style={[
+                            styles.doneCard,
+                            {
+                              backgroundColor:
+                                bulkJobStatus.status === "completed"
+                                  ? colors.success + "11"
+                                  : bulkJobStatus.status === "cancelled"
+                                    ? colors.warning + "11"
+                                    : colors.destructive + "11",
+                            },
+                          ]}
+                        >
+                          <Text
+                            style={[
+                              styles.doneText,
+                              {
+                                color:
+                                  bulkJobStatus.status === "completed"
+                                    ? colors.success
+                                    : bulkJobStatus.status === "cancelled"
+                                      ? colors.warning
+                                      : colors.destructive,
+                              },
+                            ]}
+                          >
+                            {bulkJobStatus.status === "completed"
+                              ? "✓ Completed"
+                              : bulkJobStatus.status === "cancelled"
+                                ? "⏹ Cancelled"
+                                : "⚠ Failed"}
+                            {`: ${bulkJobStatus.processed.toLocaleString()} processed`}
                             {bulkJobStatus.errors > 0 ? `, ${bulkJobStatus.errors} errors` : ""}
                           </Text>
                         </View>
                       ) : null}
-                      {(bulkJobStatus?.lastError || bulkEnrichError) ? (
+                      {bulkEnrichError ? (
                         <View style={[styles.doneCard, { backgroundColor: colors.destructive + "11" }]}>
                           <Text style={[styles.doneText, { color: colors.destructive }]}>
-                            ⚠ {bulkEnrichError ?? bulkJobStatus?.lastError}
+                            ⚠ {bulkEnrichError}
+                          </Text>
+                        </View>
+                      ) : null}
+                      {bulkJobStatus?.lastError && !bulkEnrichError ? (
+                        <View style={[styles.doneCard, { backgroundColor: colors.destructive + "11" }]}>
+                          <Text style={[styles.doneText, { color: colors.destructive }]}>
+                            ⚠ {bulkJobStatus.lastError}
                           </Text>
                         </View>
                       ) : null}
@@ -4212,7 +5133,7 @@ export default function UploadScreen() {
                     <View style={[styles.enrichCard, { backgroundColor: colors.card, borderColor: colors.border }]}>
                       <Text style={[styles.cardTitle, { color: colors.foreground }]}>🔤 Expand Descriptions</Text>
                       <Text style={[styles.cardHint, { color: colors.mutedForeground }]}>
-                        AI expands up to 50 abbreviated part descriptions at a time into plain English. Review and save each result individually.
+                        AI expands up to 50 abbreviated part descriptions at a time into plain English. Results above 70% confidence are saved automatically; results at 70% or below stay pending so you can save or discard them.
                       </Text>
 
                       {/* "AI is working" banner — initial connecting phase */}
@@ -4385,8 +5306,9 @@ export default function UploadScreen() {
                       </Pressable>
                     </View>
 
+              </> : null}
               {/* AI Status card — moved from Data Import */}
-              {isAdmin && adminToken ? (
+              {setupVisible && isAdmin && adminToken ? (
               <View style={[styles.uploadCard, { backgroundColor: colors.card, borderColor: colors.border }]}>
                 {aiControlAnnouncement ? (
                   <Text
@@ -4613,22 +5535,9 @@ export default function UploadScreen() {
               </View>
               ) : null}
 
-            </ScrollView>
-          ) : activeSection === "warehouse" ? (
-            /* ── Warehouse section ───────────────────────────────────── */
-            <View style={{ flex: 1 }}>
-              <FlatList
-                data={inventory}
-                keyExtractor={item => String(item.id)}
-                renderItem={({ item }) => (
-                  <InventoryRow item={item} colors={colors} onEditBins={setBinEditorItem} />
-                )}
-                contentContainerStyle={{ paddingBottom: 120 }}
-                scrollEventThrottle={100}
-                onScroll={(e) => setAddpartScrollY(e.nativeEvent.contentOffset.y)}
-                ListHeaderComponent={
-                  <View>
-                    <View style={{ padding: 16 }}>
+                    {/* Warehouse section */}
+                    <View>
+                      {scanningVisible ? <>
                       {/* Shelf Catalog Entry */}
                       <Pressable
                         onPress={() => setShelfEntryOpen(true)}
@@ -4655,8 +5564,9 @@ export default function UploadScreen() {
                         </View>
                         <Feather name="chevron-right" size={20} color={colors.success} />
                       </Pressable>
+                      </> : null}
                       {/* Measure Part */}
-                      {lidarSupported && isAdmin && adminToken ? (
+                      {inventoryVisible && isAdmin && adminToken ? (
                         <Pressable
                           onPress={() => setMeasureVisible(true)}
                           style={[styles.shelfEntryBanner, { backgroundColor: colors.foreground + "0D", borderColor: colors.foreground + "33", marginTop: 10 }]}
@@ -4664,7 +5574,7 @@ export default function UploadScreen() {
                           <View style={{ flex: 1 }}>
                             <Text style={[styles.shelfEntryTitle, { color: colors.foreground }]}>📐 Measure Part</Text>
                             <Text style={[styles.shelfEntryHint, { color: colors.mutedForeground }]}>
-                              Use LiDAR or AI photo estimation to capture part dimensions.
+                              Use AI photo estimation to capture part dimensions.
                             </Text>
                           </View>
                           <Feather name="maximize" size={20} color={colors.foreground} />
@@ -4672,6 +5582,7 @@ export default function UploadScreen() {
                       ) : null}
                     </View>
                     {/* ── Scan to Assign Barcode section heading ── */}
+                    {scanningVisible ? <>
                     <View style={{ paddingHorizontal: 16, paddingTop: 20, paddingBottom: 4 }}>
                       <View style={{ flexDirection: "row", alignItems: "center", gap: 8, marginBottom: 4 }}>
                         <View style={{ flex: 1, height: 1, backgroundColor: colors.border }} />
@@ -4685,13 +5596,31 @@ export default function UploadScreen() {
                       </Text>
                     </View>
                     <BarcodeAddPart scrollY={addpartScrollY} />
-                    <AddPartForm
-                      adminToken={adminToken}
-                      onSuccess={() => { inventoryQuery.refetch(); setMeasuredDims(null); }}
-                      initialDimensions={measuredDims}
-                    />
+                    </> : null}
+                    {inventoryVisible ? <>
+                    <View
+                      onLayout={(event) => {
+                        const offset = event.nativeEvent.layout.y;
+                        manualAddFormOffsetRef.current = offset;
+                        if (!manualAddFocusPendingRef.current) return;
+                        manualAddFocusPendingRef.current = false;
+                        requestAnimationFrame(() => {
+                          warehouseListRef.current?.scrollToOffset({ offset, animated: true });
+                        });
+                      }}
+                    >
+                      <AddPartForm
+                        adminToken={adminToken}
+                        onSuccess={(item) => {
+                          inventoryQuery.refetch();
+                          setMeasuredDims(null);
+                          searchRefreshEvent.emit(item);
+                        }}
+                        initialDimensions={measuredDims}
+                      />
+                    </View>
                     <View style={{ padding: 16 }}>
-                      {/* Inventory header */}
+                    {/* Inventory header */}
                       {isInitialInventoryLoading ? (
                         <View style={styles.loadingContainer}>
                           <ActivityIndicator size="large" color={colors.primary} />
@@ -4734,12 +5663,6 @@ export default function UploadScreen() {
                                 ) : (
                                   <Text style={[styles.exportCsvText, { color: colors.primary }]}>⬇ Export CSV</Text>
                                 )}
-                              </Pressable>
-                              <Pressable
-                                onPress={() => handleEnrich()}
-                                style={[styles.enrichSmallBtn, { backgroundColor: colors.primary }]}
-                              >
-                                <Text style={[styles.enrichSmallText, { color: colors.primaryForeground }]}>🤖 Enrich All</Text>
                               </Pressable>
                             </View>
                           </View>
@@ -4785,7 +5708,9 @@ export default function UploadScreen() {
                         </View>
                       ) : null}
                     </View>
-                    {/* SQL Query — moved from Ask Database tab */}
+                    </> : null}
+                    {/* SQL Query — People & System operations */}
+                    {operationsVisible ? (
                     <View style={{ padding: 16, paddingTop: 0 }}>
                       <View style={[styles.queryCard, { backgroundColor: colors.card, borderColor: colors.border }]}>
                         <Text style={[styles.cardTitle, { color: colors.foreground }]}>🔍 SQL Query</Text>
@@ -5013,62 +5938,13 @@ export default function UploadScreen() {
                         ) : null}
                       </View>
                     </View>
-                  </View>
-                }
-                ListEmptyComponent={!inventoryQuery.isLoading && !inventoryQuery.isError ? (
-                  <View style={styles.emptyContainer}>
-                    <Text style={styles.emptyEmoji}>📦</Text>
-                    <Text accessibilityRole="header" accessibilityLiveRegion="polite" style={[styles.emptyTitle, { color: colors.foreground }]}>No Inventory</Text>
-                    <Text style={[styles.emptyHint, { color: colors.mutedForeground }]}>
-                      Upload a CSV or Excel file to add inventory items.
-                    </Text>
-                    <Pressable
-                      accessibilityLabel="Go to Import"
-                      accessibilityRole="button"
-                      onPress={() => selectActiveSection("import")}
-                      style={[styles.goUploadBtn, { backgroundColor: colors.primary }]}
-                    >
-                      <Text style={[styles.goUploadText, { color: colors.primaryForeground }]}>Go to Import</Text>
-                    </Pressable>
-                  </View>
-                ) : null}
-                ListFooterComponent={() =>
-                  hasMoreInventory ? (
-                    <Pressable
-                      accessibilityLabel={`Load next inventory page, page ${inventoryPage + 1}`}
-                      accessibilityRole="button"
-                      accessibilityState={{ busy: inventoryQuery.isFetching }}
-                      disabled={inventoryQuery.isFetching}
-                      onPress={() => setInventoryPage(p => p + 1)}
-                      style={[styles.loadMoreBtn, { borderColor: colors.border }]}
-                    >
-                      <Text style={[styles.loadMoreText, { color: colors.primary }]}>
-                        {inventoryQuery.isFetching ? "Loading…" : "Load More"}
-                      </Text>
-                    </Pressable>
-                  ) : inventory.length > 0 && !isLaterInventoryPageError && !isLaterInventoryPageLoading ? (
-                    <Text
-                      accessibilityLiveRegion="polite"
-                      style={[styles.inventoryPageStatus, { color: colors.mutedForeground }]}
-                    >
-                      All inventory items loaded.
-                    </Text>
-                  ) : null
-                }
-              />
-            </View>
-          ) : (
-            /* ── People & System section ─────────────────────────────── */
-            <ScrollView
-              style={styles.adminScroll}
-              contentContainerStyle={{ padding: 16, paddingBottom: bottomClearance }}
-              keyboardShouldPersistTaps="handled"
-              keyboardDismissMode="interactive"
-            >
+                    ) : null}
+            {/* ── People & System section ─────────────────────────────── */}
+            {activeSection === "people" ? <>
               {/* Navigation rows */}
               <View style={[styles.queryCard, { backgroundColor: colors.card, borderColor: colors.border, marginBottom: 14 }]}>
                 <Text style={[styles.cardTitle, { color: colors.foreground, marginBottom: 8 }]}>🔗 Navigation</Text>
-                <Pressable
+                {workflowTabs.people === "analytics" ? <Pressable
                   onPress={() => router.push("/admin")}
                   accessibilityRole="button"
                   accessibilityLabel="Open Admin Dashboard"
@@ -5076,8 +5952,8 @@ export default function UploadScreen() {
                 >
                   <Text style={[hubStyles.navRowText, { color: colors.foreground }]}>🏠 Admin Dashboard</Text>
                   <Feather name="chevron-right" size={16} color={colors.mutedForeground} />
-                </Pressable>
-                <Pressable
+                </Pressable> : null}
+                {workflowTabs.people === "people" ? <Pressable
                   onPress={() => router.push("/admin-inbox")}
                   accessibilityRole="button"
                   accessibilityLabel="Open Admin Inbox"
@@ -5085,7 +5961,8 @@ export default function UploadScreen() {
                 >
                   <Text style={[hubStyles.navRowText, { color: colors.foreground }]}>📬 Inbox</Text>
                   <Feather name="chevron-right" size={16} color={colors.mutedForeground} />
-                </Pressable>
+                </Pressable> : null}
+                {operationsVisible ? <>
                 <Pressable
                   onPress={() => router.push("/ai-log")}
                   accessibilityRole="button"
@@ -5104,7 +5981,378 @@ export default function UploadScreen() {
                   <Text style={[hubStyles.navRowText, { color: colors.foreground }]}>🔍 Audit Log</Text>
                   <Feather name="chevron-right" size={16} color={colors.mutedForeground} />
                 </Pressable>
+                </> : null}
               </View>
+              </> : null}
+              {operationsVisible ? <>
+              {/* ── Database Backup ─── */}
+              <View
+                style={[
+                  styles.queryCard,
+                  { backgroundColor: colors.card, borderColor: colors.border, marginBottom: 14 },
+                ]}
+              >
+                <Text style={[styles.cardTitle, { color: colors.foreground }]}>🗄 Database Backup</Text>
+                <Text style={[styles.cardHint, { color: colors.mutedForeground }]}>
+                  Create a full inventory snapshot in private backup storage. The API server continues the backup if you leave or close the app.
+                </Text>
+                <Text
+                  accessibilityLiveRegion="polite"
+                  style={styles.srOnly}
+                >
+                  {manualBackupAnnouncement ?? ""}
+                </Text>
+                {manualBackupError ? (
+                  <View
+                    accessibilityRole="alert"
+                    style={[styles.doneCard, { backgroundColor: colors.destructive + "11", marginTop: 10 }]}
+                  >
+                    <Text style={[styles.doneText, { color: colors.destructive }]}>⚠ {manualBackupError}</Text>
+                  </View>
+                ) : null}
+                {manualBackupStatus?.status === "running" ? (
+                  <View
+                    accessibilityLiveRegion="polite"
+                    style={[
+                      styles.aiWorkingBanner,
+                      { backgroundColor: colors.primary + "18", borderColor: colors.primary + "40", marginTop: 10 },
+                    ]}
+                  >
+                    <ActivityIndicator size="small" color={colors.primary} />
+                    <Text style={[styles.aiWorkingText, { color: colors.primary, flex: 1 }]}>
+                      Backup in progress
+                    </Text>
+                  </View>
+                ) : null}
+                {manualBackupStatus?.status === "completed" && manualBackupStatus.finishedAt ? (
+                  <View
+                    accessibilityLiveRegion="polite"
+                    style={[styles.doneCard, { backgroundColor: colors.success + "11", marginTop: 10 }]}
+                  >
+                    <Text style={[styles.doneText, { color: colors.success }]}>
+                      ✓ Completed {formatManualBackupDate(manualBackupStatus.finishedAt)}
+                    </Text>
+                    <Text style={[styles.doneText, { color: colors.success, marginTop: 4 }]}>
+                      {manualBackupStatus.rowCount?.toLocaleString() ?? "0"} rows backed up
+                    </Text>
+                  </View>
+                ) : null}
+                {manualBackupStatus?.persistence === "unavailable" && manualBackupStatus.warning ? (
+                  <View
+                    accessibilityRole="alert"
+                    style={[styles.doneCard, { backgroundColor: colors.destructive + "11", marginTop: 10 }]}
+                  >
+                    <Text style={[styles.doneText, { color: colors.destructive }]}>
+                      ⚠ Status saving unavailable
+                    </Text>
+                    <Text style={[styles.doneText, { color: colors.destructive, marginTop: 4 }]}>
+                      {manualBackupStatus.warning}
+                    </Text>
+                  </View>
+                ) : null}
+                {manualBackupStatus?.status === "failed" ? (
+                  <View
+                    accessibilityRole="alert"
+                    style={[styles.doneCard, { backgroundColor: colors.destructive + "11", marginTop: 10 }]}
+                  >
+                    <Text style={[styles.doneText, { color: colors.destructive }]}>
+                      ⚠ Backup failed — retry is available.
+                    </Text>
+                    {manualBackupStatus.error ? (
+                      <Text style={[styles.doneText, { color: colors.destructive, marginTop: 4 }]}>
+                        {manualBackupStatus.error}
+                      </Text>
+                    ) : null}
+                  </View>
+                ) : null}
+                <Animated.View style={{ transform: [{ scale: manualBackupPressAnim }] }}>
+                  <Pressable
+                  onPress={confirmManualBackup}
+                  disabled={manualBackupPending || manualBackupStatus?.status === "running"}
+                  accessibilityRole="button"
+                  accessibilityLabel={
+                    manualBackupStatus?.status === "running"
+                      ? "Database backup in progress"
+                      : manualBackupStatus?.status === "failed"
+                        ? "Retry database backup"
+                        : "Start database backup"
+                  }
+                  accessibilityState={{
+                    disabled: manualBackupPending || manualBackupStatus?.status === "running",
+                    busy: manualBackupPending,
+                  }}
+                  style={[
+                    styles.enrichBtn,
+                    {
+                      backgroundColor:
+                        manualBackupPending || manualBackupStatus?.status === "running"
+                          ? colors.muted
+                          : colors.primary,
+                      marginTop: 12,
+                    },
+                  ]}
+                >
+                  {manualBackupPending ? (
+                    <ActivityIndicator color={colors.primaryForeground} />
+                  ) : (
+                    <Text style={[styles.enrichBtnText, { color: colors.primaryForeground }]}>
+                      {manualBackupStatus?.status === "running"
+                        ? "⏳ Backup Running…"
+                        : manualBackupStatus?.status === "failed"
+                          ? "Retry Database Backup"
+                          : "Start Database Backup"}
+                    </Text>
+                  )}
+                  </Pressable>
+                </Animated.View>
+              </View>
+              {/* ── Database Backup History ─── */}
+              <View
+                style={[
+                  styles.queryCard,
+                  { backgroundColor: colors.card, borderColor: colors.border, marginBottom: 14 },
+                ]}
+              >
+                <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                  <Text style={[styles.cardTitle, { color: colors.foreground }]}>Backup History</Text>
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel="Refresh database backup history"
+                    accessibilityState={{ busy: manualBackupHistoryLoading }}
+                    disabled={manualBackupHistoryLoading}
+                    onPress={() => requestBackupHistory()}
+                    style={[styles.queryExportBtn, { borderColor: colors.border }]}
+                  >
+                    {manualBackupHistoryLoading ? (
+                      <ActivityIndicator size="small" color={colors.primary} />
+                    ) : (
+                      <Text style={[styles.queryExportBtnText, { color: colors.primary }]}>Refresh</Text>
+                    )}
+                  </Pressable>
+                </View>
+                <Text style={[styles.cardHint, { color: colors.mutedForeground }]}>
+                  Manual backup attempts recorded by approved administrators. Private storage paths and database settings are never shown.
+                </Text>
+                {manualBackupHistoryError ? (
+                  <View accessibilityRole="alert" style={[styles.doneCard, { backgroundColor: colors.destructive + "11", marginTop: 10 }]}>
+                    <Text style={[styles.doneText, { color: colors.destructive }]}>⚠ {manualBackupHistoryError}</Text>
+                  </View>
+                ) : null}
+                {manualBackupHistoryLoading && manualBackupHistory.length === 0 ? (
+                  <View style={{ alignItems: "center", paddingVertical: 18 }}>
+                    <ActivityIndicator size="small" color={colors.primary} />
+                    <Text style={[styles.cardHint, { color: colors.mutedForeground, marginTop: 8 }]}>Loading backup history…</Text>
+                  </View>
+                ) : manualBackupHistory.length === 0 ? (
+                  <Text style={[styles.cardHint, { color: colors.mutedForeground, marginTop: 12 }]}>
+                    No manual backups have been recorded yet.
+                  </Text>
+                ) : (
+                  <View style={{ gap: 8, marginTop: 12 }}>
+                    {manualBackupHistory.map((entry) => {
+                      const completed = entry.outcome === "completed";
+                      return (
+                        <View
+                          key={entry.id}
+                          style={{
+                            borderWidth: 1,
+                            borderColor: colors.border,
+                            borderRadius: 10,
+                            padding: 10,
+                            backgroundColor: colors.background,
+                          }}
+                        >
+                          <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                            <Text style={{ color: completed ? colors.success : colors.destructive, fontFamily: "Inter_600SemiBold" }}>
+                              {completed ? "Completed" : "Failed"}
+                            </Text>
+                            <Text style={{ color: colors.mutedForeground, fontSize: 12 }}>
+                              {formatManualBackupDate(entry.createdAt)}
+                            </Text>
+                          </View>
+                          <Text style={[styles.cardHint, { color: colors.foreground, marginTop: 6 }]}>
+                            {entry.rowCount === null ? "Row count unavailable" : `${entry.rowCount.toLocaleString()} rows`}
+                          </Text>
+                          <Text
+                            style={[styles.cardHint, { color: colors.mutedForeground, marginTop: 3 }]}
+                            numberOfLines={1}
+                            accessibilityLabel={`Snapshot ID ${entry.snapshotId}`}
+                          >
+                            Snapshot {entry.snapshotId}
+                          </Text>
+                          <Text
+                            style={[styles.cardHint, { color: colors.mutedForeground, marginTop: 3 }]}
+                            numberOfLines={1}
+                            accessibilityLabel={`Started by administrator ${entry.adminClerkUserId}`}
+                          >
+                            Started by {entry.adminClerkUserId}
+                          </Text>
+                        </View>
+                      );
+                    })}
+                    {manualBackupHistoryNextCursor !== null ? (
+                      <Pressable
+                        accessibilityRole="button"
+                        accessibilityLabel="Load more database backup history"
+                        accessibilityState={{ busy: manualBackupHistoryLoadingMore }}
+                        disabled={manualBackupHistoryLoadingMore}
+                        onPress={() => requestBackupHistory(true)}
+                        style={[styles.loadMoreBtn, { borderColor: colors.border }]}
+                      >
+                        {manualBackupHistoryLoadingMore ? (
+                          <ActivityIndicator size="small" color={colors.primary} />
+                        ) : (
+                          <Text style={[styles.loadMoreText, { color: colors.primary }]}>Load More</Text>
+                        )}
+                      </Pressable>
+                    ) : null}
+                  </View>
+                )}
+              </View>
+              </> : null}
+              {enrichmentVisible ? <>
+              {/* ── Database Description Expansion ─── */}
+              <View style={[styles.queryCard, { backgroundColor: colors.card, borderColor: colors.border, marginBottom: 14 }]}>
+                <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", marginBottom: 4 }}>
+                  <Text style={[styles.cardTitle, { color: colors.foreground }]}>📝 Database Description Expansion</Text>
+                  {descriptionExpansionJobStatus?.running ? (
+                    <View style={{ backgroundColor: colors.primary + "18", borderRadius: 12, paddingHorizontal: 9, paddingVertical: 4 }}>
+                      <Text style={{ color: colors.primary, fontSize: 11, fontFamily: "Inter_600SemiBold" }}>
+                        {descriptionExpansionJobStatus.status === "stopping" || descriptionExpansionJobStatus.stopRequested
+                          ? "Stopping"
+                          : "Running"}
+                      </Text>
+                    </View>
+                  ) : null}
+                </View>
+                <Text style={[styles.cardHint, { color: colors.mutedForeground }]}>
+                  Processes only inventory rows missing an expanded description. Existing descriptions are never overwritten, and only AI results with 70% confidence or higher are saved. Lower-confidence results are discarded and never enter manual review.
+                </Text>
+                {descriptionExpansionError ? (
+                  <View accessibilityRole="alert" style={[styles.doneCard, { backgroundColor: colors.destructive + "11", marginTop: 10 }]}>
+                    <Text style={[styles.doneText, { color: colors.destructive }]}>⚠ {descriptionExpansionError}</Text>
+                  </View>
+                ) : null}
+                {descriptionExpansionJobStatus ? (
+                  <>
+                    <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8, marginTop: 12 }}>
+                      {[
+                        ["Total", descriptionExpansionJobStatus.total ?? "—"],
+                        ["Processed", descriptionExpansionJobStatus.processed],
+                        ["Saved", descriptionExpansionJobStatus.saved],
+                        ["Discarded", descriptionExpansionJobStatus.discarded],
+                        ["Failed", descriptionExpansionJobStatus.errors],
+                        ["Remaining", descriptionExpansionJobStatus.remaining ?? "—"],
+                      ].map(([label, value]) => (
+                        <View key={String(label)} style={[styles.statChip, { backgroundColor: colors.muted, minWidth: 86, flexGrow: 1 }]}>
+                          <Text style={[styles.statValue, { color: colors.foreground }]}>{typeof value === "number" ? value.toLocaleString() : value}</Text>
+                          <Text style={[styles.statLabel, { color: colors.mutedForeground }]}>{label}</Text>
+                        </View>
+                      ))}
+                    </View>
+                    {descriptionExpansionJobStatus.total != null && descriptionExpansionJobStatus.total > 0 ? (
+                      <View style={[styles.progressBar, { backgroundColor: colors.muted, marginTop: 10 }]}>
+                        <View
+                          style={[
+                            styles.progressFill,
+                            {
+                              backgroundColor: colors.success,
+                              width: `${Math.min(100, Math.round((descriptionExpansionJobStatus.processed / descriptionExpansionJobStatus.total) * 100))}%`,
+                            },
+                          ]}
+                        />
+                      </View>
+                    ) : null}
+                    {descriptionExpansionJobStatus.running ? (
+                      <View style={[styles.aiWorkingBanner, { backgroundColor: colors.primary + "18", borderColor: colors.primary + "40", marginTop: 10 }]}>
+                        <ActivityIndicator size="small" color={colors.primary} />
+                        <Text style={[styles.aiWorkingText, { color: colors.primary, flex: 1 }]}>
+                          {descriptionExpansionJobStatus.status === "stopping" || descriptionExpansionJobStatus.stopRequested
+                            ? "Stop requested — finishing the current batch…"
+                            : "Expanding missing descriptions…"}
+                        </Text>
+                        <Pressable
+                          onPress={handleStopDescriptionExpansion}
+                          disabled={descriptionExpansionStopPending || descriptionExpansionJobStatus.status === "stopping" || descriptionExpansionJobStatus.stopRequested}
+                          accessibilityRole="button"
+                          accessibilityLabel="Stop database description expansion"
+                          style={[styles.stopBtn, { borderColor: descriptionExpansionStopPending ? colors.border : colors.destructive }]}
+                        >
+                          {descriptionExpansionStopPending ? (
+                            <ActivityIndicator size="small" color={colors.destructive} />
+                          ) : (
+                            <Text style={[styles.stopBtnText, { color: colors.destructive }]}>Stop</Text>
+                          )}
+                        </Pressable>
+                      </View>
+                    ) : descriptionExpansionJobStatus.finishedAt ? (
+                      <View
+                        style={[
+                          styles.doneCard,
+                          {
+                            backgroundColor:
+                              descriptionExpansionJobStatus.status === "completed"
+                                ? colors.success + "11"
+                                : descriptionExpansionJobStatus.status === "cancelled"
+                                  ? colors.warning + "11"
+                                  : colors.destructive + "11",
+                            marginTop: 10,
+                          },
+                        ]}
+                      >
+                        <Text
+                          style={[
+                            styles.doneText,
+                            {
+                              color:
+                                descriptionExpansionJobStatus.status === "completed"
+                                  ? colors.success
+                                  : descriptionExpansionJobStatus.status === "cancelled"
+                                    ? colors.warning
+                                    : colors.destructive,
+                            },
+                          ]}
+                        >
+                          {descriptionExpansionJobStatus.status === "completed"
+                            ? "✓ Completed"
+                            : descriptionExpansionJobStatus.status === "cancelled"
+                              ? "⏹ Cancelled"
+                              : "⚠ Failed"}
+                          {` — ${descriptionExpansionJobStatus.processed.toLocaleString()} processed`}
+                        </Text>
+                        {descriptionExpansionJobStatus.lastError ? (
+                          <Text style={[styles.doneText, { color: colors.destructive, marginTop: 4 }]}>
+                            {descriptionExpansionJobStatus.lastError}
+                          </Text>
+                        ) : null}
+                      </View>
+                    ) : null}
+                  </>
+                ) : null}
+                <Pressable
+                  onPress={handleStartDescriptionExpansion}
+                  disabled={descriptionExpansionPending || descriptionExpansionJobStatus?.running}
+                  accessibilityRole="button"
+                  accessibilityLabel="Start database description expansion"
+                  style={[
+                    styles.enrichBtn,
+                    {
+                      backgroundColor: descriptionExpansionPending || descriptionExpansionJobStatus?.running ? colors.muted : colors.primary,
+                      marginTop: 12,
+                    },
+                  ]}
+                >
+                  {descriptionExpansionPending ? (
+                    <ActivityIndicator color={colors.primaryForeground} />
+                  ) : (
+                    <Text style={[styles.enrichBtnText, { color: colors.primaryForeground }]}>
+                      {descriptionExpansionJobStatus?.running ? "⏳ Expansion Running…" : "🚀 Start Database Expansion"}
+                    </Text>
+                  )}
+                </Pressable>
+              </View>
+              </> : null}
+              {activeSection === "people" && workflowTabs.people === "people" ? <>
               {/* ── User Management ─── */}
               <View style={[styles.queryCard, { backgroundColor: colors.card, borderColor: colors.border }]}>
                 <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", marginBottom: 4 }}>
@@ -5394,11 +6642,55 @@ export default function UploadScreen() {
                   );
                 })()}
               </View>
-            </ScrollView>
+              </> : null}
+                </View>
+              }
+              ListEmptyComponent={inventoryVisible && !inventoryQuery.isLoading && !inventoryQuery.isError ? (
+                <View style={styles.emptyContainer}>
+                  <Text style={styles.emptyEmoji}>📦</Text>
+                  <Text accessibilityRole="header" accessibilityLiveRegion="polite" style={[styles.emptyTitle, { color: colors.foreground }]}>No Inventory</Text>
+                  <Text style={[styles.emptyHint, { color: colors.mutedForeground }]}>
+                    Upload a CSV or Excel file to add inventory items.
+                  </Text>
+                  <Pressable accessibilityLabel="Go to Import" accessibilityRole="button"
+                    onPress={() => selectActiveSection("import")}
+                    style={[styles.goUploadBtn, { backgroundColor: colors.primary }]}>
+                    <Text style={[styles.goUploadText, { color: colors.primaryForeground }]}>Go to Import</Text>
+                  </Pressable>
+                </View>
+              ) : undefined}
+              ListFooterComponent={inventoryVisible ? (
+                hasMoreInventory ? (
+                  <Pressable
+                    accessibilityLabel={`Load next inventory page, page ${inventoryPage + 1}`}
+                    accessibilityRole="button"
+                    accessibilityState={{ busy: inventoryQuery.isFetching }}
+                    disabled={inventoryQuery.isFetching}
+                    onPress={() => setInventoryPage(p => p + 1)}
+                    style={[styles.loadMoreBtn, { borderColor: colors.border }]}>
+                    <Text style={[styles.loadMoreText, { color: colors.primary }]}>
+                      {inventoryQuery.isFetching ? "Loading…" : "Load More"}
+                    </Text>
+                  </Pressable>
+                ) : inventory.length > 0 && !isLaterInventoryPageError && !isLaterInventoryPageLoading ? (
+                  <Text accessibilityLiveRegion="polite" style={[styles.inventoryPageStatus, { color: colors.mutedForeground }]}>
+                    All inventory items loaded.
+                  </Text>
+                ) : undefined
+              ) : undefined}
+            />
           )}
         </>
       )}
 
+      <ConfirmDialog
+        visible={isAdmin && operationsVisible && manualBackupConfirmVisible}
+        title="Start Database Backup?"
+        message="This creates a full inventory snapshot in private backup storage. The server will continue the backup if you leave or close the app."
+        confirmLabel="Start Backup"
+        onConfirm={acceptManualBackup}
+        onCancel={dismissManualBackupConfirm}
+      />
       <ReferenceModal />
 
       <BinEditor
@@ -5458,11 +6750,17 @@ const styles = StyleSheet.create({
   adminScroll: { flex: 1, minHeight: 0 },
   header: { paddingHorizontal: 16, paddingVertical: 14, borderBottomWidth: 1 },
   headerRow: { flexDirection: "row", alignItems: "center", justifyContent: "space-between" },
+  headerRowStacked: { flexDirection: "column", alignItems: "stretch", gap: 8 },
   headerTitle: { fontSize: 20, fontFamily: "Inter_700Bold" },
   headerSub: { fontSize: 12, fontFamily: "Inter_400Regular", marginTop: 2 },
   lockBtn: { ...secondaryBtnBase, paddingHorizontal: 12, paddingVertical: 7 },
   lockBtnText: { fontSize: 13, fontFamily: "Inter_500Medium" },
   headerActions: { flexDirection: "row", alignItems: "center", gap: 8, flexShrink: 1, maxWidth: "58%" },
+  headerActionsStacked: { width: "100%", maxWidth: "100%", justifyContent: "flex-end" },
+  headerStatusColumn: { alignItems: "flex-end", gap: 4 },
+  // Bound max-content width on web so the existing provider row can wrap.
+  headerStatusColumnWeb: { flexShrink: 1, minWidth: 0, maxWidth: "100%" },
+  headerProvidersWeb: { alignSelf: "stretch", minWidth: 0, maxWidth: "100%" },
   apiStatusPill: { borderRadius: 20, paddingHorizontal: 10, paddingVertical: 5 },
   apiStatusPillText: { fontSize: 12, fontFamily: "Inter_600SemiBold", color: "#ffffff" },
   restartApiButton: { borderWidth: 1, borderRadius: 8, paddingHorizontal: 8, paddingVertical: 4 },
@@ -5688,6 +6986,21 @@ function formatQueryValue(value: unknown): { display: string; full: string } {
     display: full.length > 500 ? `${full.slice(0, 499)}…` : full,
     full,
   };
+}
+
+function formatManualBackupDate(value: string): string {
+  const date = new Date(value);
+  if (!Number.isFinite(date.getTime())) return "at an unknown time";
+  const localDate = date.toLocaleDateString(undefined, {
+    month: "long",
+    day: "numeric",
+    year: "numeric",
+  });
+  const localTime = date.toLocaleTimeString(undefined, {
+    hour: "numeric",
+    minute: "2-digit",
+  });
+  return `${localDate} at ${localTime}`;
 }
 
 const FLOOR_PLAN_MAX_BYTES = 10 * 1024 * 1024;

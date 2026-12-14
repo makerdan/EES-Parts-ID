@@ -4,8 +4,13 @@
 import {
   parseBin,
   buildAisleHierarchy,
+  findExactBinTarget,
   filterSections,
 } from "../lib/aisleHierarchy";
+import {
+  appendMissingInventoryItems,
+  mergeInventoryItemIntoList,
+} from "../utils/mergeInventoryItem";
 import type { InventoryItem } from "@workspace/api-client-react";
 
 function makeItem(id: number, bins: string[]): InventoryItem {
@@ -47,6 +52,36 @@ describe("parseBin", () => {
 });
 
 describe("buildAisleHierarchy", () => {
+  it("shows a newly added item immediately in its aisle without duplicating its ID", () => {
+    const existing = makeItem(1, ["08-04-503"]);
+    const created = makeItem(2, ["08-04-504"]);
+    const merged = mergeInventoryItemIntoList([existing], created, 10);
+    const refreshed = mergeInventoryItemIntoList(merged, created, 10);
+    const hierarchy = buildAisleHierarchy(refreshed);
+
+    expect(refreshed.filter(item => item.id === created.id)).toHaveLength(1);
+    expect(hierarchy.aisles[0]!.aisleNum).toBe(8);
+    expect(hierarchy.aisles[0]!.sections[0]!.shelves[0]!.parts.map(part => part.item.id)).toEqual([1, 2]);
+  });
+
+  it("restores a part added during a stale inventory sync without replacing a fresh server row", () => {
+    const existing = makeItem(1, ["08-04-503"]);
+    const created = makeItem(2, ["08-04-504"]);
+    const refreshedFromServer = { ...created, description: "Fresh server description" };
+    const afterStaleSync = appendMissingInventoryItems([existing], [created], 10);
+    const afterFreshSync = appendMissingInventoryItems(
+      [existing, refreshedFromServer],
+      [created],
+      10,
+    );
+    const hierarchy = buildAisleHierarchy(afterStaleSync);
+
+    expect(afterStaleSync.map(item => item.id)).toEqual([1, 2]);
+    expect(hierarchy.aisles[0]!.sections[0]!.shelves[0]!.parts.map(part => part.item.id)).toEqual([1, 2]);
+    expect(afterFreshSync).toHaveLength(2);
+    expect(afterFreshSync[1]).toBe(refreshedFromServer);
+  });
+
   it("groups items into aisle → section → shelf", () => {
     const inventory = [
       makeItem(1, ["08-04-503"]),
@@ -125,6 +160,19 @@ describe("buildAisleHierarchy", () => {
     expect(parts[0]!.item.id).toBe(1);
     expect(parts[1]!.item.id).toBe(2);
     expect(parts[2]!.item.id).toBe(3);
+  });
+});
+
+describe("findExactBinTarget", () => {
+  it("matches the exact item and normalized bin code", () => {
+    const hierarchy = buildAisleHierarchy([
+      makeItem(1, ["08-04-503"]),
+      makeItem(2, ["08-04-503"]),
+    ]);
+
+    expect(findExactBinTarget(hierarchy, { itemId: 2, binCode: " 08-04-503 " })?.item.id).toBe(2);
+    expect(findExactBinTarget(hierarchy, { itemId: 3, binCode: "08-04-503" })).toBeNull();
+    expect(findExactBinTarget(hierarchy, { itemId: 1, binCode: "08-04-504" })).toBeNull();
   });
 });
 

@@ -42,6 +42,12 @@ const InventoryItemSchema = z.object({
     .describe(
       "URL of the second thumbnail photo (Detail / Wire Frame slot), served via the API proxy",
     ),
+  imageUrl3: z.string().nullish().describe("URL of the third full-size photo, served via the API proxy"),
+  thumbnailUrl3: z.string().nullish().describe("URL of the third thumbnail photo, served via the API proxy"),
+  imageUrl4: z.string().nullish().describe("URL of the fourth full-size photo, served via the API proxy"),
+  thumbnailUrl4: z.string().nullish().describe("URL of the fourth thumbnail photo, served via the API proxy"),
+  imageUrl5: z.string().nullish().describe("URL of the fifth full-size photo, served via the API proxy"),
+  thumbnailUrl5: z.string().nullish().describe("URL of the fifth thumbnail photo, served via the API proxy"),
   expandedDescription: z
     .string()
     .nullish()

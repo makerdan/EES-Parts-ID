@@ -36,6 +36,7 @@ export function RecentSearchesPanel({
           { backgroundColor: pressed ? colors.muted : "transparent" },
         ]}
         accessibilityLabel={`Re-run search: ${q}`}
+        accessibilityRole="button"
       >
         <Feather
           name="clock"
@@ -68,6 +69,7 @@ export function RecentSearchesPanel({
           { backgroundColor: pressed ? colors.muted : "transparent" },
         ]}
         accessibilityLabel={`View part: ${entry.catalog}`}
+        accessibilityRole="button"
       >
         <Feather
           name="box"
@@ -116,6 +118,7 @@ export function RecentSearchesPanel({
               hitSlop={8}
               style={[styles.clearBtn, { borderColor: colors.border }]}
               accessibilityLabel="Clear recent searches"
+              accessibilityRole="button"
             >
               <Text style={[styles.clearBtnText, { color: colors.mutedForeground }]}>
                 Clear
@@ -144,6 +147,7 @@ export function RecentSearchesPanel({
               hitSlop={8}
               style={[styles.clearBtn, { borderColor: colors.border }]}
               accessibilityLabel="Clear recently viewed"
+              accessibilityRole="button"
             >
               <Text style={[styles.clearBtnText, { color: colors.mutedForeground }]}>
                 Clear

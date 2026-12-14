@@ -13,8 +13,7 @@ import {
 } from "@workspace/api-client-react";
 import { CameraView, useCameraPermissions } from "expo-camera";
 import * as FileSystem from "expo-file-system/legacy";
-import { useFocusEffect, useLocalSearchParams, useNavigation, useRouter } from "expo-router";
-import { isLiDARSupported } from "lidar-measure";
+import { useLocalSearchParams, usePreventRemove, useRouter } from "expo-router";
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   ActivityIndicator,
@@ -40,6 +39,12 @@ import { useColors } from "@/hooks/useColors";
 import { shouldRedirectNonAdmin } from "@/utils/adminGuard";
 import { API_BASE } from "@/utils/apiBase";
 import {
+  DIMENSION_INPUT_ERROR,
+  dimensionInputsChanged,
+  parseDimensionText,
+  validateDimensionInputs,
+} from "@/utils/dimensionValidation";
+import {
   evictDeletedItemFromAllCaches,
   invalidateAllCachesAfterSave,
   invalidateListCache,
@@ -53,6 +58,11 @@ import {
   resolveInventorySaveResults,
   runInventoryWrite,
 } from "@/utils/inventoryWrite";
+import { formatOpOq } from "@/utils/opOqFormatting";
+import {
+  coordinateSharedPartSave,
+  type SharedPartSaveCacheContext,
+} from "@/utils/sharedPartSaveCoordinator";
 import { useTrackScreen } from "@/utils/useTrackScreen";
 
 function fmtDim(v: number | null | undefined): string {
@@ -61,8 +71,8 @@ function fmtDim(v: number | null | undefined): string {
 }
 
 function parseDimField(s: string): number | null {
-  const n = parseFloat(s);
-  return isNaN(n) || n < 0 ? null : Math.round(n * 10) / 10;
+  const result = parseDimensionText(s);
+  return result.valid ? result.value : null;
 }
 
 export default function EditItemScreen() {
@@ -70,12 +80,18 @@ export default function EditItemScreen() {
   useTrackScreen("Edit Item");
   const colors = useColors();
   const router = useRouter();
-  const { adminToken, isAdmin, isLoading, pendingLidarDims, setPendingLidarDims } = useApp();
+  const { adminToken, isAdmin, isLoading } = useApp();
   const { item: itemParam, section: sectionParam } = useLocalSearchParams<{ item: string; section?: string }>();
   const queryClient = useQueryClient();
   const writeControllersRef = useRef(new Set<AbortController>());
   const mountedRef = useRef(true);
   const saveInFlightRef = useRef(false);
+  const saveDraftLockedRef = useRef(false);
+  const [saveDraftLocked, setSaveDraftLocked] = useState(false);
+  const updateSaveDraftLock = (locked: boolean) => {
+    saveDraftLockedRef.current = locked;
+    setSaveDraftLocked(locked);
+  };
   const sizeSaveInFlightRef = useRef(false);
   const expandedDescSaveInFlightRef = useRef(false);
   const fetchWrite = useCallback(
@@ -101,35 +117,46 @@ export default function EditItemScreen() {
         runInventoryWrite(writeControllersRef.current, signal => updateItemKeywords(id, data, { signal })),
     },
   });
-  const scrollViewRef = useRef<ScrollView>(null);
+  const scrollViewRef = useRef<React.ComponentRef<typeof ScrollView>>(null);
   const sectionYRef = useRef<Record<string, number>>({});
   const navTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(() => {
     const controllers = writeControllersRef.current;
     return () => {
       mountedRef.current = false;
-      for (const controller of controllers) controller.abort();
-      controllers.clear();
-      saveInFlightRef.current = false;
+      // Save Details owns a coordinated batch whose settlement reconciles the
+      // shared caches. Let that batch finish if navigation recreates the editor;
+      // cancelling it here would make a server-committed write look uncertain
+      // to Search. Other editor writes remain scoped to this screen.
+      if (!saveInFlightRef.current) {
+        for (const controller of controllers) controller.abort();
+        controllers.clear();
+      }
       sizeSaveInFlightRef.current = false;
       expandedDescSaveInFlightRef.current = false;
       if (navTimerRef.current !== null) clearTimeout(navTimerRef.current);
     };
   }, []);
 
-  // Track unsaved changes across renders so the beforeRemove guard can read
-  // the latest value without causing the effect to re-register on every edit.
+  // Track the current edits for both explicit buttons and native removal.
   const hasChangesRef = useRef(false);
   // Set to true for exits that have already been confirmed or completed by the
   // screen so the navigation listener cannot intercept them a second time.
   const discardConfirmedRef = useRef(false);
   const pendingExitRef = useRef<(() => void) | null>(null);
   const [discardDialogVisible, setDiscardDialogVisible] = useState(false);
-  const navigation = useNavigation();
+  const [exitConfirmed, setExitConfirmed] = useState(false);
+  const disablePreventionRef = useRef<(() => void) | null>(null);
+  const confirmExit = useCallback(() => {
+    discardConfirmedRef.current = true;
+    setExitConfirmed(true);
+    disablePreventionRef.current?.();
+  }, []);
   const routerRef = useRef(router);
-  routerRef.current = router;
+  React.useLayoutEffect(() => { routerRef.current = router; }, [router]);
 
   const requestExit = useCallback((exit: () => void = () => routerRef.current.back()) => {
+    if (saveDraftLockedRef.current || saveInFlightRef.current) return;
     if (discardConfirmedRef.current || !hasChangesRef.current) {
       exit();
       return;
@@ -137,7 +164,10 @@ export default function EditItemScreen() {
     pendingExitRef.current = exit;
     setDiscardDialogVisible(true);
   }, []);
-  const handleExitPress = useCallback(() => { requestExit(); }, [requestExit]);
+  const handleExitPress = useCallback(() => {
+    if (saveDraftLockedRef.current) return;
+    requestExit();
+  }, [requestExit]);
 
   const keepEditing = useCallback(() => {
     pendingExitRef.current = null;
@@ -149,18 +179,9 @@ export default function EditItemScreen() {
     pendingExitRef.current = null;
     setDiscardDialogVisible(false);
     if (!exit) return;
-    discardConfirmedRef.current = true;
+    confirmExit();
     exit();
-  }, []);
-
-  useEffect(() => {
-    const unsubscribe = navigation.addListener("beforeRemove", (e) => {
-      if (discardConfirmedRef.current || !hasChangesRef.current) return;
-      e.preventDefault();
-      requestExit(() => navigation.dispatch(e.data.action));
-    });
-    return unsubscribe;
-  }, [navigation, requestExit]);
+  }, [confirmExit]);
 
 
   const item: InventoryItem | null = (() => {
@@ -177,6 +198,7 @@ export default function EditItemScreen() {
     if (saveStatus === "saving" || saveStatus === "error") return;
     if (shouldRedirectNonAdmin(isLoading, isAdmin)) {
       discardConfirmedRef.current = true;
+      disablePreventionRef.current?.();
       router.replace("/(tabs)");
     }
   // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -188,6 +210,7 @@ export default function EditItemScreen() {
   // InventoryItem response; loaded responses always provide both fields.
   const [op, setOp] = useState(String(item?.orderPurchase ?? 0));
   const [oq, setOq] = useState(String(item?.orderQuantity ?? 0));
+  const [focusedOpoqField, setFocusedOpoqField] = useState<"OP" | "OQ" | null>(null);
   const liveTotalOpOq = (() => {
     const parsedOp = Number(op.trim() || "0");
     const parsedOq = Number(oq.trim() || "0");
@@ -196,11 +219,11 @@ export default function EditItemScreen() {
       : 0;
   })();
   const [size, setSize] = useState(item?.size ?? "");
-  const savedSizeRef = useRef((item?.size ?? "").trim());
+  const [savedSize, setSavedSize] = useState((item?.size ?? "").trim());
   const [sizeSaving, setSizeSaving] = useState<"idle" | "saving" | "saved" | "error">("idle");
   const [sizeError, setSizeError] = useState<string | null>(null);
   const [expandedDescription, setExpandedDescription] = useState(item?.expandedDescription ?? "");
-  const savedExpandedDescRef = useRef<string>(item?.expandedDescription ?? "");
+  const [savedExpandedDesc, setSavedExpandedDesc] = useState<string>(item?.expandedDescription ?? "");
   const [expandedDescSaving, setExpandedDescSaving] = useState<"idle" | "saving" | "saved" | "error">("idle");
   const [expandedDescError, setExpandedDescError] = useState<string | null>(null);
   const [refreshWarning, setRefreshWarning] = useState<string | null>(null);
@@ -222,32 +245,13 @@ export default function EditItemScreen() {
     opoq?: string;
     photo?: string;
     photo2?: string;
+    photo3?: string;
+    photo4?: string;
+    photo5?: string;
   }>({});
   const [committedFields, setCommittedFields] = useState<Set<string>>(new Set());
   const [scannerOpen, setScannerOpen] = useState(false);
   const [measureOpen, setMeasureOpen] = useState(false);
-  const [lidarAvailable, setLidarAvailable] = useState(false);
-
-  useEffect(() => {
-    setLidarAvailable(isLiDARSupported());
-  }, []);
-
-  // Read LiDAR dims captured in the Measure tab and pre-fill the dimension
-  // fields.  The Measure tab stores dims in AppContext (pendingLidarDims) and
-  // navigates back here; we consume and clear them on the next focus.
-  useFocusEffect(
-    useCallback(() => {
-      if (!pendingLidarDims) return;
-      const d = pendingLidarDims;
-      setPendingLidarDims(null);
-      if (d.length != null) setDimLength(String(Math.round(d.length * 10) / 10));
-      if (d.width != null) setDimWidth(String(Math.round(d.width * 10) / 10));
-      if (d.height != null) setDimHeight(String(Math.round(d.height * 10) / 10));
-      if (d.diameter != null) setDimDiameter(String(Math.round(d.diameter * 10) / 10));
-      setSaveStatus("idle");
-    }, [pendingLidarDims, setPendingLidarDims])
-  );
-
   // Scroll to a specific section when navigated here with a section param
   useEffect(() => {
     if (!sectionParam) return;
@@ -264,24 +268,37 @@ export default function EditItemScreen() {
   const [dimWidth, setDimWidth] = useState(fmtDim(existingDims?.width));
   const [dimHeight, setDimHeight] = useState(fmtDim(existingDims?.height));
   const [dimDiameter, setDimDiameter] = useState(fmtDim(existingDims?.diameter));
+  const dimensionValidation = validateDimensionInputs({
+    length: dimLength,
+    width: dimWidth,
+    height: dimHeight,
+    diameter: dimDiameter,
+  });
 
   const [photoUri1, setPhotoUri1] = useState<string | null>(item?.imageUrl ?? null);
   const [photoUri2, setPhotoUri2] = useState<string | null>(item?.imageUrl2 ?? null);
+  const [photoUri3, setPhotoUri3] = useState<string | null>(item?.imageUrl3 ?? null);
+  const [photoUri4, setPhotoUri4] = useState<string | null>(item?.imageUrl4 ?? null);
+  const [photoUri5, setPhotoUri5] = useState<string | null>(item?.imageUrl5 ?? null);
 
   const [permission, requestPermission] = useCameraPermissions();
   const scannerLockRef = useRef(false);
   const itemRef = useRef(item);
+  const [baselineItem, setBaselineItem] = useState(item);
 
   const openScanner = useCallback(async () => {
+    if (saveDraftLockedRef.current || saveInFlightRef.current) return;
     if (!permission?.granted) {
       const result = await requestPermission();
       if (!result.granted) return;
     }
+    if (saveDraftLockedRef.current || saveInFlightRef.current) return;
     scannerLockRef.current = false;
     setScannerOpen(true);
-  }, [permission, requestPermission]);
+  }, [permission, requestPermission, setScannerOpen]);
 
   const handleBarcodeScanned = useCallback(({ data }: { data: string }) => {
+    if (saveDraftLockedRef.current || saveInFlightRef.current) return;
     if (scannerLockRef.current) return;
     scannerLockRef.current = true;
     setScannerOpen(false);
@@ -290,18 +307,20 @@ export default function EditItemScreen() {
       setBarcodes(prev => [...prev, trimmed]);
       setSaveStatus("idle");
     }
-  }, [barcodes]);
+  }, [barcodes, setScannerOpen, setBarcodes, setSaveStatus]);
 
   const handleMeasureConfirm = useCallback((dims: PartDimensions) => {
+    if (saveDraftLockedRef.current || saveInFlightRef.current) return;
     setMeasureOpen(false);
     setDimLength(fmtDim(dims.length));
     setDimWidth(fmtDim(dims.width));
     setDimHeight(fmtDim(dims.height));
     setDimDiameter(fmtDim(dims.diameter));
     setSaveStatus("idle");
-  }, []);
+  }, [setMeasureOpen, setDimLength, setDimWidth, setDimHeight, setSaveStatus]);
 
   const addBin = () => {
+    if (saveDraftLockedRef.current || saveInFlightRef.current) return;
     const t = newBin.trim();
     if (!t) { setNewBin(""); return; }
     if (bins.some(b => b.toLowerCase() === t.toLowerCase())) { setNewBin(""); return; }
@@ -311,6 +330,7 @@ export default function EditItemScreen() {
   };
 
   const addBarcode = () => {
+    if (saveDraftLockedRef.current || saveInFlightRef.current) return;
     const t = newBarcode.trim();
     if (!t || barcodes.includes(t)) { setNewBarcode(""); return; }
     setBarcodes([...barcodes, t]);
@@ -319,6 +339,7 @@ export default function EditItemScreen() {
   };
 
   const addKeyword = () => {
+    if (saveDraftLockedRef.current || saveInFlightRef.current) return;
     const t = newKeyword.trim().toLowerCase();
     if (!t || keywords.includes(t)) { setNewKeyword(""); return; }
     setKeywords([...keywords, t]);
@@ -328,12 +349,13 @@ export default function EditItemScreen() {
 
   const handleSaveSize = async () => {
     const current = itemRef.current;
-    if (!current || !adminToken) return;
+    if (!current || !adminToken || saveInFlightRef.current || saveDraftLockedRef.current) return;
     if (sizeSaveInFlightRef.current) return;
     if (size.length > 100) {
       setSizeError("Size must be 100 characters or fewer.");
       return;
     }
+    const submittedSize = size.trim() || null;
     sizeSaveInFlightRef.current = true;
     setSizeSaving("saving");
     setSizeError(null);
@@ -342,14 +364,14 @@ export default function EditItemScreen() {
       const res = await fetchWrite(`${API_BASE}/inventory/${current.id}/size`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json", Authorization: `Bearer ${adminToken}` },
-        body: JSON.stringify({ size: size.trim() || null }),
+        body: JSON.stringify({ size: submittedSize }),
       });
       if (!res.ok) {
         const data = await res.json().catch(() => ({})) as { error?: string };
         throw new Error(data.error ?? `HTTP ${res.status}`);
       }
       const listKeyPrefixSize = getListInventoryQueryKey()[0];
-      const newSizeVal = size.trim() || null;
+      const newSizeVal = submittedSize;
       const patchSize = (i: InventoryItem): InventoryItem =>
         i.id === current.id ? { ...i, ...(({ size: newSizeVal } as unknown) as Partial<InventoryItem>) } : i;
       queryClient.setQueriesData<InventoryListResponse>(
@@ -370,9 +392,10 @@ export default function EditItemScreen() {
           };
         },
       );
-      const updatedItem = { ...current, size: newSizeVal };
+      const updatedItem = { ...(itemRef.current ?? current), size: newSizeVal };
       itemRef.current = updatedItem;
-      savedSizeRef.current = newSizeVal ?? "";
+      setBaselineItem(updatedItem);
+      setSavedSize(newSizeVal ?? "");
       const cacheResult = await invalidateAllCachesAfterSave({
         queryClient,
         asyncStorage: AsyncStorage,
@@ -392,8 +415,9 @@ export default function EditItemScreen() {
 
   const handleSaveExpandedDesc = async () => {
     const current = itemRef.current;
-    if (!current || !adminToken) return;
+    if (!current || !adminToken || saveInFlightRef.current || saveDraftLockedRef.current) return;
     if (expandedDescSaveInFlightRef.current) return;
+    const submittedText = expandedDescription.trim() || null;
     expandedDescSaveInFlightRef.current = true;
     setExpandedDescSaving("saving");
     setExpandedDescError(null);
@@ -402,16 +426,17 @@ export default function EditItemScreen() {
       const res = await fetchWrite(`${API_BASE}/inventory/${current.id}/expanded-description`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json", Authorization: `Bearer ${adminToken}` },
-        body: JSON.stringify({ expandedDescription: expandedDescription.trim() || null }),
+        body: JSON.stringify({ expandedDescription: submittedText }),
       });
       if (!res.ok) {
         const data = await res.json().catch(() => ({})) as { error?: string };
         throw new Error(data.error ?? `HTTP ${res.status}`);
       }
-      const savedText = expandedDescription.trim() || null;
-      const updatedItem = { ...current, expandedDescription: savedText };
+      const savedText = submittedText;
+      const updatedItem = { ...(itemRef.current ?? current), expandedDescription: savedText };
       itemRef.current = updatedItem;
-      savedExpandedDescRef.current = savedText ?? "";
+      setBaselineItem(updatedItem);
+      setSavedExpandedDesc(savedText ?? "");
       const cacheResult = await invalidateAllCachesAfterSave({
         queryClient,
         asyncStorage: AsyncStorage,
@@ -431,10 +456,9 @@ export default function EditItemScreen() {
 
   const handleClearExpandedDesc = async () => {
     const current = itemRef.current;
-    if (!current || !adminToken) return;
+    if (!current || !adminToken || saveInFlightRef.current || saveDraftLockedRef.current) return;
     if (expandedDescSaveInFlightRef.current) return;
     expandedDescSaveInFlightRef.current = true;
-    const previousText = expandedDescription;
     setExpandedDescription("");
     setExpandedDescSaving("saving");
     setExpandedDescError(null);
@@ -449,9 +473,10 @@ export default function EditItemScreen() {
         const data = await res.json().catch(() => ({})) as { error?: string };
         throw new Error(data.error ?? `HTTP ${res.status}`);
       }
-      const updatedItem = { ...current, expandedDescription: null };
+      const updatedItem = { ...(itemRef.current ?? current), expandedDescription: null };
       itemRef.current = updatedItem;
-      savedExpandedDescRef.current = "";
+      setBaselineItem(updatedItem);
+      setSavedExpandedDesc("");
       const cacheResult = await invalidateAllCachesAfterSave({
         queryClient,
         asyncStorage: AsyncStorage,
@@ -462,7 +487,6 @@ export default function EditItemScreen() {
       setExpandedDescSaving("saved");
     } catch (err) {
       if (!mountedRef.current || isAbortError(err)) return;
-      setExpandedDescription(previousText);
       setExpandedDescError(inventorySaveErrorMessage(err, "Could not clear expanded description. Check connection and retry."));
       setExpandedDescSaving("error");
     } finally {
@@ -471,6 +495,7 @@ export default function EditItemScreen() {
   };
 
   const handleDeleteItem = useCallback(() => {
+    if (saveInFlightRef.current || saveDraftLockedRef.current) return;
     const current = itemRef.current;
     setDeleteErrorMsg(null);
     if (!current || !adminToken) {
@@ -486,6 +511,7 @@ export default function EditItemScreen() {
           text: "Delete",
           style: "destructive",
           onPress: async () => {
+            if (saveInFlightRef.current || saveDraftLockedRef.current) return;
             setDeleting(true);
             try {
               const res = await fetchWrite(`${API_BASE}/inventory/${current.id}`, {
@@ -506,7 +532,7 @@ export default function EditItemScreen() {
                 asyncStorage: AsyncStorage,
                 itemId: current.id,
               });
-              discardConfirmedRef.current = true;
+              confirmExit();
               router.back();
             } catch {
               setDeleteErrorMsg("Could not delete the part. Check your connection and try again.");
@@ -516,9 +542,13 @@ export default function EditItemScreen() {
         },
       ],
     );
-  }, [adminToken, queryClient, router, fetchWrite]);
+  }, [adminToken, queryClient, router, fetchWrite, confirmExit, setDeleteErrorMsg, setDeleting]);
 
-  const saveInventory = async () => {
+  const _saveInventoryLegacy = async () => {
+    if (!dimensionValidation.valid) {
+      setSaveStatus("error");
+      return;
+    }
     const current = itemRef.current;
     if (!current || !adminToken) {
       setErrorMsg("Admin session expired. Tap Cancel, re-unlock as admin, then try again.");
@@ -802,11 +832,13 @@ export default function EditItemScreen() {
             if (succeededFields.has("photo") && capturedImageUrl !== undefined) setPhotoUri1(capturedImageUrl);
             if (succeededFields.has("photo2") && capturedImageUrl2 !== undefined) setPhotoUri2(capturedImageUrl2);
             itemRef.current = partialUpdatedItem;
+            setBaselineItem(partialUpdatedItem);
             const cacheResult = await invalidateAllCachesAfterSave({
               queryClient,
               asyncStorage: AsyncStorage,
               itemId: current.id,
               updatedItem: partialUpdatedItem,
+              savedOrderValuesChanged: succeededFields.has("opoq"),
             });
             if (cacheResult && !cacheResult.ok) setRefreshWarning(INVENTORY_REFRESH_WARNING);
           }
@@ -841,17 +873,20 @@ export default function EditItemScreen() {
           ...(capturedImageUrl2 !== undefined ? { imageUrl2: capturedImageUrl2, thumbnailUrl2: null } : {}),
         };
         itemRef.current = updatedItem;
+        setBaselineItem(updatedItem);
         const cacheResult = await invalidateAllCachesAfterSave({
           queryClient,
           asyncStorage: AsyncStorage,
           itemId: current.id,
           updatedItem,
+          savedOrderValuesChanged:
+            parsedOp !== current.orderPurchase || parsedOq !== current.orderQuantity,
         });
         if (cacheResult && !cacheResult.ok) setRefreshWarning(INVENTORY_REFRESH_WARNING);
       }
 
       setSaveStatus("saved");
-      discardConfirmedRef.current = true;
+      confirmExit();
       navTimerRef.current = setTimeout(() => router.back(), 500);
     } catch (err) {
       if (!mountedRef.current || isAbortError(err)) return;
@@ -871,9 +906,182 @@ export default function EditItemScreen() {
     }
   };
 
+  const saveInventory = async () => {
+    const current = itemRef.current;
+    if (!current || !adminToken) {
+      setErrorMsg("Admin session expired. Tap Cancel, re-unlock as admin, then try again.");
+      setSaveStatus("error");
+      updateSaveDraftLock(false);
+      return;
+    }
+    if (!dimensionValidation.valid) {
+      setErrorMsg(null);
+      setFieldSaveErrors({});
+      setSaveStatus("error");
+      updateSaveDraftLock(false);
+      return;
+    }
+    updateSaveDraftLock(true);
+    setSaveStatus("saving");
+    setErrorMsg(null);
+    setFieldSaveErrors({});
+    setRefreshWarning(null);
+    setScannerOpen(false);
+    setMeasureOpen(false);
+
+    const writeJson = async (url: string, body: unknown): Promise<unknown> => {
+      const response = await fetchWrite(url, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${adminToken}` },
+        body: JSON.stringify(body),
+      });
+      if (!response.ok) {
+        const data = await response.json().catch(() => ({})) as { error?: string };
+        throw new Error(data.error ?? `HTTP ${response.status}`);
+      }
+      return response.json().catch(() => undefined);
+    };
+    const writePhoto = async (slot: 1 | 2 | 3 | 4 | 5, action: { kind: "upload"; source: string } | { kind: "remove" }) => {
+      if (action.kind === "upload") {
+        const base64 = await FileSystem.readAsStringAsync(action.source, { encoding: "base64" });
+        return writeJson(`${API_BASE}/inventory/${current.id}/photo`, {
+          imageBase64: base64,
+          mimeType: "image/jpeg",
+          slot,
+        });
+      }
+      return writeJson(`${API_BASE}/inventory/${current.id}/photo`, { remove: true, slot });
+    };
+
+    try {
+      const result = await coordinateSharedPartSave({
+        current,
+        draft: {
+          description,
+          bins,
+          pendingBin: newBin,
+          barcodes,
+          pendingBarcode: newBarcode,
+          keywords,
+          pendingKeyword: newKeyword,
+          op,
+          oq,
+          dimensions: { length: dimLength, width: dimWidth, height: dimHeight, diameter: dimDiameter },
+          ...(photoUri1 !== (current.imageUrl ?? null)
+            ? { photo: photoUri1 ? { kind: "upload" as const, source: photoUri1 } : { kind: "remove" as const } }
+            : {}),
+          ...(photoUri2 !== (current.imageUrl2 ?? null)
+            ? { photo2: photoUri2 ? { kind: "upload" as const, source: photoUri2 } : { kind: "remove" as const } }
+            : {}),
+          ...(photoUri3 !== (current.imageUrl3 ?? null)
+            ? { photo3: photoUri3 ? { kind: "upload" as const, source: photoUri3 } : { kind: "remove" as const } }
+            : {}),
+          ...(photoUri4 !== (current.imageUrl4 ?? null)
+            ? { photo4: photoUri4 ? { kind: "upload" as const, source: photoUri4 } : { kind: "remove" as const } }
+            : {}),
+          ...(photoUri5 !== (current.imageUrl5 ?? null)
+            ? { photo5: photoUri5 ? { kind: "upload" as const, source: photoUri5 } : { kind: "remove" as const } }
+            : {}),
+        },
+        capabilities: { barcodes: true, photo: true, photo2: true, photo3: true, photo4: true, photo5: true },
+        writers: {
+          description: value => writeJson(`${API_BASE}/inventory/${current.id}/description`, { description: value }),
+          bins: value => updateBinsMutation.mutateAsync({ id: current.id, data: { binLocations: [...value] } }),
+          barcodes: value => updateBarcodesMutation.mutateAsync({ id: current.id, data: { barcodes: [...value] } }),
+          keywords: value => updateKeywordsMutation.mutateAsync({ id: current.id, data: { keywords: [...value] } }),
+          opoq: value => writeJson(`${API_BASE}/inventory/${current.id}/order`, value),
+          dimensions: value => writeJson(`${API_BASE}/inventory/${current.id}/dimensions`, value),
+          photo: action => writePhoto(1, action),
+          photo2: action => writePhoto(2, action),
+          photo3: action => writePhoto(3, action),
+          photo4: action => writePhoto(4, action),
+          photo5: action => writePhoto(5, action),
+        },
+        cache: {
+          queryClient: queryClient as unknown as SharedPartSaveCacheContext["queryClient"],
+          asyncStorage: AsyncStorage,
+        },
+      });
+      // The coordinator reconciles server outcomes into shared caches even if
+      // this editor was unmounted while requests were pending. Do not let this
+      // stale instance publish UI state into a newly-created editor.
+      if (!mountedRef.current) return;
+      if (result.operations.length === 0 && result.fieldErrors.opoq) {
+        setFieldSaveErrors(result.fieldErrors);
+        setErrorMsg(result.message);
+        setSaveStatus("error");
+        updateSaveDraftLock(false);
+        return;
+      }
+      if (result.operations.length > 0) {
+        await invalidateListCache({ queryClient }).catch(() => undefined);
+      }
+
+      setBins(result.normalized.bins);
+      if (result.normalized.barcodes) setBarcodes(result.normalized.barcodes);
+      setKeywords(result.normalized.keywords);
+      setNewBin("");
+      setNewBarcode("");
+      setNewKeyword("");
+      if (result.succeededFields.has("photo") && "imageUrl" in result.committedItem) {
+        setPhotoUri1(result.committedItem.imageUrl ?? null);
+      }
+      if (result.succeededFields.has("photo2") && "imageUrl2" in result.committedItem) {
+        setPhotoUri2(result.committedItem.imageUrl2 ?? null);
+      }
+      if (result.succeededFields.has("photo3") && "imageUrl3" in result.committedItem) {
+        setPhotoUri3(result.committedItem.imageUrl3 ?? null);
+      }
+      if (result.succeededFields.has("photo4") && "imageUrl4" in result.committedItem) {
+        setPhotoUri4(result.committedItem.imageUrl4 ?? null);
+      }
+      if (result.succeededFields.has("photo5") && "imageUrl5" in result.committedItem) {
+        setPhotoUri5(result.committedItem.imageUrl5 ?? null);
+      }
+      if (result.succeededFields.size > 0) {
+        itemRef.current = result.committedItem;
+        setBaselineItem(result.committedItem);
+      }
+      setCommittedFields(prev => new Set([...prev, ...result.succeededFields]));
+      setFieldSaveErrors(result.fieldErrors);
+      if (result.cacheWarning) setRefreshWarning(INVENTORY_REFRESH_WARNING);
+
+      if (result.anyFailed) {
+        setErrorMsg(result.message);
+        setSaveStatus("error");
+        updateSaveDraftLock(false);
+        return;
+      }
+      if (result.operations.length === 0) {
+        setSaveStatus("idle");
+        updateSaveDraftLock(false);
+        return;
+      }
+      setSaveStatus("saved");
+      if (result.cacheReconciled && !result.cacheWarning) {
+        confirmExit();
+        navTimerRef.current = setTimeout(() => router.back(), 500);
+      } else {
+        updateSaveDraftLock(false);
+      }
+    } catch (error) {
+      if (!mountedRef.current) return;
+      if (isAbortError(error)) {
+        updateSaveDraftLock(false);
+        setSaveStatus("error");
+        return;
+      }
+      setErrorMsg(inventorySaveErrorMessage(error, "Could not save changes. Check connection and try again."));
+      setSaveStatus("error");
+      updateSaveDraftLock(false);
+    }
+  };
+
   const handleSave = async () => {
     if (saveInFlightRef.current) return;
+    if (sizeSaveInFlightRef.current || expandedDescSaveInFlightRef.current || saveDraftLockedRef.current) return;
     saveInFlightRef.current = true;
+    updateSaveDraftLock(true);
     try {
       await saveInventory();
     } finally {
@@ -889,6 +1097,34 @@ export default function EditItemScreen() {
     }
   };
 
+  const isSaving = saveStatus === "saving";
+  const isSaved = saveStatus === "saved";
+
+  const hasChanges = !!baselineItem && (
+    description.trim() !== (baselineItem.description ?? "").trim() ||
+    expandedDescription.trim() !== savedExpandedDesc ||
+    JSON.stringify(bins) !== JSON.stringify(baselineItem.binLocations ?? []) ||
+    JSON.stringify(barcodes) !== JSON.stringify(baselineItem.barcodes ?? []) ||
+    JSON.stringify(keywords) !== JSON.stringify(baselineItem.aiKeywords ?? []) ||
+    Number(op.trim() || "0") !== baselineItem.orderPurchase ||
+    Number(oq.trim() || "0") !== baselineItem.orderQuantity ||
+    size.trim() !== savedSize ||
+    dimensionInputsChanged(dimensionValidation, baselineItem.dimensions) ||
+    photoUri1 !== (baselineItem.imageUrl ?? null) ||
+    photoUri2 !== (baselineItem.imageUrl2 ?? null) ||
+    photoUri3 !== (baselineItem.imageUrl3 ?? null) ||
+    photoUri4 !== (baselineItem.imageUrl4 ?? null) ||
+    photoUri5 !== (baselineItem.imageUrl5 ?? null));
+
+  const disablePrevention = usePreventRemove(
+    hasChanges && !exitConfirmed,
+    ({ repeat }) => requestExit(repeat),
+  );
+  React.useLayoutEffect(() => {
+    hasChangesRef.current = hasChanges;
+    disablePreventionRef.current = disablePrevention;
+  }, [hasChanges, disablePrevention]);
+
   if (!item) {
     return (
       <SafeAreaView style={[s.safe, { backgroundColor: colors.background }]}>
@@ -901,30 +1137,6 @@ export default function EditItemScreen() {
       </SafeAreaView>
     );
   }
-
-  const isSaving = saveStatus === "saving";
-  const isSaved = saveStatus === "saved";
-  const baselineItem = itemRef.current ?? item;
-
-  const hasChanges =
-    description.trim() !== (baselineItem.description ?? "").trim() ||
-    expandedDescription.trim() !== savedExpandedDescRef.current ||
-    JSON.stringify(bins) !== JSON.stringify(baselineItem.binLocations ?? []) ||
-    JSON.stringify(barcodes) !== JSON.stringify(baselineItem.barcodes ?? []) ||
-    JSON.stringify(keywords) !== JSON.stringify(baselineItem.aiKeywords ?? []) ||
-    Number(op.trim() || "0") !== baselineItem.orderPurchase ||
-    Number(oq.trim() || "0") !== baselineItem.orderQuantity ||
-    size.trim() !== savedSizeRef.current ||
-    parseDimField(dimLength) !== (baselineItem.dimensions?.length ?? null) ||
-    parseDimField(dimWidth) !== (baselineItem.dimensions?.width ?? null) ||
-    parseDimField(dimHeight) !== (baselineItem.dimensions?.height ?? null) ||
-    parseDimField(dimDiameter) !== (baselineItem.dimensions?.diameter ?? null) ||
-    photoUri1 !== (baselineItem.imageUrl ?? null) ||
-    photoUri2 !== (baselineItem.imageUrl2 ?? null);
-
-  // Keep ref in sync so the beforeRemove guard always reads the latest value
-  // without needing to re-register on every edit.
-  hasChangesRef.current = hasChanges;
 
   const statusColor =
     isSaving ? colors.warning
@@ -971,16 +1183,17 @@ export default function EditItemScreen() {
           {/* Photos */}
           <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
             <Text style={[s.sectionLabel, { color: colors.mutedForeground }]}>PHOTOS</Text>
-            {(committedFields.has("photo") || committedFields.has("photo2")) ? (
+            {(["photo", "photo2", "photo3", "photo4", "photo5"] as const).some(field => committedFields.has(field)) ? (
               <Text style={{ color: colors.success, fontSize: 11, fontFamily: "Inter_500Medium" }}>✓ Saved</Text>
             ) : null}
           </View>
           <View style={s.photoSlots}>
             <PartPhotoPicker
               slot={1}
-              label="Box / Label"
+              label="Photo"
               value={photoUri1}
-              onChange={(uri) => { setPhotoUri1(uri); setSaveStatus("idle"); }}
+              disabled={saveDraftLocked}
+              onChange={(uri) => { if (saveDraftLockedRef.current) return; setPhotoUri1(uri); setSaveStatus("idle"); }}
             />
             {fieldSaveErrors.photo ? (
               <View style={s.fieldErrorRow}>
@@ -992,9 +1205,10 @@ export default function EditItemScreen() {
             ) : null}
             <PartPhotoPicker
               slot={2}
-              label="Detail / Wire Frame"
+              label="Detail 1"
               value={photoUri2}
-              onChange={(uri) => { setPhotoUri2(uri); setSaveStatus("idle"); }}
+              disabled={saveDraftLocked}
+              onChange={(uri) => { if (saveDraftLockedRef.current) return; setPhotoUri2(uri); setSaveStatus("idle"); }}
             />
             {fieldSaveErrors.photo2 ? (
               <View style={s.fieldErrorRow}>
@@ -1003,6 +1217,56 @@ export default function EditItemScreen() {
                   <Text style={[s.retryText, { color: colors.destructive }]}>Retry</Text>
                 </Pressable>
               </View>
+            ) : null}
+            <PartPhotoPicker
+              slot={3}
+              label="Detail 2"
+              value={photoUri3}
+              disabled={saveDraftLocked}
+              onChange={(uri) => { if (saveDraftLockedRef.current) return; setPhotoUri3(uri); setSaveStatus("idle"); }}
+            />
+            {fieldSaveErrors.photo3 ? (
+              <View style={s.fieldErrorRow}>
+                <Text style={[s.fieldHint, { color: colors.destructive }]}>{fieldSaveErrors.photo3}</Text>
+                <Pressable onPress={retryFieldSave} accessibilityRole="button" accessibilityLabel="Retry saving third photo">
+                  <Text style={[s.retryText, { color: colors.destructive }]}>Retry</Text>
+                </Pressable>
+              </View>
+            ) : null}
+            <PartPhotoPicker
+              slot={4}
+              label="Box / Label 1"
+              value={photoUri4}
+              disabled={saveDraftLocked}
+              onChange={(uri) => { if (saveDraftLockedRef.current) return; setPhotoUri4(uri); setSaveStatus("idle"); }}
+            />
+            {fieldSaveErrors.photo4 ? (
+              <View style={s.fieldErrorRow}>
+                <Text style={[s.fieldHint, { color: colors.destructive }]}>{fieldSaveErrors.photo4}</Text>
+                <Pressable onPress={retryFieldSave} accessibilityRole="button" accessibilityLabel="Retry saving fourth photo">
+                  <Text style={[s.retryText, { color: colors.destructive }]}>Retry</Text>
+                </Pressable>
+              </View>
+            ) : null}
+            <PartPhotoPicker
+              slot={5}
+              label="Box / Label 2"
+              value={photoUri5}
+              disabled={saveDraftLocked}
+              onChange={(uri) => { if (saveDraftLockedRef.current) return; setPhotoUri5(uri); setSaveStatus("idle"); }}
+            />
+            {fieldSaveErrors.photo5 ? (
+              <View style={s.fieldErrorRow}>
+                <Text style={[s.fieldHint, { color: colors.destructive }]}>{fieldSaveErrors.photo5}</Text>
+                <Pressable onPress={retryFieldSave} accessibilityRole="button" accessibilityLabel="Retry saving fifth photo">
+                  <Text style={[s.retryText, { color: colors.destructive }]}>Retry</Text>
+                </Pressable>
+              </View>
+            ) : null}
+            {[photoUri1, photoUri2, photoUri3, photoUri4, photoUri5].every(Boolean) ? (
+              <Text accessibilityRole="text" style={[s.fieldHint, { color: colors.mutedForeground }]}>
+                All five photo slots are in use. Remove a photo to add a different one.
+              </Text>
             ) : null}
           </View>
 
@@ -1015,7 +1279,8 @@ export default function EditItemScreen() {
           </View>
           <KeyboardDoneInput
             value={description}
-            onChangeText={(v) => { setDescription(v); setSaveStatus("idle"); }}
+            editable={!saveDraftLocked}
+            onChangeText={(v) => { if (saveDraftLockedRef.current) return; setDescription(v); setSaveStatus("idle"); }}
             placeholder="Brief description of the part…"
             placeholderTextColor={colors.mutedForeground}
             multiline
@@ -1051,11 +1316,15 @@ export default function EditItemScreen() {
               <View key={label} style={{ flex: 1 }}>
                 <Text style={[s.dimLabel, { color: colors.mutedForeground }]}>{label}</Text>
                 <KeyboardDoneInput
-                  value={value}
-                  onChangeText={(v) => { setter(v); setSaveStatus("idle"); }}
+                  value={focusedOpoqField === label ? value : formatOpOq(value)}
+                  editable={!saveDraftLocked}
+                  onChangeText={(v) => { if (saveDraftLockedRef.current) return; setter(v.replace(/,/g, "")); setSaveStatus("idle"); }}
+                  onFocus={() => setFocusedOpoqField(label)}
+                  onBlur={() => setFocusedOpoqField((current) => current === label ? null : current)}
                   placeholder="0"
                   placeholderTextColor={colors.mutedForeground}
                   keyboardType="number-pad"
+                  selectTextOnFocus
                   style={[s.dimInput, { backgroundColor: colors.muted, borderColor: fieldSaveErrors.opoq ? colors.destructive : colors.border, color: colors.foreground }]}
                 />
               </View>
@@ -1070,10 +1339,10 @@ export default function EditItemScreen() {
                 },
               ]}
               accessible
-              accessibilityLabel={`Total OP/OQ ${liveTotalOpOq}`}
+              accessibilityLabel={`Total OP/OQ ${formatOpOq(liveTotalOpOq)}`}
             >
               <Text style={[s.dimLabel, { color: colors.mutedForeground }]}>Total OP/OQ</Text>
-              <Text style={[s.readOnlyValue, { color: colors.foreground }]}>{liveTotalOpOq}</Text>
+              <Text style={[s.readOnlyValue, { color: colors.foreground }]}>{formatOpOq(liveTotalOpOq)}</Text>
             </View>
           </View>
           {fieldSaveErrors.opoq ? (
@@ -1093,7 +1362,8 @@ export default function EditItemScreen() {
           <View style={{ flexDirection: "row", alignItems: "center", gap: 8, marginTop: 4 }}>
             <KeyboardDoneInput
               value={size}
-              onChangeText={(v) => { setSize(v); if (sizeSaving !== "idle") setSizeSaving("idle"); setSizeError(null); }}
+              editable={!saveDraftLocked}
+              onChangeText={(v) => { if (saveDraftLockedRef.current) return; setSize(v); if (sizeSaving !== "idle") setSizeSaving("idle"); setSizeError(null); }}
               placeholder='e.g. 1/2"'
               placeholderTextColor={colors.mutedForeground}
               maxLength={100}
@@ -1106,19 +1376,19 @@ export default function EditItemScreen() {
             />
             <Pressable
               onPress={handleSaveSize}
-              disabled={sizeSaving === "saving" || size.trim() === savedSizeRef.current || size.length > 100}
+              disabled={saveDraftLocked || sizeSaving === "saving" || size.trim() === savedSize || size.length > 100}
               style={[
                 s.saveBtn,
                 {
                   marginTop: 0,
                   backgroundColor:
-                    (sizeSaving === "saving" || size.trim() === savedSizeRef.current || size.length > 100)
+                    (saveDraftLocked || sizeSaving === "saving" || size.trim() === savedSize || size.length > 100)
                       ? colors.muted
                       : colors.primary,
                 },
               ]}
             >
-              <Text style={[s.saveBtnText, { color: (sizeSaving === "saving" || size.trim() === savedSizeRef.current || size.length > 100) ? colors.mutedForeground : colors.primaryForeground }]}>
+              <Text style={[s.saveBtnText, { color: (sizeSaving === "saving" || size.trim() === savedSize || size.length > 100) ? colors.mutedForeground : colors.primaryForeground }]}>
                 Save
               </Text>
             </Pressable>
@@ -1126,7 +1396,7 @@ export default function EditItemScreen() {
           {sizeSaving === "error" && sizeError ? (
             <View style={s.fieldErrorRow}>
               <Text style={[s.fieldHint, { color: colors.destructive, marginTop: 4 }]}>{sizeError}</Text>
-              <Pressable onPress={handleSaveSize} accessibilityRole="button" accessibilityLabel="Retry saving size">
+              <Pressable onPress={handleSaveSize} disabled={saveDraftLocked} accessibilityRole="button" accessibilityLabel="Retry saving size">
                 <Text style={[s.retryText, { color: colors.destructive }]}>Retry</Text>
               </Pressable>
             </View>
@@ -1148,7 +1418,8 @@ export default function EditItemScreen() {
           <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 8, marginTop: 4 }}>
             <KeyboardDoneInput
               value={expandedDescription}
-              onChangeText={(v) => { setExpandedDescription(v); if (expandedDescSaving !== "idle") setExpandedDescSaving("idle"); }}
+              editable={!saveDraftLocked}
+              onChangeText={(v) => { if (saveDraftLockedRef.current) return; setExpandedDescription(v); if (expandedDescSaving !== "idle") setExpandedDescSaving("idle"); }}
               placeholder="No expanded description yet…"
               placeholderTextColor={colors.mutedForeground}
               multiline
@@ -1163,7 +1434,7 @@ export default function EditItemScreen() {
             />
             <Pressable
               onPress={handleClearExpandedDesc}
-              disabled={expandedDescSaving === "saving" || (!expandedDescription && !item?.expandedDescription)}
+              disabled={saveDraftLocked || expandedDescSaving === "saving" || (!expandedDescription && !item?.expandedDescription)}
               style={{
                 padding: 10,
                 borderRadius: 6,
@@ -1171,7 +1442,7 @@ export default function EditItemScreen() {
                 borderWidth: 1,
                 borderColor: colors.border,
                 marginTop: 2,
-                opacity: (expandedDescSaving === "saving" || (!expandedDescription && !item?.expandedDescription)) ? 0.4 : 1,
+                opacity: (saveDraftLocked || expandedDescSaving === "saving" || (!expandedDescription && !item?.expandedDescription)) ? 0.4 : 1,
               }}
               accessibilityLabel="Clear expanded description"
             >
@@ -1181,7 +1452,7 @@ export default function EditItemScreen() {
           {expandedDescSaving === "error" && expandedDescError ? (
             <View style={s.fieldErrorRow}>
               <Text style={[s.fieldHint, { color: colors.destructive, marginTop: 4 }]}>{expandedDescError}</Text>
-              <Pressable onPress={retryExpandedDescription} accessibilityRole="button" accessibilityLabel="Retry saving expanded description">
+              <Pressable onPress={retryExpandedDescription} disabled={saveDraftLocked} accessibilityRole="button" accessibilityLabel="Retry saving expanded description">
                 <Text style={[s.retryText, { color: colors.destructive }]}>Retry</Text>
               </Pressable>
             </View>
@@ -1196,13 +1467,13 @@ export default function EditItemScreen() {
           ) : null}
           <Pressable
             onPress={handleSaveExpandedDesc}
-            disabled={expandedDescSaving === "saving" || expandedDescription.trim() === (item?.expandedDescription ?? "")}
+            disabled={saveDraftLocked || expandedDescSaving === "saving" || expandedDescription.trim() === (item?.expandedDescription ?? "")}
             style={[
               s.saveBtn,
               {
                 marginTop: 8, marginBottom: 4,
                 backgroundColor:
-                  (expandedDescSaving === "saving" || expandedDescription.trim() === (item?.expandedDescription ?? ""))
+                  (saveDraftLocked || expandedDescSaving === "saving" || expandedDescription.trim() === (item?.expandedDescription ?? ""))
                     ? colors.muted
                     : colors.primary,
               },
@@ -1213,7 +1484,7 @@ export default function EditItemScreen() {
                 s.saveBtnText,
                 {
                   color:
-                    (expandedDescSaving === "saving" || expandedDescription.trim() === (item?.expandedDescription ?? ""))
+                    (saveDraftLocked || expandedDescSaving === "saving" || expandedDescription.trim() === (item?.expandedDescription ?? ""))
                       ? colors.mutedForeground
                       : colors.primaryForeground,
                 },
@@ -1238,7 +1509,8 @@ export default function EditItemScreen() {
             {bins.map((b) => (
               <Pressable
                 key={b}
-                onPress={() => { setBins(bins.filter(x => x !== b)); setSaveStatus("idle"); }}
+                onPress={() => { if (saveDraftLockedRef.current) return; setBins(bins.filter(x => x !== b)); setSaveStatus("idle"); }}
+                disabled={saveDraftLocked}
                 style={[s.chip, { backgroundColor: colors.accent, borderColor: colors.primary + "44" }]}
               >
                 <Text style={[s.chipText, { color: colors.foreground, fontFamily: "Inter_600SemiBold" }]}>{b}</Text>
@@ -1252,7 +1524,8 @@ export default function EditItemScreen() {
           <View style={[s.addRow, { marginTop: 10 }]}>
             <KeyboardDoneInput
               value={newBin}
-              onChangeText={setNewBin}
+              editable={!saveDraftLocked}
+              onChangeText={(value) => { if (!saveDraftLockedRef.current) setNewBin(value); }}
               placeholder="e.g. A1-04"
               placeholderTextColor={colors.mutedForeground}
               style={[s.addInput, { flex: 1, backgroundColor: colors.muted, borderColor: colors.border, color: colors.foreground }]}
@@ -1263,7 +1536,7 @@ export default function EditItemScreen() {
             />
             <Pressable
               onPress={addBin}
-              disabled={!newBin.trim()}
+              disabled={saveDraftLocked || !newBin.trim()}
               style={[s.addBtn, { backgroundColor: newBin.trim() ? colors.primary : colors.muted }]}
             >
               <Text style={[s.addBtnText, { color: newBin.trim() ? colors.primaryForeground : colors.mutedForeground }]}>
@@ -1296,7 +1569,8 @@ export default function EditItemScreen() {
             {barcodes.map((bc) => (
               <Pressable
                 key={bc}
-                onPress={() => { setBarcodes(barcodes.filter(x => x !== bc)); setSaveStatus("idle"); }}
+                onPress={() => { if (saveDraftLockedRef.current) return; setBarcodes(barcodes.filter(x => x !== bc)); setSaveStatus("idle"); }}
+                disabled={saveDraftLocked}
                 style={[s.chip, { backgroundColor: colors.accent, borderColor: colors.primary + "44" }]}
               >
                 <Text style={[s.chipText, { color: colors.foreground }]}>{bc}</Text>
@@ -1310,7 +1584,8 @@ export default function EditItemScreen() {
           <View style={[s.addRow, { marginTop: 10 }]}>
             <KeyboardDoneInput
               value={newBarcode}
-              onChangeText={(v) => { setNewBarcode(v); setSaveStatus("idle"); }}
+              editable={!saveDraftLocked}
+              onChangeText={(v) => { if (saveDraftLockedRef.current) return; setNewBarcode(v); setSaveStatus("idle"); }}
               placeholder="Type barcode…"
               placeholderTextColor={colors.mutedForeground}
               keyboardType="number-pad"
@@ -1323,6 +1598,7 @@ export default function EditItemScreen() {
             {Platform.OS !== "web" ? (
               <Pressable
                 onPress={openScanner}
+                disabled={saveDraftLocked}
                 style={[s.scanBtn, { backgroundColor: colors.muted, borderColor: colors.border }]}
                 accessibilityLabel="Scan barcode with camera"
               >
@@ -1331,7 +1607,7 @@ export default function EditItemScreen() {
             ) : null}
             <Pressable
               onPress={addBarcode}
-              disabled={!newBarcode.trim()}
+              disabled={saveDraftLocked || !newBarcode.trim()}
               style={[s.addBtn, { backgroundColor: newBarcode.trim() ? colors.primary : colors.muted }]}
             >
               <Text style={[s.addBtnText, { color: newBarcode.trim() ? colors.primaryForeground : colors.mutedForeground }]}>
@@ -1357,95 +1633,115 @@ export default function EditItemScreen() {
                 <Text style={{ color: colors.success, fontSize: 11, fontFamily: "Inter_500Medium" }}>✓ Saved</Text>
               ) : null}
             </View>
-            {Platform.OS === "ios" ? (
-              lidarAvailable ? (
-                <Pressable
-                  onPress={() => {
-                    const label = item ? `${item.vendor} · ${item.catalog}` : "";
-                    // Navigate to the dedicated Measure tab — it stores confirmed
-                    // dims in AppContext.pendingLidarDims and navigates back here,
-                    // where useFocusEffect picks them up and pre-fills the form.
-                    (router.navigate as (url: string) => void)(
-                      `/(tabs)/measure?fromItemForm=true&itemLabel=${encodeURIComponent(label)}`
-                    );
-                  }}
-                  style={[s.measureBtn, { backgroundColor: colors.primary + "18", borderColor: colors.primary + "55" }]}
-                  accessibilityLabel="Measure dimensions with LiDAR"
-                >
-                  <Feather name="maximize-2" size={13} color={colors.primary} />
-                  <Text style={[s.measureBtnText, { color: colors.primary }]}>LiDAR</Text>
-                </Pressable>
-              ) : (
-                <Pressable
-                  onPress={() => setMeasureOpen(true)}
-                  style={[s.measureBtn, { backgroundColor: colors.primary + "18", borderColor: colors.primary + "55" }]}
-                  accessibilityLabel="Estimate dimensions from photo"
-                >
-                  <Feather name="maximize" size={13} color={colors.primary} />
-                  <Text style={[s.measureBtnText, { color: colors.primary }]}>Estimate</Text>
-                </Pressable>
-              )
-            ) : null}
+            <Pressable
+              onPress={() => { if (!saveDraftLockedRef.current) setMeasureOpen(true); }}
+              disabled={saveDraftLocked}
+              style={[s.measureBtn, { backgroundColor: colors.primary + "18", borderColor: colors.primary + "55" }]}
+              accessibilityLabel="Estimate dimensions from photo"
+            >
+              <Feather name="maximize" size={13} color={colors.primary} />
+              <Text style={[s.measureBtnText, { color: colors.primary }]}>Estimate</Text>
+            </Pressable>
           </View>
           <Text style={[s.fieldHint, { color: colors.mutedForeground }]}>
-            {Platform.OS === "ios"
-              ? lidarAvailable
-                ? "Tap LiDAR to measure precisely, or enter values manually. Leave blank if unknown."
-                : "Tap Estimate to measure from a photo, or enter values manually. Leave blank if unknown."
-              : "Enter physical dimensions in millimetres. Leave blank if unknown."}
+            {"Tap Estimate to measure from a photo, or enter values manually. Leave blank if unknown."}
           </Text>
           <View style={s.dimGrid}>
             <View style={s.dimField}>
               <Text style={[s.dimLabel, { color: colors.mutedForeground }]}>Length</Text>
               <KeyboardDoneInput
+                accessibilityLabel="Length"
                 value={dimLength}
-                onChangeText={v => { setDimLength(v.replace(/[^0-9.]/g, "")); setSaveStatus("idle"); }}
+                editable={!saveDraftLocked}
+                onChangeText={v => {
+                  if (saveDraftLockedRef.current) return;
+                  setDimLength(v);
+                  setSaveStatus("idle");
+                  setFieldSaveErrors(prev => {
+                    const { dimensions: _dimensions, ...rest } = prev;
+                    return rest;
+                  });
+                }}
                 placeholder="–"
                 placeholderTextColor={colors.mutedForeground}
                 keyboardType="numeric"
-                style={[s.dimInput, { backgroundColor: colors.muted, borderColor: fieldSaveErrors.dimensions ? colors.destructive : colors.border, color: colors.foreground }]}
+                style={[s.dimInput, { backgroundColor: colors.muted, borderColor: fieldSaveErrors.dimensions || (!dimensionValidation.valid && dimensionValidation.invalidFields.includes("length")) ? colors.destructive : colors.border, color: colors.foreground }]}
               />
             </View>
             <View style={s.dimField}>
               <Text style={[s.dimLabel, { color: colors.mutedForeground }]}>Width</Text>
               <KeyboardDoneInput
+                accessibilityLabel="Width"
                 value={dimWidth}
-                onChangeText={v => { setDimWidth(v.replace(/[^0-9.]/g, "")); setSaveStatus("idle"); }}
+                editable={!saveDraftLocked}
+                onChangeText={v => {
+                  if (saveDraftLockedRef.current) return;
+                  setDimWidth(v);
+                  setSaveStatus("idle");
+                  setFieldSaveErrors(prev => {
+                    const { dimensions: _dimensions, ...rest } = prev;
+                    return rest;
+                  });
+                }}
                 placeholder="–"
                 placeholderTextColor={colors.mutedForeground}
                 keyboardType="numeric"
-                style={[s.dimInput, { backgroundColor: colors.muted, borderColor: fieldSaveErrors.dimensions ? colors.destructive : colors.border, color: colors.foreground }]}
+                style={[s.dimInput, { backgroundColor: colors.muted, borderColor: fieldSaveErrors.dimensions || (!dimensionValidation.valid && dimensionValidation.invalidFields.includes("width")) ? colors.destructive : colors.border, color: colors.foreground }]}
               />
             </View>
             <View style={s.dimField}>
               <Text style={[s.dimLabel, { color: colors.mutedForeground }]}>Height</Text>
               <KeyboardDoneInput
+                accessibilityLabel="Height"
                 value={dimHeight}
-                onChangeText={v => { setDimHeight(v.replace(/[^0-9.]/g, "")); setSaveStatus("idle"); }}
+                editable={!saveDraftLocked}
+                onChangeText={v => {
+                  if (saveDraftLockedRef.current) return;
+                  setDimHeight(v);
+                  setSaveStatus("idle");
+                  setFieldSaveErrors(prev => {
+                    const { dimensions: _dimensions, ...rest } = prev;
+                    return rest;
+                  });
+                }}
                 placeholder="–"
                 placeholderTextColor={colors.mutedForeground}
                 keyboardType="numeric"
-                style={[s.dimInput, { backgroundColor: colors.muted, borderColor: fieldSaveErrors.dimensions ? colors.destructive : colors.border, color: colors.foreground }]}
+                style={[s.dimInput, { backgroundColor: colors.muted, borderColor: fieldSaveErrors.dimensions || (!dimensionValidation.valid && dimensionValidation.invalidFields.includes("height")) ? colors.destructive : colors.border, color: colors.foreground }]}
               />
             </View>
             <View style={s.dimField}>
               <Text style={[s.dimLabel, { color: colors.mutedForeground }]}>Diameter</Text>
               <KeyboardDoneInput
+                accessibilityLabel="Diameter"
                 value={dimDiameter}
-                onChangeText={v => { setDimDiameter(v.replace(/[^0-9.]/g, "")); setSaveStatus("idle"); }}
+                editable={!saveDraftLocked}
+                onChangeText={v => {
+                  if (saveDraftLockedRef.current) return;
+                  setDimDiameter(v);
+                  setSaveStatus("idle");
+                  setFieldSaveErrors(prev => {
+                    const { dimensions: _dimensions, ...rest } = prev;
+                    return rest;
+                  });
+                }}
                 placeholder="–"
                 placeholderTextColor={colors.mutedForeground}
                 keyboardType="numeric"
-                style={[s.dimInput, { backgroundColor: colors.muted, borderColor: fieldSaveErrors.dimensions ? colors.destructive : colors.border, color: colors.foreground }]}
+                style={[s.dimInput, { backgroundColor: colors.muted, borderColor: fieldSaveErrors.dimensions || (!dimensionValidation.valid && dimensionValidation.invalidFields.includes("diameter")) ? colors.destructive : colors.border, color: colors.foreground }]}
               />
             </View>
           </View>
-          {fieldSaveErrors.dimensions ? (
+          {fieldSaveErrors.dimensions || !dimensionValidation.valid ? (
             <View style={s.fieldErrorRow}>
-              <Text style={[s.fieldHint, { color: colors.destructive, marginTop: 4 }]}>{fieldSaveErrors.dimensions}</Text>
-              <Pressable onPress={retryFieldSave} accessibilityRole="button" accessibilityLabel="Retry saving dimensions">
-                <Text style={[s.retryText, { color: colors.destructive }]}>Retry</Text>
-              </Pressable>
+              <Text accessibilityRole="alert" style={[s.fieldHint, { color: colors.destructive, marginTop: 4 }]}>
+                {dimensionValidation.valid ? fieldSaveErrors.dimensions : DIMENSION_INPUT_ERROR}
+              </Text>
+              {fieldSaveErrors.dimensions && dimensionValidation.valid ? (
+                <Pressable onPress={retryFieldSave} accessibilityRole="button" accessibilityLabel="Retry saving dimensions">
+                  <Text style={[s.retryText, { color: colors.destructive }]}>Retry</Text>
+                </Pressable>
+              ) : null}
             </View>
           ) : null}
           {(dimLength || dimWidth || dimHeight || dimDiameter) ? (
@@ -1472,7 +1768,8 @@ export default function EditItemScreen() {
             {keywords.map((kw) => (
               <Pressable
                 key={kw}
-                onPress={() => { setKeywords(keywords.filter(k => k !== kw)); setSaveStatus("idle"); }}
+                onPress={() => { if (saveDraftLockedRef.current) return; setKeywords(keywords.filter(k => k !== kw)); setSaveStatus("idle"); }}
+                disabled={saveDraftLocked}
                 style={[s.chip, { backgroundColor: colors.accent, borderColor: colors.primary + "44" }]}
               >
                 <Text style={[s.chipText, { color: colors.foreground }]}>{kw}</Text>
@@ -1489,7 +1786,8 @@ export default function EditItemScreen() {
           <View style={[s.addRow, { marginTop: 10 }]}>
             <KeyboardDoneInput
               value={newKeyword}
-              onChangeText={setNewKeyword}
+              editable={!saveDraftLocked}
+              onChangeText={(value) => { if (!saveDraftLockedRef.current) setNewKeyword(value); }}
               placeholder="Type keyword and press Add…"
               placeholderTextColor={colors.mutedForeground}
               style={[s.addInput, { flex: 1, backgroundColor: colors.muted, borderColor: colors.border, color: colors.foreground }]}
@@ -1500,7 +1798,7 @@ export default function EditItemScreen() {
             />
             <Pressable
               onPress={addKeyword}
-              disabled={!newKeyword.trim()}
+              disabled={saveDraftLocked || !newKeyword.trim()}
               style={[s.addBtn, { backgroundColor: newKeyword.trim() ? colors.primary : colors.muted }]}
             >
               <Text style={[s.addBtnText, { color: newKeyword.trim() ? colors.primaryForeground : colors.mutedForeground }]}>
@@ -1528,8 +1826,8 @@ export default function EditItemScreen() {
           {adminToken ? (
             <Pressable
               onPress={handleDeleteItem}
-              disabled={isSaving || deleting}
-              style={[s.deleteBtn, { backgroundColor: colors.destructive + "18", borderColor: colors.destructive + "44", opacity: isSaving || deleting ? 0.4 : 1 }]}
+              disabled={saveDraftLocked || isSaving || deleting}
+              style={[s.deleteBtn, { backgroundColor: colors.destructive + "18", borderColor: colors.destructive + "44", opacity: saveDraftLocked || isSaving || deleting ? 0.4 : 1 }]}
               accessibilityLabel="Delete this part"
             >
               {deleting
@@ -1539,18 +1837,20 @@ export default function EditItemScreen() {
           ) : null}
           <Pressable
             onPress={handleExitPress}
-            style={[s.cancelBtn, { borderColor: colors.border }]}
+            disabled={saveDraftLocked}
+            style={[s.cancelBtn, { borderColor: colors.border, opacity: saveDraftLocked ? 0.45 : 1 }]}
             accessibilityLabel="Cancel"
           >
             <Text style={[s.cancelBtnText, { color: colors.foreground }]}>Cancel</Text>
           </Pressable>
           <Pressable
             onPress={handleSave}
-            disabled={isSaving || (!hasChanges && saveStatus !== "error")}
+            disabled={saveDraftLocked || isSaving || sizeSaving === "saving" || expandedDescSaving === "saving" || (!hasChanges && saveStatus !== "error")}
             style={[
               s.saveBtn,
-              { backgroundColor: isSaving || (!hasChanges && saveStatus !== "error") ? colors.muted : colors.primary },
+              { backgroundColor: saveDraftLocked || isSaving || sizeSaving === "saving" || expandedDescSaving === "saving" || (!hasChanges && saveStatus !== "error") ? colors.muted : colors.primary },
             ]}
+            accessibilityLabel="Save Details"
           >
             {isSaving ? (
               <ActivityIndicator color={colors.primaryForeground} />
@@ -1558,7 +1858,7 @@ export default function EditItemScreen() {
               <Text
                 style={[
                   s.saveBtnText,
-                  { color: isSaving || (!hasChanges && saveStatus !== "error") ? colors.mutedForeground : colors.primaryForeground },
+                  { color: saveDraftLocked || isSaving || sizeSaving === "saving" || expandedDescSaving === "saving" || (!hasChanges && saveStatus !== "error") ? colors.mutedForeground : colors.primaryForeground },
                 ]}
               >
                 Save Details
@@ -1586,7 +1886,7 @@ export default function EditItemScreen() {
       {/* Barcode scanner modal — native only */}
       {Platform.OS !== "web" ? (
         <Modal
-          visible={scannerOpen}
+          visible={scannerOpen && !saveDraftLocked}
           animationType="slide"
           onRequestClose={() => setScannerOpen(false)}
         >
@@ -1621,7 +1921,7 @@ export default function EditItemScreen() {
         </Modal>
       ) : null}
 
-      {/* Measure modal — iOS only (LiDAR or AI Vision estimate) */}
+      {/* Measure modal — AI Vision estimate */}
       {Platform.OS === "ios" ? (
         <MeasurePartScreen
           visible={measureOpen}
@@ -1776,7 +2076,7 @@ const s = StyleSheet.create({
   // Scanner modal
   scanModal: { flex: 1, backgroundColor: "#000" },
   scanOverlay: {
-    ...StyleSheet.absoluteFillObject,
+    ...StyleSheet.absoluteFill,
     justifyContent: "space-between",
     paddingBottom: 48,
   },

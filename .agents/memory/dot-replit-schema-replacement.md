@@ -10,5 +10,7 @@ temporary workspace file and applied through `verifyAndReplaceDotReplit`.
 parses and validates the whole document before changing the active configuration.
 
 **How to apply:** Read the current file, generate the full intended TOML in a
-temporary file, call the validator/replacer, then remove the temporary file and
-run the relevant configuration checks.
+temporary workspace file, and call
+`verifyAndReplaceDotReplit({ tempFilePath: "/absolute/path/to/candidate.toml" })`.
+The successful replacement consumes the candidate file; do not require a second
+deletion. Then run the relevant configuration checks.

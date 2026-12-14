@@ -9,8 +9,11 @@
  *  visibleTileRange  — culls the N×N grid to only the tiles that are currently
  *                      on-screen (plus a 1-tile buffer), keeping memory constant.
  *  zoomStopForScale  — maps a continuous scale to the nearest discrete ZOOM_STOPS
- *                      index (0–4) using log-space distance.
- *  tileGridSize      — returns 2^stopIndex (1, 2, 4, 8, 16).
+ *                      index (0–9) using log-space distance.
+ *  tileLevelForScale — maps a scale to the server tile level (0–4); decoupled
+ *                      from the ten zoom stops.
+ *  pinchSnapStop     — picks the stop a pinch settles on without reversing.
+ *  tileGridSize      — returns 2^tileLevel (1, 2, 4, 8, 16).
  *
  * Bug classes these tests guard against:
  *  • Scale not clamped → blank map below MIN_SCALE, OOM above MAX_SCALE.
@@ -27,12 +30,16 @@ import {
   SVG_VIEWBOX_W,
   SVG_VIEWBOX_H,
   ZOOM_STOPS,
+  TILE_LEVEL_SCALES,
+  MAX_TILE_LEVEL,
   clampScale,
   panBounds,
   visibleTileRange,
   fitContentViewport,
   computeFitTarget,
   zoomStopForScale,
+  tileLevelForScale,
+  pinchSnapStop,
   tileGridSize,
 } from "@/utils/mapViewport";
 
@@ -144,8 +151,9 @@ describe("panBounds — translation limits change with scale", () => {
 // ── zoomStopForScale ──────────────────────────────────────────────────────
 
 describe("zoomStopForScale — maps continuous scale to nearest discrete stop index", () => {
-  it("ZOOM_STOPS has 5 entries (z0–z4)", () => {
-    expect(ZOOM_STOPS).toHaveLength(5);
+  it("ZOOM_STOPS has 10 entries (overview → bin)", () => {
+    expect(ZOOM_STOPS).toHaveLength(10);
+    ZOOM_STOPS.forEach((stop, idx) => expect(stop.z).toBe(idx));
   });
 
   it("returns the exact stop index when scale matches a ZOOM_STOP scale exactly", () => {
@@ -160,13 +168,14 @@ describe("zoomStopForScale — maps continuous scale to nearest discrete stop in
     expect(zoomStopForScale(ZOOM_STOPS[0]!.scale)).toBe(0);
   });
 
-  it("returns 4 (z4 bin) for scales at or near MAX_SCALE", () => {
-    expect(zoomStopForScale(MAX_SCALE)).toBe(ZOOM_STOPS.length - 1);
-    expect(zoomStopForScale(ZOOM_STOPS[4]!.scale)).toBe(4);
+  it("returns the last stop (bin) for scales at or near MAX_SCALE", () => {
+    const last = ZOOM_STOPS.length - 1;
+    expect(zoomStopForScale(MAX_SCALE)).toBe(last);
+    expect(zoomStopForScale(ZOOM_STOPS[last]!.scale)).toBe(last);
   });
 
   it("uses log-space distance: midpoint between adjacent stops rounds to the nearer one", () => {
-    // Between z0 (1.5) and z1 (4): geometric midpoint is sqrt(1.5*4) ≈ 2.45.
+    // Between stop 0 (1.5) and stop 1: compare against the geometric midpoint.
     // Scales below the midpoint → z0; above → z1.
     const mid = Math.sqrt(ZOOM_STOPS[0]!.scale * ZOOM_STOPS[1]!.scale);
     expect(zoomStopForScale(mid * 0.99)).toBe(0);
@@ -189,7 +198,7 @@ describe("zoomStopForScale — maps continuous scale to nearest discrete stop in
   });
 
   it("is monotonically non-decreasing: higher scales map to same or higher stop", () => {
-    const asc = [...ZOOM_STOPS.map(s => s.scale), MIN_SCALE, 2, 6, 15, 30].sort((a, b) => a - b);
+    const asc = [...ZOOM_STOPS.map(s => s.scale), MIN_SCALE, 2, 6, 15, 30, 40].sort((a, b) => a - b);
     let prev = zoomStopForScale(asc[0]!);
     for (const s of asc.slice(1)) {
       const cur = zoomStopForScale(s);
@@ -227,17 +236,150 @@ describe("tileGridSize — returns 2^stopIndex tile-grid dimension", () => {
     expect(tileGridSize(4)).toBe(16);
   });
 
-  it("tileGridSize(stopIdx) === 2^stopIdx for all valid indices", () => {
-    for (let i = 0; i < ZOOM_STOPS.length; i++) {
-      expect(tileGridSize(i)).toBe(Math.pow(2, i));
+  it("tileGridSize(level) === 2^level for every server tile level", () => {
+    for (let z = 0; z <= MAX_TILE_LEVEL; z++) {
+      expect(tileGridSize(z)).toBe(Math.pow(2, z));
     }
   });
 
-  it("composed with zoomStopForScale: exact stop scales always produce the correct grid size", () => {
+  it("composed with tileLevelForScale: tile-level reference scales produce the correct grid size", () => {
     const expected = [1, 2, 4, 8, 16];
-    ZOOM_STOPS.forEach((stop, idx) => {
-      expect(tileGridSize(zoomStopForScale(stop.scale))).toBe(expected[idx]);
+    TILE_LEVEL_SCALES.forEach((s, idx) => {
+      expect(tileGridSize(tileLevelForScale(s))).toBe(expected[idx]);
     });
+  });
+});
+
+// ── 10-stop zoom ladder ───────────────────────────────────────────────────
+
+describe("ZOOM_STOPS — ten evenly log-spaced stops from overview to bin", () => {
+  it("keeps overview (1.5×) first and 45× last — zoom range unchanged", () => {
+    expect(ZOOM_STOPS[0]!.scale).toBe(1.5);
+    expect(ZOOM_STOPS[0]!.label).toBe("overview");
+    expect(ZOOM_STOPS[ZOOM_STOPS.length - 1]!.scale).toBe(45);
+    expect(ZOOM_STOPS[ZOOM_STOPS.length - 1]!.label).toBe("bin");
+    expect(ZOOM_STOPS[0]!.scale).toBeGreaterThanOrEqual(MIN_SCALE);
+    expect(ZOOM_STOPS[ZOOM_STOPS.length - 1]!.scale).toBeLessThanOrEqual(MAX_SCALE);
+  });
+
+  it("stops are strictly increasing with unique labels", () => {
+    for (let i = 1; i < ZOOM_STOPS.length; i++) {
+      expect(ZOOM_STOPS[i]!.scale).toBeGreaterThan(ZOOM_STOPS[i - 1]!.scale);
+    }
+    expect(new Set(ZOOM_STOPS.map((s) => s.label)).size).toBe(ZOOM_STOPS.length);
+  });
+
+  it("each step is ≈ the same log ratio (30^(1/9) ≈ 1.459, within 3%)", () => {
+    const ideal = Math.pow(45 / 1.5, 1 / 9);
+    for (let i = 1; i < ZOOM_STOPS.length; i++) {
+      const ratio = ZOOM_STOPS[i]!.scale / ZOOM_STOPS[i - 1]!.scale;
+      expect(Math.abs(ratio / ideal - 1)).toBeLessThan(0.03);
+    }
+  });
+
+  it("stepping in from overview reaches the closest stop in exactly 9 presses (and 9 back out)", () => {
+    // Mirrors useMapZoomSteps: next = min(len-1, zoomStopForScale(scale)+1).
+    let scale = ZOOM_STOPS[0]!.scale;
+    let presses = 0;
+    while (zoomStopForScale(scale) < ZOOM_STOPS.length - 1) {
+      scale = ZOOM_STOPS[Math.min(ZOOM_STOPS.length - 1, zoomStopForScale(scale) + 1)]!.scale;
+      presses++;
+    }
+    expect(presses).toBe(9);
+    presses = 0;
+    while (zoomStopForScale(scale) > 0) {
+      scale = ZOOM_STOPS[Math.max(0, zoomStopForScale(scale) - 1)]!.scale;
+      presses++;
+    }
+    expect(presses).toBe(9);
+  });
+});
+
+// ── tileLevelForScale ─────────────────────────────────────────────────────
+
+describe("tileLevelForScale — stops are decoupled from the five server tile levels", () => {
+  it("server tile pyramid still has exactly five levels (z0–z4)", () => {
+    expect(TILE_LEVEL_SCALES).toEqual([1.5, 4, 10, 22, 45]);
+    expect(MAX_TILE_LEVEL).toBe(4);
+  });
+
+  it("every zoom stop maps to a tile level in [0, MAX_TILE_LEVEL] — never 5–9", () => {
+    for (const stop of ZOOM_STOPS) {
+      const z = tileLevelForScale(stop.scale);
+      expect(z).toBeGreaterThanOrEqual(0);
+      expect(z).toBeLessThanOrEqual(MAX_TILE_LEVEL);
+    }
+  });
+
+  it("extreme scales are clamped to valid tile levels", () => {
+    for (const s of [0.001, MIN_SCALE, MAX_SCALE, 9999]) {
+      const z = tileLevelForScale(s);
+      expect(z).toBeGreaterThanOrEqual(0);
+      expect(z).toBeLessThanOrEqual(MAX_TILE_LEVEL);
+    }
+  });
+
+  it("stop → tile-level mapping is monotonic and covers all five levels", () => {
+    const levels = ZOOM_STOPS.map((s) => tileLevelForScale(s.scale));
+    for (let i = 1; i < levels.length; i++) {
+      expect(levels[i]!).toBeGreaterThanOrEqual(levels[i - 1]!);
+    }
+    expect(new Set(levels)).toEqual(new Set([0, 1, 2, 3, 4]));
+    expect(levels[0]).toBe(0);
+    expect(levels[levels.length - 1]).toBe(MAX_TILE_LEVEL);
+  });
+
+  it("tile sharpness unchanged: same level as the original five-stop model at the same scale", () => {
+    // Original model: tile level = nearest of [1.5, 4, 10, 22, 45] by log distance.
+    const original = (s: number) => {
+      let best = 0; let bestD = Infinity;
+      [1.5, 4, 10, 22, 45].forEach((r, i) => {
+        const d = Math.abs(Math.log(s) - Math.log(r));
+        if (d < bestD) { bestD = d; best = i; }
+      });
+      return best;
+    };
+    for (const stop of ZOOM_STOPS) {
+      expect(tileLevelForScale(stop.scale)).toBe(original(stop.scale));
+    }
+  });
+});
+
+// ── pinchSnapStop ─────────────────────────────────────────────────────────
+
+describe("pinchSnapStop — pinch end settles on a stop without reversing direction", () => {
+  it("zooming in never settles below the release scale", () => {
+    for (let s = 1.6; s < 45; s *= 1.07) {
+      const idx = pinchSnapStop(s, 1.5);
+      expect(ZOOM_STOPS[idx]!.scale).toBeGreaterThanOrEqual(s);
+    }
+  });
+
+  it("zooming out never settles above the release scale", () => {
+    for (let s = 44; s > 1.5; s /= 1.07) {
+      const idx = pinchSnapStop(s, 45);
+      expect(ZOOM_STOPS[idx]!.scale).toBeLessThanOrEqual(s);
+    }
+  });
+
+  it("slight zoom-in past a stop advances to the next stop, not back", () => {
+    // 3.2 → 3.5: nearest is 3.2 (index 2) but the gesture zoomed in.
+    expect(pinchSnapStop(3.5, 3.2)).toBe(3);
+  });
+
+  it("slight zoom-out below a stop settles on the previous stop, not back up", () => {
+    // 4.7 → 4.4: nearest is 4.7 (index 3) but the gesture zoomed out.
+    expect(pinchSnapStop(4.4, 4.7)).toBe(2);
+  });
+
+  it("picks the nearest stop when it already lies in the gesture direction", () => {
+    expect(pinchSnapStop(4.5, 3.2)).toBe(3);
+    expect(pinchSnapStop(3.3, 4.7)).toBe(2);
+  });
+
+  it("clamps to the ends of the range", () => {
+    expect(pinchSnapStop(60, 30)).toBe(ZOOM_STOPS.length - 1);
+    expect(pinchSnapStop(1.0, 2)).toBe(0);
   });
 });
 
@@ -327,8 +469,8 @@ describe("visibleTileRange — culls N×N grid to only on-screen tiles", () => {
 // rebuilds with overlapping crossfade animations.
 //
 // Fix: applyFit now sets springActive=true before the spring and commits
-// exactly ONE setRenderZoom(zoomStopForScale(targetS)) in the spring's onEnd
-// callback.  The discrete zoom-stop model (5 presets) also means the tile
+// exactly ONE setRenderZoom(tileLevelForScale(targetS)) in the spring's onEnd
+// callback.  The discrete zoom-stop model (10 presets) also means the tile
 // grid never rebuilds mid-spring — only on stop commitment.
 //
 // These tests verify the mathematical invariants that make the fix correct:

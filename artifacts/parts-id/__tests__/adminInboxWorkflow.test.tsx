@@ -13,6 +13,8 @@ global.IS_REACT_ACT_ENVIRONMENT = true;
 import React from "react";
 import { act, fireEvent, render } from "@testing-library/react-native";
 import type { TestInstance } from "test-renderer";
+import { setOnUnauthorized } from "../utils/appAuth";
+import { TimeoutError } from "@workspace/api-client-react";
 
 // ── expo-router ───────────────────────────────────────────────────────────────
 
@@ -87,8 +89,6 @@ function makeAppMock(overrides: Record<string, unknown> = {}) {
     setPendingInventorySearch: jest.fn(),
     textFontScale: 1,
     pinnedParts: [],
-    pendingLidarDims: null,
-    setPendingLidarDims: jest.fn(),
     approvalStatus: "approved" as const,
     ...overrides,
   };
@@ -206,6 +206,7 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
+  setOnUnauthorized(null);
   if (activeTree) {
     await activeTree.unmount();
     activeTree = null;
@@ -221,6 +222,53 @@ const AdminInboxScreen = (require("../app/admin-inbox") as {
 }).default;
 
 describe("AdminInboxScreen — protected inbox workflow", () => {
+  it.each([403, 503])("keeps %i as a retryable read error without expiring the session", async status => {
+    const expired = jest.fn();
+    setOnUnauthorized(expired);
+    mockFetch.mockResolvedValue(jsonResponse({}, false, status));
+    activeTree = await render(React.createElement(AdminInboxScreen));
+    await act(flushPromises);
+    expect(instText(getRoot())).toContain(`Server error ${status}`);
+    expect(expired).not.toHaveBeenCalled();
+  });
+
+  it("ends a timed-out read with a retry option instead of leaving loading active", async () => {
+    const expired = jest.fn();
+    setOnUnauthorized(expired);
+    mockFetch.mockRejectedValueOnce(new TimeoutError(30_000));
+    activeTree = await render(React.createElement(AdminInboxScreen));
+    await act(flushPromises);
+    expect(instText(getRoot())).toContain("Retry");
+    expect(instText(getRoot())).not.toContain("Loading messages");
+    expect(expired).not.toHaveBeenCalled();
+  });
+
+  it("expires on a 401 read and never publishes a later successful response", async () => {
+    const expired = jest.fn();
+    setOnUnauthorized(expired);
+    mockFetch.mockResolvedValueOnce(jsonResponse({}, false, 401));
+    activeTree = await render(React.createElement(AdminInboxScreen));
+    await act(flushPromises);
+    expect(expired).toHaveBeenCalledTimes(1);
+    expect(instText(getRoot())).not.toContain("Need help identifying a part");
+    expect(instText(getRoot())).not.toContain("Retry");
+  });
+
+  it("expires on a 401 mark-read without marking the row read", async () => {
+    const expired = jest.fn();
+    setOnUnauthorized(expired);
+    mockFetch.mockImplementation((_url: string, init?: RequestInit) =>
+      Promise.resolve(init?.method === "PATCH" ? jsonResponse({}, false, 401) : jsonResponse([CONTACT_ROWS[0]])));
+    activeTree = await render(React.createElement(AdminInboxScreen));
+    await act(flushPromises);
+    await act(async () => {
+      await fireEvent.press(findPressable(getRoot(), "Need help identifying a part")!);
+      await flushPromises();
+    });
+    expect(expired).toHaveBeenCalledTimes(1);
+    expect(hasExactText(getRoot(), "1")).toBe(true);
+    expect(findPressableByLabel(getRoot(), "Retry marking message as read")).toBeNull();
+  });
   it("loads messages, expands an unread row, marks it read, and updates the visible state", async () => {
     let resolvePatch!: (response: MockResponse) => void;
     const patchResponse = new Promise<MockResponse>((resolve) => {
@@ -237,9 +285,10 @@ describe("AdminInboxScreen — protected inbox workflow", () => {
       await flushPromises();
     });
 
-    expect(mockFetch).toHaveBeenCalledWith("http://localhost:3001/api/contact", {
+    expect(mockFetch).toHaveBeenCalledWith("http://localhost:3001/api/contact", expect.objectContaining({
       headers: { Authorization: `Bearer ${ADMIN_TOKEN}` },
-    });
+      signal: expect.anything(),
+    }));
     expect(instText(getRoot())).toContain("Need help identifying a part");
     expect(instText(getRoot())).toContain("2 messages");
     expect(hasExactText(getRoot(), "1")).toBe(true);
@@ -262,10 +311,10 @@ describe("AdminInboxScreen — protected inbox workflow", () => {
     expect(mockFetch).toHaveBeenCalledTimes(2);
     expect(mockFetch.mock.calls[1]).toEqual([
       "http://localhost:3001/api/contact/42/read",
-      {
+      expect.objectContaining({
         method: "PATCH",
         headers: { Authorization: `Bearer ${ADMIN_TOKEN}` },
-      },
+      }),
     ]);
     expect(hasExactText(getRoot(), "1")).toBe(true);
 

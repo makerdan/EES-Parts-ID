@@ -1,0 +1,7 @@
+{
+  "name": "deepmerge",
+  "version": "4.3.2-workspace.0",
+  "description": "Workspace-maintained deepmerge compatibility fork with safe own-property copying",
+  "main": "index.js",
+  "license": "MIT"
+}

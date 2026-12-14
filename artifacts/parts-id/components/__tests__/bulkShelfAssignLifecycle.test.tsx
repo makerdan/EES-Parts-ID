@@ -51,6 +51,7 @@ jest.mock("@tanstack/react-query", () => ({
 }));
 
 jest.mock("@workspace/api-client-react", () => ({
+  ...jest.requireActual("@workspace/api-client-react"),
   listInventory: (...args: unknown[]) => mockListInventory(...args),
   useListInventory: jest.fn(() => ({ data: null })),
   useUpdateItemBarcodes: jest.fn(() => ({ mutateAsync: jest.fn().mockResolvedValue(undefined) })),

@@ -5,13 +5,8 @@
  *   POST /api/admin/catalog-pdf/:jobId/resume — idempotency guard behaviour
  *     when a client retries a chunk that was already fully processed.
  *
- *   Three scenarios:
- *     1. Fully-processed chunk retried: second POST returns 200
- *        "Chunk already processed, no-op" with no additional DB writes.
- *     2. Partial chunk (processedPages < chunkPageOffset + chunkPageCount):
- *        normal processing is triggered (guard does NOT fire).
- *     3. Request omitting chunkPageCount (legacy client): guard is bypassed
- *        entirely and normal processing proceeds.
+ * Completed chunks replay without side effects; failed jobs must either
+ * continue partial progress or roll back an uncertain fully-counted attempt.
  */
 
 // ── Module mocks — must be declared before any imports ────────────────────────
@@ -58,11 +53,13 @@ jest.mock("../src/lib/objectStorage", () => ({
 
 import supertest from "supertest";
 import app from "../src/app";
-import { signAdminToken } from "./helpers/adminAuth";
-import { db, catalogPdfJobTable } from "@workspace/db";
+import { ADMIN_TEST_USER_ID, signAdminToken } from "./helpers/adminAuth";
+import { db, catalogPdfJobTable, inventoryTable } from "@workspace/db";
 import { eq, inArray } from "drizzle-orm";
+import { bestEffortFixtureCleanup, cleanupTestUser, seedTestUser, workerQualifiedUserId } from "./helpers/testDb";
 import { extractPdfPages } from "../src/utils/pdfProcessor";
 import { extractCatalogPage } from "../src/utils/catalogExtractor";
+import { SHUTDOWN_ERROR_MESSAGE, awaitJobTermination } from "../src/routes/catalogPdf";
 
 // ── Typed mocks ───────────────────────────────────────────────────────────────
 
@@ -74,11 +71,13 @@ const mockExtractCatalogPage = extractCatalogPage as jest.MockedFunction<typeof 
 const ADMIN_SECRET = "jest-chunk-idempotency-secret";
 const VENDOR = "JEST-IDEMPOTENCY-VENDOR";
 const STUB_PDF_B64 = Buffer.from("%PDF-1.4\n%%EOF").toString("base64");
+const OTHER_ADMIN = workerQualifiedUserId("chunk-idempotency-other");
 
 // ── State ─────────────────────────────────────────────────────────────────────
 
 let adminToken: string;
 const seededJobIds: number[] = [];
+const seededInventoryIds: number[] = [];
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -101,6 +100,7 @@ async function seedJob(
     .values({
       vendor: VENDOR,
       filename: "jest-idempotency.pdf",
+      ownerClerkUserId: ADMIN_TEST_USER_ID,
       status: "failed",
       processedPages: 0,
       matchedParts: 0,
@@ -125,20 +125,25 @@ async function readJobRow(jobId: number) {
   return row;
 }
 
-async function waitForJobTerminal(
-  jobId: number,
-  timeoutMs = 10_000,
-): Promise<string> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    const res = await supertest(app)
-      .get(`/api/admin/catalog-pdf/${jobId}/status`)
-      .set("Authorization", `Bearer ${adminToken}`);
-    const { status } = res.body as { status: string };
-    if (status === "done" || status === "failed" || status === "cancelled") return status;
-    await new Promise((r) => setTimeout(r, 50));
-  }
-  throw new Error(`Job ${jobId} did not reach a terminal state within ${timeoutMs}ms`);
+async function seedInventory(jobId: number): Promise<number> {
+  const [row] = await db.insert(inventoryTable).values({
+    vendor: VENDOR,
+    catalog: `JEST-IDEMPOTENCY-${jobId}`,
+    description: "Existing catalog item",
+    imageSource: "pdf_extraction",
+    catalogPdfJobId: jobId,
+    binLocations: [],
+    aiKeywords: [],
+  }).returning({ id: inventoryTable.id });
+  if (!row) throw new Error("Failed to seed inventory");
+  seededInventoryIds.push(row.id);
+  return row.id;
+}
+
+async function inventoryIds(jobId: number): Promise<number[]> {
+  const rows = await db.select({ id: inventoryTable.id }).from(inventoryTable)
+    .where(eq(inventoryTable.catalogPdfJobId, jobId));
+  return rows.map((row) => row.id);
 }
 
 // ── Setup / teardown ──────────────────────────────────────────────────────────
@@ -146,6 +151,7 @@ async function waitForJobTerminal(
 beforeAll(async () => {
   process.env.ADMIN_PASSWORD = ADMIN_SECRET;
   adminToken = signAdminToken(Date.now(), ADMIN_SECRET);
+  await seedTestUser({ clerkUserId: OTHER_ADMIN, role: "admin" });
   mockExtractCatalogPage.mockResolvedValue({ entries: [], rawText: "" });
 }, 15_000);
 
@@ -155,26 +161,34 @@ afterEach(() => {
 });
 
 afterAll(async () => {
-  if (seededJobIds.length > 0) {
-    await db.delete(catalogPdfJobTable).where(inArray(catalogPdfJobTable.id, seededJobIds));
+  await Promise.all(seededJobIds.map((jobId) => awaitJobTermination(jobId)));
+  if (seededInventoryIds.length > 0) {
+    await bestEffortFixtureCleanup("catalog PDF idempotency inventory", async () => {
+      await db.delete(inventoryTable).where(inArray(inventoryTable.id, seededInventoryIds));
+    });
   }
+  if (seededJobIds.length > 0) {
+    await bestEffortFixtureCleanup("catalog PDF idempotency jobs", async () => {
+      await db.delete(catalogPdfJobTable).where(inArray(catalogPdfJobTable.id, seededJobIds));
+    });
+  }
+  await cleanupTestUser(OTHER_ADMIN);
 }, 15_000);
 
-// =============================================================================
-// Suite 1: Fully-processed chunk retried → no-op (idempotency guard fires)
-// =============================================================================
+// -----------------------------------------------------------------------------
+// Suite 1: Completed chunk retries are no-ops
+// -----------------------------------------------------------------------------
 
 describe("POST /api/admin/catalog-pdf/:jobId/resume — idempotency guard for duplicate chunk retry", () => {
   it(
-    "returns 200 with 'Chunk already processed, no-op' when chunkPageOffset + chunkPageCount <= processedPages",
+    "returns 200 with no writes for a completed first chunk at offset zero",
     async () => {
-      // processedPages=5, chunkPageOffset=0, chunkPageCount=5 → 5 >= 0+5, guard fires.
       const jobId = await seedJob({
-        status: "failed",
+        status: "done",
         processedPages: 5,
         totalPages: 5,
-        errorMessage: "Simulated network retry",
       });
+      const itemId = await seedInventory(jobId);
 
       const res = await supertest(app)
         .post(`/api/admin/catalog-pdf/${jobId}/resume`)
@@ -185,72 +199,123 @@ describe("POST /api/admin/catalog-pdf/:jobId/resume — idempotency guard for du
       expect(res.body.message).toBe("Chunk already processed, no-op");
       expect(res.body.jobId).toBe(String(jobId));
       expect(res.body.resumeFromPage).toBe(5);
-    },
-    15_000,
-  );
-
-  it(
-    "makes no additional DB writes (status stays 'failed', extractCatalogPage not called) on no-op",
-    async () => {
-      // Guard must return before the status update to 'processing' and before
-      // any async PDF processing — confirming zero duplicate inventory inserts.
-      const jobId = await seedJob({
-        status: "failed",
-        processedPages: 3,
-        totalPages: 3,
-        errorMessage: "Simulated retry",
-      });
-
-      await supertest(app)
-        .post(`/api/admin/catalog-pdf/${jobId}/resume`)
-        .set("Authorization", `Bearer ${adminToken}`)
-        .send({ pdfBase64: STUB_PDF_B64, chunkPageOffset: 0, chunkPageCount: 3 })
-        .expect(200);
-
-      // extractPdfPages and extractCatalogPage must not have been called —
-      // if either fires, pages would have been re-processed and inventory
-      // duplicates could result.
+      expect(await readJobRow(jobId)).toEqual({ status: "done", processedPages: 5 });
+      expect(await inventoryIds(jobId)).toEqual([itemId]);
       expect(mockExtractPdfPages).not.toHaveBeenCalled();
       expect(mockExtractCatalogPage).not.toHaveBeenCalled();
-
-      // The job status must remain 'failed'; the guard short-circuits before
-      // the synchronous status update to 'processing'.
-      const row = await readJobRow(jobId);
-      expect(row.status).toBe("failed");
-      expect(row.processedPages).toBe(3);
     },
     15_000,
   );
 
   it(
-    "fires the guard when processedPages strictly exceeds chunkPageOffset + chunkPageCount",
+    "leaves a completed later chunk and its inventory untouched",
     async () => {
-      // processedPages=10, offset=2, count=5 → 10 >= 2+5=7, guard fires.
+      const parentId = await seedJob({ status: "done", chunkCount: 2, processedPages: 10 });
       const jobId = await seedJob({
-        status: "failed",
+        status: "done",
+        parentJobId: parentId,
+        chunkIndex: 1,
+        chunkCount: 2,
         processedPages: 10,
-        totalPages: 7,
-        errorMessage: "Simulated over-processed retry",
+        totalPages: 5,
+        pageOffset: 5,
       });
+      const itemId = await seedInventory(jobId);
 
       const res = await supertest(app)
         .post(`/api/admin/catalog-pdf/${jobId}/resume`)
         .set("Authorization", `Bearer ${adminToken}`)
-        .send({ pdfBase64: STUB_PDF_B64, chunkPageOffset: 2, chunkPageCount: 5 })
+        .send({ pdfBase64: STUB_PDF_B64, chunkPageOffset: 5, chunkPageCount: 5 })
         .expect(200);
 
-      expect(res.body.message).toBe("Chunk already processed, no-op");
+      expect(res.body).toMatchObject({ message: "Chunk already processed, no-op", resumeFromPage: 10 });
       expect(mockExtractPdfPages).not.toHaveBeenCalled();
+      expect(mockExtractCatalogPage).not.toHaveBeenCalled();
+      expect(await readJobRow(jobId)).toEqual({ status: "done", processedPages: 10 });
+      expect(await inventoryIds(jobId)).toEqual([itemId]);
     },
     15_000,
   );
+
+  it("acknowledges a fully processed chunk with image errors without repeating any work", async () => {
+    const jobId = await seedJob({
+      status: "done_with_errors",
+      processedPages: 5,
+      totalPages: 5,
+      errorMessage: "image_upload_failed",
+    });
+    const itemId = await seedInventory(jobId);
+
+    const res = await supertest(app)
+      .post(`/api/admin/catalog-pdf/${jobId}/resume`)
+      .set("Authorization", `Bearer ${adminToken}`)
+      .send({ pdfBase64: STUB_PDF_B64, chunkPageOffset: 0, chunkPageCount: 5 })
+      .expect(200);
+
+    expect(res.body).toMatchObject({ message: "Chunk already processed, no-op", resumeFromPage: 5 });
+    expect(await readJobRow(jobId)).toEqual({ status: "done_with_errors", processedPages: 5 });
+    expect(await inventoryIds(jobId)).toEqual([itemId]);
+    expect(mockExtractPdfPages).not.toHaveBeenCalled();
+    expect(mockExtractCatalogPage).not.toHaveBeenCalled();
+  }, 15_000);
+
+  it(
+    "does not expose an owned completed job to a different admin",
+    async () => {
+      const jobId = await seedJob({
+        status: "done",
+        processedPages: 5,
+        totalPages: 5,
+      });
+      const itemId = await seedInventory(jobId);
+
+      await supertest(app)
+        .post(`/api/admin/catalog-pdf/${jobId}/resume`)
+        .set("Authorization", `Bearer ${OTHER_ADMIN}`)
+        .send({ pdfBase64: STUB_PDF_B64, chunkPageOffset: 0, chunkPageCount: 5 })
+        .expect(404);
+
+      expect(mockExtractPdfPages).not.toHaveBeenCalled();
+      expect(await readJobRow(jobId)).toEqual({ status: "done", processedPages: 5 });
+      expect(await inventoryIds(jobId)).toEqual([itemId]);
+    },
+    15_000,
+  );
+  it("still requires a PDF payload for completed replays", async () => {
+    const jobId = await seedJob({ status: "done", processedPages: 5 });
+    await supertest(app).post(`/api/admin/catalog-pdf/${jobId}/resume`)
+      .set("Authorization", `Bearer ${adminToken}`)
+      .send({ chunkPageOffset: 0, chunkPageCount: 5 }).expect(400);
+    expect(mockExtractPdfPages).not.toHaveBeenCalled();
+    expect(await readJobRow(jobId)).toEqual({ status: "done", processedPages: 5 });
+  });
 });
 
-// =============================================================================
+// -----------------------------------------------------------------------------
 // Suite 2: Partial chunk — guard does NOT fire, normal processing continues
-// =============================================================================
+// -----------------------------------------------------------------------------
 
 describe("POST /api/admin/catalog-pdf/:jobId/resume — partial chunk bypasses idempotency guard", () => {
+  it("rolls back and reprocesses a failed chunk even when its page count looks complete", async () => {
+    const jobId = await seedJob({
+      status: "failed", processedPages: 3, totalPages: 3,
+      errorMessage: "Last page failed to commit",
+    });
+    const staleItem = await seedInventory(jobId);
+    mockExtractPdfPages.mockResolvedValueOnce(makeFakePages(3));
+
+    const res = await supertest(app).post(`/api/admin/catalog-pdf/${jobId}/resume`)
+      .set("Authorization", `Bearer ${adminToken}`)
+      .send({ pdfBase64: STUB_PDF_B64, chunkPageOffset: 0, chunkPageCount: 3 })
+      .expect(200);
+    expect(res.body).toMatchObject({ message: "Job resuming", resumeFromPage: 0 });
+    await awaitJobTermination(jobId);
+    expect(mockExtractPdfPages).toHaveBeenCalledTimes(1);
+    expect(mockExtractCatalogPage).toHaveBeenCalledTimes(3);
+    expect(await readJobRow(jobId)).toEqual({ status: "done", processedPages: 3 });
+    expect(await inventoryIds(jobId)).not.toContain(staleItem);
+  }, 20_000);
+
   it(
     "processes remaining pages when processedPages < chunkPageOffset + chunkPageCount",
     async () => {
@@ -263,7 +328,7 @@ describe("POST /api/admin/catalog-pdf/:jobId/resume — partial chunk bypasses i
         status: "failed",
         processedPages: ALREADY_PROCESSED,
         totalPages: CHUNK_PAGES,
-        errorMessage: "Crash after partial processing",
+        errorMessage: SHUTDOWN_ERROR_MESSAGE,
       });
 
       mockExtractPdfPages.mockResolvedValueOnce(makeFakePages(CHUNK_PAGES));
@@ -274,8 +339,8 @@ describe("POST /api/admin/catalog-pdf/:jobId/resume — partial chunk bypasses i
         .send({ pdfBase64: STUB_PDF_B64, chunkPageOffset: 0, chunkPageCount: CHUNK_PAGES })
         .expect(200);
 
-      const finalStatus = await waitForJobTerminal(jobId);
-      expect(finalStatus).toBe("done");
+      await awaitJobTermination(jobId);
+      expect((await readJobRow(jobId)).status).toBe("done");
 
       // Processing should have resumed from page 2, so 3 pages are extracted.
       const remainingPages = CHUNK_PAGES - ALREADY_PROCESSED;
@@ -309,23 +374,22 @@ describe("POST /api/admin/catalog-pdf/:jobId/resume — partial chunk bypasses i
       expect(res.body.message).not.toBe("Chunk already processed, no-op");
       expect(res.body.message).toBe("Job resuming");
 
-      await waitForJobTerminal(jobId);
+      await awaitJobTermination(jobId);
+      expect((await readJobRow(jobId)).status).toBe("done");
     },
     20_000,
   );
 });
 
-// =============================================================================
-// Suite 3: Legacy client omitting chunkPageCount — guard is fully bypassed
-// =============================================================================
+// -----------------------------------------------------------------------------
+// Suite 3: Without a usable chunk count, failed attempts are never no-ops
+// -----------------------------------------------------------------------------
 
 describe("POST /api/admin/catalog-pdf/:jobId/resume — legacy client omitting chunkPageCount", () => {
   it(
     "bypasses the idempotency guard and resumes normally when chunkPageCount is absent",
     async () => {
-      // Even though processedPages already equals the total pages, omitting
-      // chunkPageCount means the guard cannot fire (chunkPageCount is null).
-      // This preserves compatibility with older clients that don't send it.
+      // The stored page count still identifies a fully counted failed attempt.
       const CHUNK_PAGES = 3;
       const ALREADY_PROCESSED = 3;
 
@@ -348,10 +412,12 @@ describe("POST /api/admin/catalog-pdf/:jobId/resume — legacy client omitting c
       expect(res.body.message).not.toBe("Chunk already processed, no-op");
       expect(res.body.message).toBe("Job resuming");
 
-      await waitForJobTerminal(jobId);
+      await awaitJobTermination(jobId);
 
       // extractPdfPages must have been called — the resume proceeded normally.
       expect(mockExtractPdfPages).toHaveBeenCalledTimes(1);
+      expect(mockExtractCatalogPage).toHaveBeenCalledTimes(CHUNK_PAGES);
+      expect(await readJobRow(jobId)).toEqual({ status: "done", processedPages: 3 });
     },
     20_000,
   );
@@ -376,7 +442,10 @@ describe("POST /api/admin/catalog-pdf/:jobId/resume — legacy client omitting c
 
       expect(res.body.message).not.toBe("Chunk already processed, no-op");
 
-      await waitForJobTerminal(jobId);
+      await awaitJobTermination(jobId);
+      expect(mockExtractPdfPages).toHaveBeenCalledTimes(1);
+      expect(mockExtractCatalogPage).toHaveBeenCalledTimes(5);
+      expect(await readJobRow(jobId)).toEqual({ status: "done", processedPages: 5 });
     },
     20_000,
   );
@@ -402,7 +471,10 @@ describe("POST /api/admin/catalog-pdf/:jobId/resume — legacy client omitting c
 
       expect(res.body.message).not.toBe("Chunk already processed, no-op");
 
-      await waitForJobTerminal(jobId);
+      await awaitJobTermination(jobId);
+      expect(mockExtractPdfPages).toHaveBeenCalledTimes(1);
+      expect(mockExtractCatalogPage).toHaveBeenCalledTimes(5);
+      expect(await readJobRow(jobId)).toEqual({ status: "done", processedPages: 5 });
     },
     20_000,
   );

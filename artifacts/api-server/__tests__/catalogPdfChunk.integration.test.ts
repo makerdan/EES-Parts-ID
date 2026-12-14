@@ -69,6 +69,7 @@ import app from "../src/app";
 import { signAdminToken } from "./helpers/adminAuth";
 import { db, catalogPdfJobTable } from "@workspace/db";
 import { eq, inArray } from "drizzle-orm";
+import { bestEffortFixtureCleanup } from "./helpers/testDb";
 import { extractPdfPages } from "../src/utils/pdfProcessor";
 import { extractCatalogPage } from "../src/utils/catalogExtractor";
 import { matchCatalogNumber } from "../src/utils/catalogMatcher";
@@ -128,7 +129,9 @@ beforeAll(async () => {
 
 afterAll(async () => {
   if (seededIds.length > 0) {
-    await db.delete(catalogPdfJobTable).where(inArray(catalogPdfJobTable.id, seededIds));
+    await bestEffortFixtureCleanup("catalog PDF chunk jobs", async () => {
+      await db.delete(catalogPdfJobTable).where(inArray(catalogPdfJobTable.id, seededIds));
+    });
   }
 }, 15_000);
 
@@ -320,6 +323,33 @@ describe("POST /api/admin/catalog-pdf — subsequent chunks use parentJobId", ()
     expect(child1!.pageOffset).toBe(20);
     expect(child1!.parentJobId).toBe(Number(parentId));
   });
+
+  it.each(["done", "done_with_errors"] as const)(
+    "rejects a new chunk when the parent is already %s",
+    async (status) => {
+      const parentId = await seedJob({ chunkCount: 2, status });
+
+      const response = await supertest(app)
+        .post("/api/admin/catalog-pdf")
+        .set("Authorization", `Bearer ${adminToken}`)
+        .send({
+          pdfBase64: STUB_PDF_B64,
+          vendor: "EATON",
+          chunkIndex: 1,
+          chunkCount: 2,
+          pageOffset: 20,
+          parentJobId: parentId,
+        })
+        .expect(409);
+
+      expect(response.body.error).toMatch(new RegExp(`status "${status}"`));
+      const children = await db
+        .select({ id: catalogPdfJobTable.id })
+        .from(catalogPdfJobTable)
+        .where(eq(catalogPdfJobTable.parentJobId, parentId));
+      expect(children).toHaveLength(0);
+    },
+  );
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -385,7 +415,10 @@ describe("GET /api/admin/catalog-pdf/:id/status — parent job aggregation", () 
       .set("Authorization", `Bearer ${adminToken}`)
       .expect(200);
 
-    expect(res.body.errorMessage).toContain("AI call timed out");
+    expect(res.body.errorMessage).toBe("UnknownError");
+    expect(res.body.failedChunks).toEqual([
+      { chunkJobId: expect.any(String), chunkIndex: 0 },
+    ]);
   });
 
   it("aggregates partsFound and concatenates unmatchedParts from all children", async () => {

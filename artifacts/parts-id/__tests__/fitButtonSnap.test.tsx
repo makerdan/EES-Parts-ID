@@ -1,6 +1,8 @@
 /**
- * Component-level regression tests: applyFit and applyFitIfReady always snap
- * to ZOOM_STOPS[0]!.scale (z0) and call computeFitTarget on both phone and iPad.
+ * Component-level regression tests: applyFit (Fit to screen) and
+ * applyFitIfReady (startup fit) both snap to ZOOM_STOPS[0]!.scale (overview)
+ * through the same computeFitTarget call on both phone and iPad, so a fresh
+ * open matches what pressing Fit to screen produces.
  *
  * These tests mount a real WarehouseMapView instance (with native deps mocked)
  * and trigger the actual callback paths rather than re-implementing the logic.
@@ -331,10 +333,11 @@ afterEach(async () => {
 //
 // Flow: AsyncStorage returns null → pendingFit.current = true → onLayout fires
 // → applyFitIfReadyRef.current() runs with real container dims + SVG viewBox
-// → computeFitTarget is called with { snapToOverview: false } → raw fit scale
-//   (< ZOOM_STOPS[0].scale) is committed; zoomStopForScale still resolves to 0.
+// → computeFitTarget is called with exactly the same arguments the Fit button
+//   uses → scale === ZOOM_STOPS[0].scale (overview), so a fresh open matches
+//   what pressing "Fit to screen" produces.
 
-describe("applyFitIfReady — raw fit (snapToOverview:false) on callback invocation", () => {
+describe("applyFitIfReady — startup fit matches the Fit to screen button", () => {
   async function mountAndLayout(containerW: number, containerH: number) {
     const result = trackResult(await render(<WarehouseMapView {...BASE_PROPS} />));
     await act(async () => {
@@ -343,59 +346,35 @@ describe("applyFitIfReady — raw fit (snapToOverview:false) on callback invocat
     return result;
   }
 
-  it("phone (390×761): computeFitTarget is called when applyFitIfReady fires", async () => {
-    await mountAndLayout(390, 761);
-    expect(computeFitTargetSpy).toHaveBeenCalled();
-  });
+  for (const [label, w, h] of [["phone", 390, 761], ["iPad", 768, 960]] as const) {
+    it(`${label} (${w}×${h}): computeFitTarget is called with only (vb, w, h) — no options`, async () => {
+      await mountAndLayout(w, h);
+      expect(computeFitTargetSpy).toHaveBeenCalled();
+      const call = computeFitTargetSpy.mock.calls[0]!;
+      expect(call).toHaveLength(3);
+      expect(call[1]).toBe(w);
+      expect(call[2]).toBe(h);
+    });
 
-  it("phone (390×761): computeFitTarget returns a raw fit scale (not snapped to ZOOM_STOPS[0].scale)", async () => {
-    await mountAndLayout(390, 761);
-    const result = computeFitTargetSpy.mock.results.at(-1)!.value as { scale: number; tx: number; ty: number };
-    // applyFitIfReady passes { snapToOverview: false } so the raw fit is returned,
-    // which is smaller than the z0 snap value for these container dimensions.
-    expect(result.scale).toBeGreaterThan(0);
-    expect(result.scale).toBeLessThan(ZOOM_STOPS[0]!.scale);
-  });
+    it(`${label} (${w}×${h}): startup scale === ZOOM_STOPS[0].scale (overview)`, async () => {
+      await mountAndLayout(w, h);
+      const result = computeFitTargetSpy.mock.results.at(-1)!.value as { scale: number };
+      expect(result.scale).toBe(ZOOM_STOPS[0]!.scale);
+      expect(zoomStopForScale(result.scale)).toBe(0);
+    });
 
-  it("phone (390×761): zoomStopForScale of committed scale === 0 (z0 renderZoom)", async () => {
-    await mountAndLayout(390, 761);
-    const result = computeFitTargetSpy.mock.results.at(-1)!.value as { scale: number };
-    expect(zoomStopForScale(result.scale)).toBe(0);
-  });
-
-  it("iPad (768×960): computeFitTarget is called when applyFitIfReady fires", async () => {
-    await mountAndLayout(768, 960);
-    expect(computeFitTargetSpy).toHaveBeenCalled();
-  });
-
-  it("iPad (768×960): computeFitTarget returns a raw fit scale (not snapped to ZOOM_STOPS[0].scale)", async () => {
-    await mountAndLayout(768, 960);
-    const result = computeFitTargetSpy.mock.results.at(-1)!.value as { scale: number; tx: number; ty: number };
-    // applyFitIfReady passes { snapToOverview: false } so the raw fit is returned.
-    expect(result.scale).toBeGreaterThan(0);
-    expect(result.scale).toBeLessThan(ZOOM_STOPS[0]!.scale);
-  });
-
-  it("iPad (768×960): zoomStopForScale of committed scale === 0 (z0 renderZoom)", async () => {
-    await mountAndLayout(768, 960);
-    const result = computeFitTargetSpy.mock.results.at(-1)!.value as { scale: number };
-    expect(zoomStopForScale(result.scale)).toBe(0);
-  });
-
-  it("phone and iPad both return a raw fit scale below z0 (no snap in applyFitIfReady)", async () => {
-    await mountAndLayout(390, 761);
-    const phoneResult = computeFitTargetSpy.mock.results.at(-1)!.value as { scale: number };
-    computeFitTargetSpy.mockClear();
-
-    await mountAndLayout(768, 960);
-    const iPadResult = computeFitTargetSpy.mock.results.at(-1)!.value as { scale: number };
-
-    // applyFitIfReady uses { snapToOverview: false }, so neither device snaps to z0.
-    expect(phoneResult.scale).toBeGreaterThan(0);
-    expect(phoneResult.scale).toBeLessThan(ZOOM_STOPS[0]!.scale);
-    expect(iPadResult.scale).toBeGreaterThan(0);
-    expect(iPadResult.scale).toBeLessThan(ZOOM_STOPS[0]!.scale);
-  });
+    it(`${label} (${w}×${h}): pressing Fit right after opening targets the identical viewport`, async () => {
+      const r = await mountAndLayout(w, h);
+      const startup = computeFitTargetSpy.mock.results.at(-1)!.value as { scale: number; tx: number; ty: number };
+      computeFitTargetSpy.mockClear();
+      await act(async () => {
+        pressFitButton(r);
+      });
+      expect(computeFitTargetSpy).toHaveBeenCalledTimes(1);
+      const fit = computeFitTargetSpy.mock.results[0]!.value as { scale: number; tx: number; ty: number };
+      expect(fit).toEqual(startup);
+    });
+  }
 });
 
 // ─────────────────────────────────────────────────────────────────────────────

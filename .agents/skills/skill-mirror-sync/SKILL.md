@@ -1,7 +1,8 @@
 ---
 name: skill-mirror-sync
+title: Skill Mirror Sync
 description: >-
-  Add, audit, project, invoke, validate, verify, or repair account-managed
+  Add, audit, project, invoke, validate, verify, or repair workspace-managed
   skills and their disposable runtime mirrors. Use when source selection,
   projection freshness, metadata, interrupted refreshes, locks, or mirror
   parity are uncertain.
@@ -10,36 +11,34 @@ description: >-
 # Skill Mirror Sync
 
 Use this skill when adding, auditing, invoking, validating, repairing, or
-investigating an account-managed skill projection or runtime mirror. Keep the
-boundary one-way and fail closed: the account source is authoritative, the
-workspace projection is generated, and the runtime mirror is disposable.
+investigating a workspace-managed skill projection or runtime mirror. Keep the
+boundary one-way and fail closed: the workspace source is authoritative, the
+project projection is generated, and the runtime mirror is disposable.
 
 ## Authority and boundaries
 
-- `ACCOUNT_SKILLS_SOURCE` is the required, explicit, authoritative
-  account/platform source. Treat its account-wide `.account-revision` as opaque;
+- `WORKSPACE_SKILLS_SOURCE` is the required, explicit, authoritative
+  workspace/platform source. Treat its workspace-wide `.workspace-revision` as opaque;
   it must be present and non-empty. Never invent, infer, or silently substitute
   a fallback source.
-- The generated workspace projection belongs only under
-  `.agents/skills/.account-projections/`. Workspace-authored skills elsewhere
+- The generated project projection belongs only under
+  `.agents/skills/.workspace-projections/`. Project-authored skills elsewhere
   under `.agents/skills/` must not be overwritten or removed.
 - `.local/custom_skills/<skill-id>/` is a platform-owned runtime mirror. It is
   downstream and disposable. Never edit it directly, promote it back, or use
-  its body, timestamps, or metadata to claim that the account source is current.
-- The direction is account source → generated projection → runtime mirror.
+  its body, timestamps, or metadata to claim that the workspace source is current.
+- The direction is workspace source → generated project projection → runtime mirror.
   A runtime mirror never flows back into either upstream stage, and repository
   automation must not simulate platform provisioning by writing its sidecar.
-- Do not copy private account instructions, credentials, secrets, or a
-  reconstructed registry into tracked repository files, and never fabricate
-  source paths, revisions, fingerprints, manifests, sidecar metadata, or
-  success results.
+- Do not copy private workspace instructions, credentials, secrets, or a
+  reconstructed registry into tracked repository files.
 
 ## Source and fingerprint contract
 
 Before loading a skill, validate the source and projection:
 
-1. Resolve only `ACCOUNT_SKILLS_SOURCE`; if it is unset, unreadable, not a
-   directory, or has an empty `.account-revision`, stop with an unavailable or
+1. Resolve only `WORKSPACE_SKILLS_SOURCE`; if it is unset, unreadable, not a
+   directory, or has an empty `.workspace-revision`, stop with an unavailable or
    blocked result. Do not load an older projection.
 2. Discover deterministic immediate source directories. Each skill directory
    must have a valid lowercase slug and `SKILL.md`. Recursively enumerate every
@@ -57,22 +56,7 @@ Before loading a skill, validate the source and projection:
 
 ## Safe refresh and loading
 
-Project every currently published account skill with the only supported
-repository mutation command:
-
-```sh
-ACCOUNT_SKILLS_SOURCE=/platform/account-skills pnpm account-skills:sync
-```
-
-The source variable is required. The command reports only a bounded JSON
-outcome, whether the generated projection changed, and the projected skill
-count. It does not print source paths or skill contents. If the source is
-unavailable or malformed, the command fails without treating an older
-projection as current. Do not add another sync command or workflow around the
-helper.
-
-The command invokes the all-skills projection helper once. Refresh follows this
-contract:
+Refresh only through the supported projection helper:
 
 1. Acquire its serialized, ownership-aware lock before inspecting or changing
    the projection. If a lock is live or cannot be safely inspected, report
@@ -95,57 +79,33 @@ contract:
    requested skill is absent or validation fails, fail closed. Return only
    supported content from the validated projection.
 
-Invocation-time loading uses the same helper before selecting one projected
-skill, so it validates and refreshes the complete account projection rather than
-copying one skill independently.
-
 An interrupted refresh is handled by the same ownership-safe cleanup on the
-next supported refresh. If rollback restoration fails, operators may use the
-explicit recovery mode:
+next supported refresh. Do not manually rescue partial files, merge staging
+contents, or load a prior projection while the source is unavailable.
 
-```sh
-ACCOUNT_SKILLS_SOURCE=/platform/account-skills pnpm account-skills:sync -- --recover
-```
-
-Recovery accepts only one exact `.account-projections.backup-<UUID>` directory
-whose manifest and complete contents validate against its recorded metadata. It
-does not reject a preserved last-known-good backup merely because the canonical
-source now has a newer revision. It restores that owned backup by atomic rename,
-refuses lookalikes, linked directories, invalid or ambiguous candidates, and an
-existing destination, and leaves the backup intact when restore fails. A later
-successful refresh removes only owned staging and backup artifacts. Do not
-manually rescue partial files, merge staging contents, or load a prior
-projection while the source is unavailable.
-
-## Read-only runtime-mirror status
+## Read-only mirror status
 
 Use the supported non-mutating command:
 
 ```sh
-pnpm account-skill:status -- --skill <skill-id>
+pnpm workspace-skill:status -- --skill <skill-id>
 ```
 
-It reads the account source and the platform-owned
-`.local/custom_skills/<skill-id>/.account-skill-metadata.json` sidecar. The
+It reads the workspace source and the platform-owned
+`.local/custom_skills/<skill-id>/.workspace-skill-metadata.json` sidecar. The
 sidecar's format, skill ID, source revision, and fingerprint must exactly match
-the canonical account metadata. Interpret outcomes as:
+the canonical workspace metadata. Interpret outcomes as:
 
 - `pass` (exit 0): identity, revision, and fingerprint match;
 - `mismatch` (exit 1): mirror metadata is invalid or differs;
 - `unavailable-source` (exit 2): canonical source or revision cannot be read;
 - `missing-mirror` (exit 3): the platform mirror sidecar is absent.
 
-An unreadable or linked sidecar, including permission denial or a directory at the
-sidecar path, is a `mismatch` with the bounded
-`invalid-mirror-metadata` reason. Status never creates, removes, rewrites, or
-repairs the mirror root, sidecar, source, or workspace projection.
-
-Status is distinct from all-skills projection and invocation-time loading. It is
-read-only and must not write the mirror, sidecar, projection, or source just to
-make a check pass. Do not print skill contents, source paths, secrets,
-credentials, mirror values, or private account instructions. Missing
-authoritative metadata is unknown/unavailable, not a pass. If the platform does
-not expose authoritative mirror metadata, parity is unknown.
+Status is read-only. Do not write the mirror, sidecar, projection, or source
+just to make a check pass. Do not print skill contents, source paths, secrets,
+credentials, mirror values, or private workspace instructions. Missing
+authoritative metadata is unknown/unavailable, not a pass. If the platform
+does not expose authoritative mirror metadata, parity is unknown.
 
 ## Failure ownership and reporting
 
@@ -153,28 +113,25 @@ Classify before remediating:
 
 | Observation | Owner | Repository action |
 |---|---|---|
-| Account content, revision, or publication is wrong | Account/platform skill owner | Report identity and bounded result; do not patch a mirror |
-| Mirror is missing or stale after supported refresh | Account/platform provisioning or sync owner | Report environment, identity, and opaque metadata; request platform remediation |
-| Canonical source or validation metadata is unavailable | Account/platform owner | Report unavailable and preserve fail-closed loading |
-| Projection manifest, file list, or fingerprint is invalid | Repository maintainer | Repair the projection contract or implementation; never load the invalid projection |
-| Runtime sidecar identity, revision, or fingerprint mismatches | Account/platform provisioning or sync owner | Report mismatch and request platform remediation; do not edit the mirror |
-| Lock is live, unreadable, or not provably abandoned | Repository maintainer | Report busy or blocked; never remove active ownership or bypass serialization |
+| Workspace content, revision, or publication is wrong | Workspace/platform skill owner | Report identity and bounded result; do not patch a mirror |
+| Mirror is missing or stale after supported refresh | Workspace/platform provisioning or sync owner | Report environment, identity, and opaque metadata; request platform remediation |
+| Canonical workspace source or validation metadata is unavailable | Workspace/platform owner | Report unavailable and preserve fail-closed loading |
 | Projection implementation, boundary, or focused contract is wrong | Repository maintainer | Fix the repository contract or implementation |
 
 Reports should contain the skill ID, environment, validation surface, bounded
 outcome, and opaque revision or SHA-256 fingerprint when available. Include a
 timestamp only if the reporting system requires it. Never fabricate a source
-path, revision, fingerprint, manifest, sidecar metadata, or success result.
-Hand-editing `.local/custom_skills` is never remediation.
+path, revision, fingerprint, manifest, sidecar, or success result. Hand-editing
+`.local/custom_skills` is never remediation.
 
 ## Prohibited shortcuts
 
 - Do not edit `.local/custom_skills`, reverse-promote its files, or make a
   runtime mirror authoritative.
 - Do not endorse a direct canonical-to-runtime copy as a substitute for the
-  account-source and generated-projection stages.
+  workspace-source and generated-projection stages.
 - Do not use MD5, timestamps, file-body comparison alone, or a made-up
   fallback source as authoritative validation.
-- Do not expose or persist private account-level skill contents.
+- Do not expose or persist private workspace-level skill contents.
 - Do not bypass the lock, atomic rename/rollback, source-change check, recursive
   validation, or fail-closed behavior to make invocation succeed.

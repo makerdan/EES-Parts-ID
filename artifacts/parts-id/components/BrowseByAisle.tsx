@@ -31,12 +31,15 @@ import {
 import { AddPartModal } from "@/components/AddPartModal";
 import { ResultCard } from "@/components/ResultCard";
 import { useColors } from "@/hooks/useColors";
+import { useCommittedCallback } from "@/hooks/useCommittedCallback";
 import { useWebDragScroll } from "@/hooks/useWebDragScroll";
 import {
   type AisleHierarchy,
   type AisleNode,
   buildAisleHierarchy,
+  type ExactBinTarget,
   filterSections,
+  findExactBinTarget,
   type PartOnShelf,
   type SectionNode,
   type ShelfNode,
@@ -48,10 +51,11 @@ export interface BrowseByAisleProps {
   shelfViewEnabled: boolean;
   fontScale?: number | undefined;
   onClose: () => void;
-  onPartAdded?: (() => void) | undefined;
+  onPartAdded?: ((item: InventoryItem) => void) | undefined;
   onRefresh?: (() => void | Promise<void>) | undefined;
   initialAisle?: number | undefined;
   sectionNumbers?: Array<number> | undefined;
+  initialBinTarget?: ExactBinTarget | undefined;
   adminToken?: string | null | undefined;
   isAdmin?: boolean | undefined;
   onShowOnMap?: ((item: InventoryItem) => void) | undefined;
@@ -69,11 +73,11 @@ function useSectionSwipe(
   onNext: () => void,
   enabled = true,
 ) {
-  const prevRef = useRef(onPrev);
-  const nextRef = useRef(onNext);
-  useEffect(() => { prevRef.current = onPrev; }, [onPrev]);
-  useEffect(() => { nextRef.current = onNext; }, [onNext]);
   const threshold = Platform.OS === "ios" ? 75 : 60;
+  const releaseSwipe = useCommittedCallback((_event: unknown, gesture: { dx: number }) => {
+    if (gesture.dx < -threshold) onNext();
+    else if (gesture.dx > threshold) onPrev();
+  });
   return useMemo(
     () =>
       PanResponder.create({
@@ -83,12 +87,9 @@ function useSectionSwipe(
           enabled &&
           Math.abs(g.dx) > threshold &&
           Math.abs(g.dx) > Math.abs(g.dy) * 2,
-        onPanResponderRelease: (_, g) => {
-          if (g.dx < -threshold) nextRef.current();
-          else if (g.dx > threshold) prevRef.current();
-        },
+        onPanResponderRelease: releaseSwipe,
       }),
-    [enabled, threshold],
+    [enabled, threshold, releaseSwipe],
   );
 }
 
@@ -97,11 +98,11 @@ function useCardItemSwipe(
   onNext: () => void,
   enabled = true,
 ) {
-  const prevRef = useRef(onPrev);
-  const nextRef = useRef(onNext);
-  useEffect(() => { prevRef.current = onPrev; }, [onPrev]);
-  useEffect(() => { nextRef.current = onNext; }, [onNext]);
   const threshold = 40;
+  const releaseSwipe = useCommittedCallback((_event: unknown, gesture: { dx: number }) => {
+    if (gesture.dx < -threshold) onNext();
+    else if (gesture.dx > threshold) onPrev();
+  });
   return useMemo(
     () =>
       PanResponder.create({
@@ -112,12 +113,9 @@ function useCardItemSwipe(
           Platform.OS === "ios" &&
           Math.abs(g.dx) > threshold &&
           Math.abs(g.dx) > Math.abs(g.dy) * 2,
-        onPanResponderRelease: (_, g) => {
-          if (g.dx < -threshold) nextRef.current();
-          else if (g.dx > threshold) prevRef.current();
-        },
+        onPanResponderRelease: releaseSwipe,
       }),
-    [enabled, threshold],
+    [enabled, threshold, releaseSwipe],
   );
 }
 
@@ -136,7 +134,13 @@ function BrowseHeader({
 }) {
   return (
     <View style={[hdrStyles.row, { backgroundColor: colors.card, borderBottomColor: colors.border }]}>
-      <Pressable onPress={onBack} hitSlop={10} style={hdrStyles.iconBtn}>
+      <Pressable
+        onPress={onBack}
+        hitSlop={10}
+        style={hdrStyles.iconBtn}
+        accessibilityLabel={`Back from ${title}`}
+        accessibilityRole="button"
+      >
         <Feather name="arrow-left" size={22} color={colors.primary} />
       </Pressable>
       <View style={{ flex: 1, alignItems: "center" }}>
@@ -187,7 +191,7 @@ function DrillRow({
   fontScale?: number;
   highlighted?: boolean;
 }) {
-  const glowOpacity = useRef(new Animated.Value(0)).current;
+  const [glowOpacity] = useState(() => new Animated.Value(0));
   const glowAnimationRef = useRef<Animated.CompositeAnimation | null>(null);
 
   useEffect(() => {
@@ -218,33 +222,55 @@ function DrillRow({
           pointerEvents: "none",
         }}
       />
-      <Pressable
-        onPress={onPress}
-        style={({ pressed }) => [
+      <View
+        style={[
           drillStyles.row,
-          { backgroundColor: pressed ? colors.muted : colors.card, borderBottomColor: colors.border },
+          { backgroundColor: colors.card, borderBottomColor: colors.border },
         ]}
       >
-        <View style={{ flex: 1 }}>
-          <Text style={[drillStyles.label, { color: colors.foreground, fontSize: Math.round(15 * fontScale) }]}>{label}</Text>
-          {hint ? (
-            <Text style={[drillStyles.hint, { color: colors.mutedForeground, fontSize: Math.round(12 * fontScale) }]}>{hint}</Text>
-          ) : null}
-        </View>
-        <View style={[drillStyles.countBadge, { backgroundColor: colors.primary + "22" }]}>
-          <Text style={[drillStyles.countText, { color: colors.primary, fontSize: Math.round(12 * fontScale) }]}>{count}</Text>
-        </View>
+        <Pressable
+          onPress={onPress}
+          accessibilityLabel={`${label}, ${count} ${count === 1 ? "part" : "parts"}${hint ? `, ${hint}` : ""}`}
+          accessibilityRole="button"
+          style={({ pressed }) => [
+            drillStyles.navigation,
+            { backgroundColor: pressed ? colors.muted : colors.card },
+          ]}
+        >
+          <View style={{ flex: 1 }}>
+            <Text style={[drillStyles.label, { color: colors.foreground, fontSize: Math.round(15 * fontScale) }]}>
+              {label}
+            </Text>
+            {hint ? (
+              <Text style={[drillStyles.hint, { color: colors.mutedForeground, fontSize: Math.round(12 * fontScale) }]}>
+                {hint}
+              </Text>
+            ) : null}
+          </View>
+          <View style={[drillStyles.countBadge, { backgroundColor: colors.primary + "22" }]}>
+            <Text style={[drillStyles.countText, { color: colors.primary, fontSize: Math.round(12 * fontScale) }]}>
+              {count}
+            </Text>
+          </View>
+          <Feather
+            name="chevron-right"
+            size={18}
+            color={colors.mutedForeground}
+            style={{ marginLeft: 4 }}
+          />
+        </Pressable>
         {onAddHere ? (
           <Pressable
-            onPress={e => { e.stopPropagation?.(); onAddHere(); }}
+            onPress={onAddHere}
             hitSlop={8}
+            accessibilityLabel={`Add a part to ${label}`}
+            accessibilityRole="button"
             style={[drillStyles.addHereBtn, { backgroundColor: colors.primary + "18", borderColor: colors.primary + "44" }]}
           >
             <Feather name="plus" size={14} color={colors.primary} />
           </Pressable>
         ) : null}
-        <Feather name="chevron-right" size={18} color={colors.mutedForeground} style={{ marginLeft: 4 }} />
-      </Pressable>
+      </View>
     </View>
   );
 }
@@ -256,6 +282,12 @@ const drillStyles = StyleSheet.create({
     paddingHorizontal: 16,
     paddingVertical: 14,
     borderBottomWidth: 1,
+    gap: 10,
+  },
+  navigation: {
+    flex: 1,
+    flexDirection: "row",
+    alignItems: "center",
     gap: 10,
   },
   label: { fontSize: 15, fontFamily: "SpaceMono_400Regular", letterSpacing: 0.4 },
@@ -287,6 +319,9 @@ function SectionNavBar({
       <Pressable
         onPress={onPrev}
         disabled={prevDisabled}
+        accessibilityLabel={prevDisabled ? "No previous section" : `Previous section: ${prevLabel}`}
+        accessibilityRole="button"
+        accessibilityState={{ disabled: prevDisabled }}
         style={[navStyles.btn, { opacity: prevDisabled ? 0.38 : 1 }]}
       >
         <Feather name="chevron-left" size={16} color={colors.primary} />
@@ -298,6 +333,9 @@ function SectionNavBar({
       <Pressable
         onPress={onNext}
         disabled={nextDisabled}
+        accessibilityLabel={nextDisabled ? "No next section" : `Next section: ${nextLabel}`}
+        accessibilityRole="button"
+        accessibilityState={{ disabled: nextDisabled }}
         style={[navStyles.btn, { opacity: nextDisabled ? 0.38 : 1, justifyContent: "flex-end" }]}
       >
         <Text style={[navStyles.btnText, { color: colors.primary }]} numberOfLines={1}>
@@ -344,6 +382,9 @@ function BinSlot({
   return (
     <Pressable
       onPress={onPress}
+      accessibilityLabel={`Select ${part.item.catalog} in bin ${part.bin.raw}`}
+      accessibilityRole="button"
+      accessibilityState={{ selected }}
       style={[
         slotStyles.slot,
         {
@@ -383,18 +424,37 @@ const slotStyles = StyleSheet.create({
 function ShelfRow({
   shelf,
   selectedKey,
+  targetBinCode,
   onSelectPart,
   onAddHere,
   colors,
 }: {
   shelf: ShelfNode;
   selectedKey: string | null;
+  targetBinCode?: string | undefined;
   onSelectPart: (part: PartOnShelf) => void;
   onAddHere?: () => void;
   colors: ReturnType<typeof useColors>;
 }) {
   const scrollRef = useRef<FlatList>(null);
   useWebDragScroll(scrollRef);
+
+  useEffect(() => {
+    if (!targetBinCode) return;
+    const targetIndex = shelf.parts.findIndex((part) => part.bin.raw === targetBinCode);
+    if (targetIndex < 0) return;
+
+    let offset = 12;
+    for (let index = 0; index < targetIndex; index += 1) {
+      const part = shelf.parts[index]!;
+      const nextPart = shelf.parts[index + 1];
+      const gap = nextPart
+        ? Math.min(16, Math.max(4, (nextPart.bin.position - part.bin.position) * 2))
+        : 12;
+      offset += 84 + gap;
+    }
+    scrollRef.current?.scrollToOffset({ offset, animated: true });
+  }, [shelf.parts, targetBinCode]);
 
   const renderBinSlot = useCallback(
     ({ item: part, index }: { item: PartOnShelf; index: number }) => {
@@ -425,6 +485,8 @@ function ShelfRow({
           <Pressable
             onPress={onAddHere}
             hitSlop={8}
+            accessibilityLabel={`Add a part to shelf ${shelf.label}`}
+            accessibilityRole="button"
             style={[shelfRowStyles.addHereBtn, { backgroundColor: colors.primary + "18", borderColor: colors.primary + "44" }]}
           >
             <Feather name="plus" size={12} color={colors.primary} />
@@ -474,6 +536,7 @@ function SectionShelfView({
   colors,
   cardItemPanHandlers,
   sectionPanHandlers,
+  targetPart,
 }: {
   section: SectionNode;
   onPrev: () => void;
@@ -489,12 +552,17 @@ function SectionShelfView({
   colors: ReturnType<typeof useColors>;
   cardItemPanHandlers: ReturnType<typeof PanResponder.create>["panHandlers"];
   sectionPanHandlers: ReturnType<typeof PanResponder.create>["panHandlers"];
+  targetPart: PartOnShelf | null;
 }) {
-  const [selectedKey, setSelectedKey] = useState<string | null>(null);
-  const [selectedPart, setSelectedPart] = useState<PartOnShelf | null>(null);
+  const [selectedKey, setSelectedKey] = useState<string | null>(
+    targetPart ? `${targetPart.item.id}-${targetPart.bin.raw}` : null,
+  );
+  const [selectedPart, setSelectedPart] = useState<PartOnShelf | null>(targetPart);
+  const selectedByExactTargetRef = useRef(targetPart !== null);
   const scrollRef = useRef<FlatList>(null);
 
   const handleSelectPart = useCallback((part: PartOnShelf) => {
+    selectedByExactTargetRef.current = false;
     const key = `${part.item.id}-${part.bin.raw}`;
     setSelectedKey(prev => {
       if (prev === key) {
@@ -507,7 +575,7 @@ function SectionShelfView({
   }, []);
 
   useEffect(() => {
-    if (!selectedPart) return;
+    if (!selectedPart || selectedByExactTargetRef.current) return;
     const timer = setTimeout(() => {
       scrollRef.current?.scrollToEnd({ animated: true });
     }, 80);
@@ -519,17 +587,41 @@ function SectionShelfView({
     [section.shelves],
   );
 
+  const targetShelfIndex = targetPart
+    ? orderedShelves.findIndex((shelf) => shelf.shelfHundreds === targetPart.bin.shelfHundreds)
+    : -1;
+  const targetScrollRetryRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => () => {
+    if (targetScrollRetryRef.current !== null) {
+      clearTimeout(targetScrollRetryRef.current);
+      targetScrollRetryRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    if (targetShelfIndex < 0) return;
+    scrollRef.current?.scrollToIndex({
+      index: targetShelfIndex,
+      animated: true,
+      viewPosition: 0.5,
+    });
+  }, [targetShelfIndex]);
+
   const renderShelf = useCallback(
     ({ item: shelf }: { item: ShelfNode }) => (
       <ShelfRow
         shelf={shelf}
         selectedKey={selectedKey}
+        {...(targetPart?.bin.shelfHundreds === shelf.shelfHundreds
+          ? { targetBinCode: targetPart.bin.raw }
+          : {})}
         onSelectPart={handleSelectPart}
         {...(onAddHereShelf ? { onAddHere: () => onAddHereShelf(shelf.shelfHundreds) } : {})}
         colors={colors}
       />
     ),
-    [selectedKey, handleSelectPart, onAddHereShelf, colors],
+    [selectedKey, targetPart, handleSelectPart, onAddHereShelf, colors],
   );
 
   const listFooter = selectedPart ? (
@@ -573,6 +665,23 @@ function SectionShelfView({
           data={orderedShelves}
           keyExtractor={(shelf) => String(shelf.shelfHundreds)}
           renderItem={renderShelf}
+          onScrollToIndexFailed={({ index, averageItemLength }) => {
+            scrollRef.current?.scrollToOffset({
+              offset: averageItemLength * index,
+              animated: false,
+            });
+            if (targetScrollRetryRef.current !== null) {
+              clearTimeout(targetScrollRetryRef.current);
+            }
+            targetScrollRetryRef.current = setTimeout(() => {
+              targetScrollRetryRef.current = null;
+              scrollRef.current?.scrollToIndex({
+                index,
+                animated: true,
+                viewPosition: 0.5,
+              });
+            }, 100);
+          }}
           showsVerticalScrollIndicator={false}
           contentContainerStyle={{ paddingBottom: 160 }}
           keyboardShouldPersistTaps="handled"
@@ -678,6 +787,7 @@ export function BrowseByAisle({
   onRefresh,
   initialAisle,
   sectionNumbers,
+  initialBinTarget,
   adminToken,
   isAdmin = false,
   onShowOnMap,
@@ -706,6 +816,10 @@ export function BrowseByAisle({
     () => buildAisleHierarchy(inventory),
     [inventory],
   );
+  const exactTargetPart = useMemo(
+    () => initialBinTarget ? findExactBinTarget(hierarchy, initialBinTarget) : null,
+    [hierarchy, initialBinTarget],
+  );
 
   const [crumbs, setCrumbs] = useState<CrumbState>({ aisle: null, section: null });
   const [highlightedSectionNum, setHighlightedSectionNum] = useState<number | null>(null);
@@ -720,16 +834,23 @@ export function BrowseByAisle({
   const sectionsListRef = useRef<FlatList<SectionNode> | null>(null);
   const sectionsScrollOffset = useRef(0);
 
-  const lastDrilledKey = useRef<string | null>(null);
-  useEffect(() => {
-    if (initialAisle == null) return;
-    const key = `${initialAisle}-${(sectionNumbers ?? []).join(",")}`;
-    if (lastDrilledKey.current === key) return;
-    lastDrilledKey.current = key;
-    const aisleNode = hierarchy.aisles.find(a => a.aisleNum === initialAisle);
-    if (!aisleNode) return;
-    setCrumbs({ aisle: aisleNode, section: null });
-  }, [initialAisle, sectionNumbers, hierarchy]);
+  const targetAisle = exactTargetPart?.bin.aisle ?? initialAisle;
+  const drilledKey = targetAisle == null
+    ? null
+    : `${targetAisle}-${(sectionNumbers ?? []).join(",")}-${initialBinTarget?.itemId ?? ""}-${initialBinTarget?.binCode ?? ""}`;
+  const [lastDrilledKey, setLastDrilledKey] = useState<string | null>(null);
+  if (drilledKey !== null && lastDrilledKey !== drilledKey) {
+    setLastDrilledKey(drilledKey);
+    const aisleNode = hierarchy.aisles.find(a => a.aisleNum === targetAisle);
+    if (exactTargetPart) {
+      const sectionNode = aisleNode?.sections.find(
+        (section) => section.sectionNum === exactTargetPart.bin.section,
+      );
+      if (aisleNode && sectionNode) setCrumbs({ aisle: aisleNode, section: sectionNode });
+    } else if (aisleNode) {
+      setCrumbs({ aisle: aisleNode, section: null });
+    }
+  }
 
   const goBack = useCallback(() => {
     if (crumbs.section !== null) {
@@ -854,6 +975,22 @@ export function BrowseByAisle({
         onBack={level === "aisles" ? onClose : goBack}
         colors={colors}
       />
+      {initialBinTarget && !exactTargetPart ? (
+        <View
+          accessibilityRole="alert"
+          style={{
+            paddingHorizontal: 16,
+            paddingVertical: 10,
+            backgroundColor: colors.warning + "18",
+            borderBottomWidth: 1,
+            borderBottomColor: colors.warning + "55",
+          }}
+        >
+          <Text style={{ color: colors.foreground, fontFamily: "Inter_500Medium", fontSize: 13 }}>
+            Couldn’t highlight bin {initialBinTarget.binCode}. It may have changed in the browse inventory.
+          </Text>
+        </View>
+      ) : null}
 
       {/* ── Aisles level ── */}
       {level === "aisles" ? (
@@ -896,7 +1033,7 @@ export function BrowseByAisle({
                   No bin data available yet. Try syncing the inventory cache.
                 </Text>
               </View>
-            ) : null
+            ) : undefined
           }
           ListFooterComponent={
             hierarchy.unsorted.parts.length > 0 ? (
@@ -908,7 +1045,7 @@ export function BrowseByAisle({
                   </Text>
                 </View>
               </View>
-            ) : null
+            ) : undefined
           }
           renderItem={({ item: aisle }) => (
             <DrillRow
@@ -985,8 +1122,9 @@ export function BrowseByAisle({
       {/* ── Parts level ── */}
       {level === "parts" ? (
         <View style={{ flex: 1 }}>
-          {shelfViewEnabled ? (
+          {shelfViewEnabled || initialBinTarget !== undefined ? (
             <SectionShelfView
+              key={`${crumbs.section!.sectionNum}-${exactTargetPart?.bin.raw ?? ""}`}
               section={crumbs.section!}
               onPrev={goToPrevSection}
               onNext={goToNextSection}
@@ -1001,6 +1139,12 @@ export function BrowseByAisle({
               colors={colors}
               cardItemPanHandlers={cardItemSwipe.panHandlers}
               sectionPanHandlers={sectionSwipe.panHandlers}
+              targetPart={
+                exactTargetPart &&
+                exactTargetPart.bin.section === crumbs.section!.sectionNum
+                  ? exactTargetPart
+                  : null
+              }
             />
           ) : (
             <PartsListView
@@ -1026,6 +1170,8 @@ export function BrowseByAisle({
         <Pressable
           onPress={() => { setPendingBin(crumbsBin()); setAddPartVisible(true); }}
           style={[browseStyles.addPartFab, { backgroundColor: colors.primary }]}
+          accessibilityLabel="Add a part to this location"
+          accessibilityRole="button"
         >
           <Feather name="plus" size={22} color={colors.primaryForeground} />
         </Pressable>
@@ -1036,8 +1182,8 @@ export function BrowseByAisle({
         adminToken={adminToken ?? null}
         defaultBin={pendingBin}
         onClose={() => setAddPartVisible(false)}
-        onSuccess={() => {
-          onPartAdded?.();
+        onSuccess={(item) => {
+          onPartAdded?.(item);
         }}
         {...(handleEditItem ? { onAddDetails: handleEditItem } : {})}
       />

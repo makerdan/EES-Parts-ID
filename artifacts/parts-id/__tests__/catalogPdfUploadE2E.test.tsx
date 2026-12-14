@@ -21,6 +21,16 @@
 // @ts-ignore — required for act() to work correctly in the node environment
 global.IS_REACT_ACT_ENVIRONMENT = true;
 
+jest.mock("@react-native-async-storage/async-storage", () => {
+  const values = new Map<string, string>();
+  return { __esModule: true, default: {
+    getItem: jest.fn(async (key: string) => values.get(key) ?? null),
+    setItem: jest.fn(async (key: string, value: string) => { values.set(key, value); }),
+    removeItem: jest.fn(async (key: string) => { values.delete(key); }),
+    clear: jest.fn(async () => { values.clear(); }),
+  } };
+});
+
 // ── expo-router ────────────────────────────────────────────────────────────────
 
 const mockRouterPush = jest.fn();
@@ -28,6 +38,7 @@ const mockNavigationAddListener = jest.fn(() => jest.fn());
 const mockNavigationDispatch = jest.fn();
 
 jest.mock("expo-router", () => ({
+  usePreventRemove: () => () => {},
   useRouter: () => ({ push: mockRouterPush }),
   useNavigation: () => ({
     addListener: mockNavigationAddListener,
@@ -101,9 +112,19 @@ jest.mock("@/utils/readPdfAsBase64", () => ({
 // ── @/utils/splitPdfIntoChunks ────────────────────────────────────────────────
 
 const mockSplitPdfIntoChunks = jest.fn();
+let mockStreamChunks: Array<{ bytes: Uint8Array; pageOffset: number }> = [];
 
 jest.mock("@/utils/splitPdfIntoChunks", () => ({
   splitPdfIntoChunks: (...args: unknown[]) => mockSplitPdfIntoChunks(...args),
+  countPdfChunks: async (bytes: Uint8Array) => {
+    mockStreamChunks = await mockSplitPdfIntoChunks(bytes);
+    return mockStreamChunks.length;
+  },
+  iteratePdfChunks: async function* (_bytes: Uint8Array, _pagesPerChunk: number, startIndex = 0) {
+    for (let index = startIndex; index < mockStreamChunks.length; index++) {
+      yield { chunk: mockStreamChunks[index], index, totalChunks: mockStreamChunks.length };
+    }
+  },
   getOrSplitChunks: jest.fn(async (cached: unknown, bytes: unknown, _ppc: unknown, splitFn: unknown) => {
     if (cached !== null) return cached;
     return (splitFn as (b: unknown, n: unknown) => Promise<unknown>)(bytes, 20);
@@ -155,6 +176,9 @@ afterAll(() => { (console.error as jest.Mock).mockRestore?.(); });
 import React from "react";
 import { render, act, fireEvent } from "@testing-library/react-native";
 import { CatalogPdfUpload } from "../components/CatalogPdfUpload";
+import AsyncStorage from "@react-native-async-storage/async-storage";
+import { setOnUnauthorized } from "../utils/appAuth";
+import { TimeoutError } from "@workspace/api-client-react";
 
 // ── PDF fixture helpers ────────────────────────────────────────────────────────
 
@@ -212,6 +236,7 @@ async function renderUploadCard(
 let activeTree: Awaited<ReturnType<typeof render>> | null = null;
 
 afterEach(async () => {
+  setOnUnauthorized(null);
   if (activeTree) {
     await act(async () => { activeTree!.unmount(); });
     activeTree = null;
@@ -221,6 +246,47 @@ afterEach(async () => {
   mockWriteAsStringAsync.mockResolvedValue(undefined);
   mockDeleteAsync.mockResolvedValue(undefined);
   delete (global as unknown as { fetch?: unknown }).fetch;
+  await AsyncStorage.clear();
+});
+
+describe("CatalogPdfUpload — durable resume authorization", () => {
+  const key = "parts_id_catalog_upload_session_v1";
+  const manifest = JSON.stringify({
+    sessionId: "existing-session", totalBytes: 100, partSize: 50,
+    partCount: 2, filename: "saved.pdf", vendor: "ACME",
+  });
+
+  afterEach(async () => { await AsyncStorage.removeItem(key); });
+
+  it.each([401, 403, 503])("preserves a saved manifest after resume HTTP %i", async status => {
+    const expired = jest.fn();
+    const onSessionExpired = jest.fn();
+    setOnUnauthorized(expired);
+    await AsyncStorage.setItem(key, manifest);
+    global.fetch = jest.fn().mockResolvedValue({
+      status, ok: false, json: async () => ({}),
+    }) as typeof fetch;
+    activeTree = await renderUploadCard("admin-tok", onSessionExpired);
+    await flushPromises();
+    expect(await AsyncStorage.getItem(key)).toBe(manifest);
+    expect(expired).toHaveBeenCalledTimes(status === 401 ? 1 : 0);
+    expect(onSessionExpired).toHaveBeenCalledTimes(status === 401 ? 1 : 0);
+    if (status !== 401) {
+      expect(instText(activeTree.root!)).toContain(`HTTP ${status}`);
+    }
+  });
+
+  it("keeps a saved upload when its status request times out", async () => {
+    const expired = jest.fn();
+    setOnUnauthorized(expired);
+    await AsyncStorage.setItem(key, manifest);
+    global.fetch = jest.fn().mockRejectedValue(new TimeoutError(30_000)) as typeof fetch;
+    activeTree = await renderUploadCard();
+    await flushPromises();
+    expect(await AsyncStorage.getItem(key)).toBe(manifest);
+    expect(instText(activeTree.root!)).toContain("Your upload is saved locally");
+    expect(expired).not.toHaveBeenCalled();
+  });
 });
 
 // ══════════════════════════════════════════════════════════════════════════════
@@ -771,6 +837,9 @@ describe("CatalogPdfUpload — pre-flight validation guards", () => {
 // ══════════════════════════════════════════════════════════════════════════════
 
 describe("CatalogPdfUpload — 401 mid-chunk: onSessionExpired is called and loading is cleared", () => {
+  beforeEach(() => {
+    global.fetch = jest.fn().mockResolvedValue({ ok: false, status: 404, json: async () => ({}) }) as typeof fetch;
+  });
   // CHUNK_SIZE_THRESHOLD is 20 MB — bytes must exceed it to trigger the
   // chunked upload path (handleChunkedUpload → uploadChunksFromIndex →
   // sendChunkViaBackground), which is where the 401 fix lives.
@@ -912,6 +981,7 @@ describe("CatalogPdfUpload — web upload path (Platform.OS = 'web')", () => {
     const { Platform } = require("react-native") as { Platform: { OS: string } };
     originalPlatformOS = Platform.OS;
     (Platform as { OS: string }).OS = "web";
+    global.fetch = jest.fn().mockResolvedValue({ ok: false, status: 404, json: async () => ({}) }) as typeof fetch;
 
     // Build a controllable XHR mock
     mockXhr = {
@@ -936,6 +1006,7 @@ describe("CatalogPdfUpload — web upload path (Platform.OS = 'web')", () => {
   });
 
   afterEach(() => {
+    jest.useRealTimers();
     const { Platform } = require("react-native") as { Platform: { OS: string } };
     (Platform as { OS: string }).OS = originalPlatformOS;
     delete (global as unknown as { XMLHttpRequest?: jest.Mock }).XMLHttpRequest;
@@ -1368,6 +1439,7 @@ describe("CatalogPdfUpload — native upload path ETA (Platform.OS = 'ios')", ()
     const { Platform } = require("react-native") as { Platform: { OS: string } };
     originalPlatformOS = Platform.OS;
     (Platform as { OS: string }).OS = "ios";
+    global.fetch = jest.fn().mockResolvedValue({ ok: false, status: 404, json: async () => ({}) }) as typeof fetch;
   });
 
   afterEach(() => {
@@ -1604,6 +1676,7 @@ describe("CatalogPdfUpload — poll abort safety on unmount / stopPolling mid-fl
   });
 
   afterEach(() => {
+    jest.useRealTimers();
     const { Platform } = require("react-native") as { Platform: { OS: string } };
     (Platform as { OS: string }).OS = originalPlatformOS;
     delete (global as unknown as { XMLHttpRequest?: jest.Mock }).XMLHttpRequest;
@@ -1741,5 +1814,61 @@ describe("CatalogPdfUpload — poll abort safety on unmount / stopPolling mid-fl
     const freshAllText = instText(freshTree.root!);
     expect(freshAllText).not.toContain("done");
     expect(freshAllText).not.toContain("job-abort-test");
+  });
+
+  const validStatus = {
+    jobId: "job-abort-test", status: "processing", totalPages: null,
+    processedPages: 1, matchedParts: 0, imagesMatched: 0, errorMessage: null,
+  };
+  const response = (status: number, body: unknown = validStatus) => ({
+    ok: status >= 200 && status < 300, status, json: async () => body,
+  });
+
+  it.each([
+    ["429 responses", response(429)],
+    ["503 responses", response(503)],
+    ["invalid 2xx bodies", response(200, { status: "processing" })],
+    ["another job's status", response(200, { ...validStatus, jobId: "other-job" })],
+  ])("pauses after repeated %s and retries the saved job without re-uploading", async (_label, failure) => {
+    let resolveFirst!: (value: unknown) => void;
+    let attempts = 0;
+    const tree = await renderUploadCard();
+    activeTree = tree;
+    await startPollingInFlight(tree, () => {
+      attempts++;
+      return attempts === 1 ? new Promise(res => { resolveFirst = res; }) : Promise.resolve(failure);
+    });
+    jest.useFakeTimers({ doNotFake: ["setImmediate", "nextTick"] });
+    await act(async () => { resolveFirst(failure); await Promise.resolve(); });
+    for (let i = 0; i < 3; i++) {
+      await act(async () => { await jest.advanceTimersByTimeAsync(2500); });
+    }
+    expect(attempts).toBe(3);
+    expect(instText(tree.root!)).toContain("Could not check catalog job status");
+    expect(instText(tree.root!)).toContain("Cancel job");
+    expect(findPressable(tree.root!, "Retry status")).not.toBeNull();
+    const uploadCount = MockXMLHttpRequestG7.mock.calls.length;
+    (global.fetch as jest.Mock).mockImplementation((url: string) =>
+      Promise.resolve(url.includes("/status") ? response(200) : response(404)));
+    await act(async () => { fireEvent.press(findPressable(tree.root!, "Retry status")!); await Promise.resolve(); });
+    expect(instText(tree.root!)).not.toContain("Could not check catalog job status");
+    expect(MockXMLHttpRequestG7).toHaveBeenCalledTimes(uploadCount);
+  });
+
+  it("recovers from a transient status error without showing the paused message", async () => {
+    let resolveFirst!: (value: unknown) => void;
+    let attempts = 0;
+    const tree = await renderUploadCard();
+    activeTree = tree;
+    await startPollingInFlight(tree, () => {
+      attempts++;
+      return attempts === 1 ? new Promise(res => { resolveFirst = res; }) : Promise.resolve(response(200));
+    });
+    jest.useFakeTimers({ doNotFake: ["setImmediate", "nextTick"] });
+    await act(async () => { resolveFirst(response(503)); await Promise.resolve(); });
+    await act(async () => { await jest.advanceTimersByTimeAsync(2500); });
+    expect(attempts).toBe(2);
+    expect(instText(tree.root!)).not.toContain("Could not check catalog job status");
+    expect(instText(tree.root!)).toContain("Processing pages…");
   });
 });

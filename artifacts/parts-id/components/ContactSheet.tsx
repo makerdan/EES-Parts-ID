@@ -94,12 +94,16 @@ export function ContactSheet({
       });
   }, [senderToken]);
 
-  useEffect(() => {
-    if (!visible) return;
-    setSubject(initialSubject?.trim() ?? "");
-    setBody(initialBody?.trim() ?? "");
-    setError(null);
-  }, [initialBody, initialSubject, visible]);
+  const [previousInput, setPreviousInput] = useState({ visible: false, initialBody, initialSubject });
+  if (previousInput.visible !== visible || previousInput.initialBody !== initialBody ||
+      previousInput.initialSubject !== initialSubject) {
+    setPreviousInput({ visible, initialBody, initialSubject });
+    if (visible) {
+      setSubject(initialSubject?.trim() ?? "");
+      setBody(initialBody?.trim() ?? "");
+      setError(null);
+    }
+  }
 
   const subjectEmpty = !subject.trim();
   const bodyEmpty = !body.trim();

@@ -13,7 +13,7 @@
  * Baseline IDs can also be supplied as ID|suite|test|signature to produce an
  * exact declaration without making the scaffold invent provenance.
  */
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
@@ -64,6 +64,8 @@ if (observation) baselineLines.push(`\n## Task-local environment observations\n$
 
 const output = `# <title: replace this line>
 
+**Draft status:** UNADMITTED_NATIVE_DRAFT. Complete this draft, then use scripts/task-admission.mjs provision before implementation or validation.
+
 ## What & Why
 ${why}
 
@@ -79,7 +81,8 @@ ${baselineLines.join("\n")}
 ## Validation
 **Command:** \`test-${tier}\`
 **Why:** ${why}
-**Do not escalate:** Run exactly this command. Pre-existing failures are not a reason to run a heavier tier.
+**Coverage evidence:** scripts/validation-steps.mjs defines this workload; use scripts/run-locked-tier.mjs with the admitted plan and returned identity/revision context.
+**Do not switch tiers:** This draft names an intended tier, not a binding. After admission, changes require a supported amendment.
 
 ## Validation tier
 ${tier}
@@ -92,12 +95,14 @@ ${tier}
 
 const tasksDir = resolve(".local/tasks");
 const outPath = join(tasksDir, `${slug}.md`);
-if (existsSync(outPath)) {
+mkdirSync(tasksDir, { recursive: true });
+try {
+  writeFileSync(outPath, output, { encoding: "utf8", flag: "wx" });
+} catch (error) {
+  if (error.code !== "EEXIST") throw error;
   console.error(`[new-plan] ERROR: file already exists: ${outPath}`);
   process.exit(1);
 }
-mkdirSync(tasksDir, { recursive: true });
-writeFileSync(outPath, output, "utf8");
 console.log(`[new-plan] Created: ${outPath}`);
 
 const scriptDir = dirname(fileURLToPath(import.meta.url));

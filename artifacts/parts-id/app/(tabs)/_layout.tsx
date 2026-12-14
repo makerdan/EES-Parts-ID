@@ -18,7 +18,7 @@ export default function TabLayout() {
   const { width, height } = useWindowDimensions();
   const { bottom } = useSafeAreaInsets();
   const shortLandscape = width > height && height < 500;
-  const tabBarHeight = isWeb ? 84 : (shortLandscape ? 52 + bottom : undefined);
+  const tabBarHeight = shortLandscape ? 52 + bottom : (isWeb ? 84 : undefined);
 
   // Guard: render nothing while approvalStatus has not settled to "approved".
   // This closes the narrow window between setActive() resolving (isSignedIn=true)
@@ -35,7 +35,8 @@ export default function TabLayout() {
         tabBarInactiveTintColor: colors.mutedForeground,
         headerShown: false,
         tabBarStyle: {
-          position: "absolute",
+          // Reserve the actual web bar height, including compact landscape.
+          position: isWeb ? "relative" : "absolute",
           backgroundColor: isIOS ? "transparent" : colors.background,
           borderTopWidth: 1,
           borderTopColor: colors.border,
@@ -63,7 +64,7 @@ export default function TabLayout() {
         name="index"
         options={{
           title: "Search",
-          tabBarIcon: ({ color }) => <Feather name="search" size={22} color={color} />,
+          tabBarIcon: ({ color }) => <Feather name="search" size={22} color={typeof color === "number" ? colors.foreground : color ?? undefined} />,
         }}
         listeners={({ navigation }) => ({
           tabPress: () => {
@@ -77,36 +78,28 @@ export default function TabLayout() {
         name="photo"
         options={{
           title: "Photo ID",
-          tabBarIcon: ({ color }) => <Feather name="camera" size={22} color={color} />,
+          tabBarIcon: ({ color }) => <Feather name="camera" size={22} color={typeof color === "number" ? colors.foreground : color ?? undefined} />,
         }}
       />
       <Tabs.Screen
         name="map"
         options={{
           title: "Map",
-          tabBarIcon: ({ color }) => <Feather name="map" size={22} color={color} />,
+          tabBarIcon: ({ color }) => <Feather name="map" size={22} color={typeof color === "number" ? colors.foreground : color ?? undefined} />,
         }}
       />
       <Tabs.Screen
         name="upload"
         options={{
           title: "Admin",
-          tabBarIcon: ({ color }) => <Feather name="shield" size={22} color={color} />,
+          tabBarIcon: ({ color }) => <Feather name="shield" size={22} color={typeof color === "number" ? colors.foreground : color ?? undefined} />,
         }}
       />
       <Tabs.Screen
         name="help"
         options={{
           title: "Help",
-          tabBarIcon: ({ color }) => <Feather name="help-circle" size={22} color={color} />,
-        }}
-      />
-      <Tabs.Screen
-        name="measure"
-        options={{
-          title: "Measure",
-          tabBarIcon: ({ color }) => <Feather name="maximize" size={22} color={color} />,
-          href: null,
+          tabBarIcon: ({ color }) => <Feather name="help-circle" size={22} color={typeof color === "number" ? colors.foreground : color ?? undefined} />,
         }}
       />
     </Tabs>

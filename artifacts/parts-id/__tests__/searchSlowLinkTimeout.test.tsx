@@ -47,9 +47,12 @@ jest.mock("expo-router", () => ({
 // ── @workspace/api-client-react ───────────────────────────────────────────────
 
 const mockUseSearchInventory = jest.fn();
+const mockSearchInventory = jest.fn();
 
 jest.mock("@workspace/api-client-react", () => ({
+  ...jest.requireActual("@workspace/api-client-react"),
   useSearchInventory:  (...args: unknown[]) => mockUseSearchInventory(...args),
+  searchInventory: (...args: unknown[]) => mockSearchInventory(...args),
   useAiIdentifyPart:   jest.fn(() => ({ mutateAsync: jest.fn(), isPending: false, isSuccess: false, isError: false, reset: jest.fn() })),
   setAuthTokenGetter:  jest.fn(),
   setBaseUrl:          jest.fn(),
@@ -74,10 +77,11 @@ jest.mock("@react-native-community/netinfo", () => ({
 // Fuse cache to drive cachedCount.
 
 const mockAsyncGet = jest.fn().mockResolvedValue(null);
+const mockAsyncSet = jest.fn().mockResolvedValue(undefined);
 
 jest.mock("@react-native-async-storage/async-storage", () => ({
   getItem:     (...args: unknown[]) => mockAsyncGet(...args),
-  setItem:     jest.fn().mockResolvedValue(undefined),
+  setItem:     (...args: unknown[]) => mockAsyncSet(...args),
   removeItem:  jest.fn().mockResolvedValue(undefined),
   multiRemove: jest.fn().mockResolvedValue(undefined),
 }));
@@ -187,6 +191,7 @@ jest.mock("@/utils/offlineBarcode", () => ({
 const mockResolveOfflineFallback = jest.fn();
 
 jest.mock("@/utils/searchHelpers", () => ({
+  InventoryCacheLimitError: class InventoryCacheLimitError extends Error {},
   QUERY_CACHE_KEY:          "query_cache",
   buildQueryKey:            jest.fn().mockReturnValue("test-key"),
   buildSearchBody:          jest.fn().mockReturnValue({ keywords: "", confidenceThreshold: 50 }),
@@ -195,6 +200,14 @@ jest.mock("@/utils/searchHelpers", () => ({
   formatRelativeAge:        jest.fn().mockReturnValue("1 hour ago"),
   resolveOfflineFallback:   (...args: unknown[]) => mockResolveOfflineFallback(...args),
   fetchInventoryPages:      jest.fn().mockResolvedValue([]),
+}));
+const mockSyncOfflineInventory = jest.fn().mockResolvedValue(undefined);
+jest.mock("@/utils/offlineInventory", () => ({
+  offlineSnapshotInfo: jest.fn().mockResolvedValue(null),
+  syncOfflineInventory: (...args: unknown[]) => mockSyncOfflineInventory(...args),
+  hasOfflineItem: jest.fn().mockResolvedValue(false),
+  searchOfflineInventory: jest.fn().mockResolvedValue([]),
+  upsertOfflineItem: jest.fn().mockResolvedValue(undefined),
 }));
 
 jest.mock("@/utils/apiBase", () => ({
@@ -208,17 +221,34 @@ jest.mock("@/utils/appAuth", () => ({
 
 jest.mock("@/utils/useTrackScreen", () => ({ useTrackScreen: jest.fn() }));
 
-jest.mock("@/utils/searchHistory", () => ({
-  appendQueryHistory:  jest.fn().mockResolvedValue(undefined),
-  appendViewedHistory: jest.fn().mockResolvedValue(undefined),
-  clearQueryHistory:   jest.fn().mockResolvedValue(undefined),
-  clearViewedHistory:  jest.fn().mockResolvedValue(undefined),
-  loadQueryHistory:    jest.fn().mockResolvedValue([]),
-  loadViewedHistory:   jest.fn().mockResolvedValue([]),
-}));
+jest.mock("@/contexts/UserHistoryContext", () => {
+  const value = {
+    history: { queryHistory: [], viewedHistory: [], scanHistory: [] },
+    status: "ready",
+    recordQuery: jest.fn().mockResolvedValue(undefined),
+    clearQueries: jest.fn().mockResolvedValue(undefined),
+    recordViewed: jest.fn().mockResolvedValue(undefined),
+    clearViewed: jest.fn().mockResolvedValue(undefined),
+    recordScan: jest.fn().mockResolvedValue(undefined),
+    clearScans: jest.fn().mockResolvedValue(undefined),
+  };
+  return { useUserHistory: () => value };
+});
+
+const mockSearchResetListeners = new Set<() => void>();
 
 jest.mock("@/utils/searchResetEvent", () => ({
-  searchResetEvent: { subscribe: jest.fn(() => jest.fn()), emit: jest.fn() },
+  searchResetEvent: {
+    subscribe: (listener: () => void) => {
+      mockSearchResetListeners.add(listener);
+      return () => mockSearchResetListeners.delete(listener);
+    },
+    emit: () => mockSearchResetListeners.forEach(listener => listener()),
+  },
+  searchRefreshEvent: {
+    subscribe: jest.fn(() => jest.fn()),
+    emit: jest.fn(),
+  },
 }));
 
 jest.mock("@/utils/translateQuery", () => ({
@@ -316,6 +346,7 @@ jest.mock("@/utils/mapViewport", () => ({
   makeTileViewBox:     jest.fn(),
   tileGridSize:        jest.fn().mockReturnValue(1),
   zoomStopForScale:    jest.fn().mockReturnValue(0),
+  tileLevelForScale:   jest.fn().mockReturnValue(0),
 }));
 
 jest.mock("@/hooks/useScanHistory", () => ({
@@ -330,6 +361,7 @@ import React from "react";
 import { render, act, RenderResult, fireEvent } from "@testing-library/react-native";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { TestInstance } from "test-renderer";
+import { searchResetEvent } from "@/utils/searchResetEvent";
 
 import SearchScreen from "../app/(tabs)/index";
 
@@ -337,6 +369,25 @@ import SearchScreen from "../app/(tabs)/index";
 // which exports useApp as a jest.fn(). Import and configure it.
 // eslint-disable-next-line @typescript-eslint/no-require-imports
 const { useApp } = require("@/contexts/AppContext") as { useApp: jest.Mock };
+
+// The "New Search" results-header control is desktop-only: on the mobile
+// layout it was intentionally replaced by the Advanced filters trigger (see
+// searchAdvancedFiltersModal.test.tsx). New Search cases therefore render the
+// desktop web layout; every other case keeps the default mobile layout.
+// eslint-disable-next-line @typescript-eslint/no-require-imports
+const ReactNativeModule = require("react-native") as Record<string, unknown>;
+const originalDimensionsHook = ReactNativeModule.useWindowDimensions;
+const originalPlatformOS = (ReactNativeModule.Platform as { OS: string }).OS;
+
+function useDesktopLayout() {
+  (ReactNativeModule.Platform as { OS: string }).OS = "web";
+  ReactNativeModule.useWindowDimensions = () => ({ width: 1280, height: 800, scale: 1, fontScale: 1 });
+}
+
+function restoreDefaultLayout() {
+  (ReactNativeModule.Platform as { OS: string }).OS = originalPlatformOS;
+  ReactNativeModule.useWindowDimensions = originalDimensionsHook;
+}
 
 function makeAppContext(overrides: Record<string, unknown> = {}) {
   return {
@@ -379,6 +430,8 @@ function makeAppContext(overrides: Record<string, unknown> = {}) {
 let mutationPending = false;
 const mutateFn = jest.fn(() => { mutationPending = true; });
 const resetFn = jest.fn(() => { mutationPending = false; });
+type CapturedSearchOptions = { onSuccess: (data: unknown) => void };
+const capturedSearchOptions: CapturedSearchOptions[] = [];
 
 function installSearchMutation() {
   mutationPending = false;
@@ -446,10 +499,14 @@ async function mountScreen() {
 // handleSearch. Re-reads the input each time so the latest onSubmitEditing (a
 // fresh closure per render) is used.
 async function triggerSearch(result: RenderResult) {
+  return triggerSearchFor(result, "wire nut");
+}
+
+async function triggerSearchFor(result: RenderResult, keywords: string) {
   const input = () =>
     result.root!.queryAll((n: Inst) => (n.type as unknown as string) === "keyword-input", { includeSelf: true })[0]!;
   await act(async () => {
-    fireEvent.changeText(input(), "wire nut");
+    fireEvent.changeText(input(), keywords);
   });
   await act(async () => {
     await (input().props.onSubmitEditing as () => Promise<void> | void)();
@@ -464,11 +521,67 @@ async function triggerSearch(result: RenderResult) {
   );
 }
 
+function installCapturingSearchMutation() {
+  mutationPending = false;
+  capturedSearchOptions.length = 0;
+  mockUseSearchInventory.mockImplementation(() => ({
+    mutate: (_arg: unknown, options: CapturedSearchOptions) => {
+      mutationPending = true;
+      capturedSearchOptions.push(options);
+    },
+    mutateAsync: jest.fn(),
+    isPending: mutationPending,
+    isSuccess: false,
+    isError: false,
+    data: undefined,
+    reset: resetFn,
+  }));
+}
+
+function makeSearchResponse(id: number, catalog: string) {
+  return {
+    results: [{
+      item: { id, catalog, description: "Test search result", binLocations: [], dimensions: null },
+      confidence: 0.9,
+      matchReason: "test match",
+      seriesLabel: null,
+      variants: [],
+    }],
+    sizeUnknownResults: [],
+    dimensionCounts: {},
+  };
+}
+
+function findByAccessibilityLabel(result: RenderResult, label: string): Inst {
+  const match = result.root!.queryAll(
+    (node: Inst) => node.props.accessibilityLabel === label,
+    { includeSelf: true },
+  )[0];
+  if (!match) throw new Error(`Could not find control with accessibility label "${label}"`);
+  return match;
+}
+
+async function completeCapturedSearch(result: RenderResult, index: number, id: number, catalog: string) {
+  await act(async () => {
+    capturedSearchOptions[index]!.onSuccess(makeSearchResponse(id, catalog));
+    mutationPending = false;
+  });
+  await result.rerender(
+    <QueryClientProvider client={queryClient}>
+      <SearchScreen />
+    </QueryClientProvider>,
+  );
+  await flushMicrotasks();
+}
+
 beforeEach(() => {
   jest.useFakeTimers();
   useApp.mockReturnValue(makeAppContext());
   installSearchMutation();
   mockAsyncGet.mockReset().mockResolvedValue(null);
+  mockAsyncSet.mockReset().mockResolvedValue(undefined);
+  mockSearchResetListeners.clear();
+  capturedSearchOptions.length = 0;
   mutateFn.mockClear();
   resetFn.mockClear();
 });
@@ -483,11 +596,111 @@ afterEach(async () => {
   queryClient?.clear();
   jest.runOnlyPendingTimers();
   jest.useRealTimers();
+  restoreDefaultLayout();
 });
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
 
 describe("SearchScreen 8s timeout on a slow-but-connected link", () => {
+  it.each([
+    ["Clear", async (result: RenderResult) => {
+      await act(async () => fireEvent.press(findByAccessibilityLabel(result, "Clear search")));
+    }],
+    ["New Search", async (result: RenderResult) => {
+      await act(async () => fireEvent.press(findByAccessibilityLabel(result, "Start a new search")));
+    }],
+    ["focused Search tab", async () => {
+      await act(async () => searchResetEvent.emit());
+    }],
+  ])("returns to the blank landing state after completed results via %s", async (_label, reset) => {
+    if (_label === "New Search") useDesktopLayout();
+    installCapturingSearchMutation();
+    const result = await mountScreen();
+    await triggerSearch(result);
+    await completeCapturedSearch(result, 0, 101, "COMPLETED-PART");
+
+    expect(gatherText(result.root!)).toContain("match");
+    expect(queryClient.getQueryData(["searchInventory", "active"])).toBeDefined();
+
+    await reset(result);
+
+    expect(queryClient.getQueryData(["searchInventory", "active"])).toBeUndefined();
+    expect(queryClient.getQueryCache().find({
+      queryKey: ["searchInventory", "active"],
+      exact: true,
+    })).toBeUndefined();
+    expect(gatherText(result.root!)).toContain("Browse:");
+    expect(gatherText(result.root!)).not.toContain("match");
+    const input = result.root!.queryAll(
+      (node: Inst) => (node.type as unknown as string) === "keyword-input",
+      { includeSelf: true },
+    )[0]!;
+    expect(input.props.value).toBe("");
+  });
+
+  it.each([
+    ["Clear", async (result: RenderResult) => {
+      await act(async () => fireEvent.press(findByAccessibilityLabel(result, "Clear search")));
+    }],
+    ["New Search", async (result: RenderResult) => {
+      await act(async () => fireEvent.press(findByAccessibilityLabel(result, "Start a new search")));
+    }],
+    ["focused Search tab", async () => {
+      await act(async () => searchResetEvent.emit());
+    }],
+  ])("does not restore results or persist a late response after pending reset via %s", async (_label, reset) => {
+    if (_label === "New Search") useDesktopLayout();
+    installCapturingSearchMutation();
+    const result = await mountScreen();
+
+    if (_label === "New Search") {
+      await triggerSearch(result);
+      await completeCapturedSearch(result, 0, 201, "PREVIOUS-PART");
+      await triggerSearchFor(result, "relay");
+      expect(capturedSearchOptions).toHaveLength(2);
+    } else {
+      await triggerSearch(result);
+      expect(capturedSearchOptions).toHaveLength(1);
+    }
+
+    const lateResponseIndex = capturedSearchOptions.length - 1;
+    const queryCacheWritesBeforeReset = mockAsyncSet.mock.calls.filter(([key]) => key === "query_cache").length;
+    await reset(result);
+
+    expect(queryClient.getQueryData(["searchInventory", "active"])).toBeUndefined();
+    expect(gatherText(result.root!)).toContain("Browse:");
+    expect(gatherText(result.root!)).not.toContain("match");
+    const input = result.root!.queryAll(
+      (node: Inst) => (node.type as unknown as string) === "keyword-input",
+      { includeSelf: true },
+    )[0]!;
+    expect(input.props.value).toBe("");
+
+    await act(async () => {
+      capturedSearchOptions[lateResponseIndex]!.onSuccess(makeSearchResponse(202, "LATE-PART"));
+    });
+    await flushMicrotasks();
+
+    expect(queryClient.getQueryData(["searchInventory", "active"])).toBeUndefined();
+    expect(gatherText(result.root!)).toContain("Browse:");
+    expect(gatherText(result.root!)).not.toContain("match");
+    const queryCacheWritesAfterLateResponse = mockAsyncSet.mock.calls.filter(
+      ([key]) => key === "query_cache",
+    );
+    expect(queryCacheWritesAfterLateResponse).toHaveLength(queryCacheWritesBeforeReset);
+    expect(queryCacheWritesAfterLateResponse.some(([, value]) => String(value).includes("LATE-PART"))).toBe(false);
+  });
+
+  it("shows a clear offline warning instead of caching a partial oversized sync", async () => {
+    // Disk-backed sync rejects only when the storage budget is exceeded.
+    mockSyncOfflineInventory.mockRejectedValueOnce(Object.assign(new Error("budget"), { name: "InventoryCacheLimitError" }));
+    const result = await mountScreen();
+    for (let attempt = 0; attempt < 5; attempt++) await flushMicrotasks();
+    expect(mockSyncOfflineInventory).toHaveBeenCalled();
+    const text = gatherText(result.root!);
+    expect(text).toContain("Offline limit exceeded");
+  });
+
   it("shows the cached-results banner and clears the spinner when the request hangs", async () => {
     // Seed a Fuse cache so cachedCount > 0 (items need numeric ids).
     mockAsyncGet.mockImplementation(async (key: string) =>
@@ -530,6 +743,38 @@ describe("SearchScreen 8s timeout on a slow-but-connected link", () => {
     expect(resetFn).toHaveBeenCalled();
     expect(isSpinnerVisible(result.root!)).toBe(false);
     expect(gatherText(result.root!)).toContain("Offline — showing cached results");
+  });
+
+  it("aborts the in-flight search before publishing offline results and ignores a late success", async () => {
+    const pending: { options?: { onSuccess?: (data: unknown) => void }; signal?: AbortSignal } = {};
+    mockUseSearchInventory.mockImplementation((config: {
+      mutation: { mutationFn: (arg: { data: object }) => Promise<unknown> };
+    }) => ({
+      mutate: (arg: { data: object }, options: { onSuccess: (data: unknown) => void }) => {
+        mutationPending = true;
+        pending.options = options;
+        void config.mutation.mutationFn(arg);
+      },
+      isPending: mutationPending,
+      isSuccess: false,
+      isError: false,
+      data: undefined,
+      reset: resetFn,
+    }));
+    mockSearchInventory.mockImplementation((_data: unknown, options: { signal: AbortSignal }) => {
+      pending.signal = options.signal;
+      return new Promise(() => {});
+    });
+    const result = await mountScreen();
+    await triggerSearch(result);
+    expect(pending.signal?.aborted).toBe(false);
+    await act(async () => { jest.advanceTimersByTime(8000); });
+    expect(pending.signal?.aborted).toBe(true);
+    expect(resetFn).toHaveBeenCalled();
+    await act(async () => {
+      pending.options?.onSuccess?.({ results: [{ item: { id: 123 } }] });
+    });
+    expect(queryClient.getQueryData(["searchInventory", "active"])).toBeUndefined();
   });
 
   it("shows the no-cache empty state and clears the spinner when the request hangs", async () => {

@@ -3,7 +3,9 @@
  *
  * Unlike adminMapCalibration.test.tsx, this suite keeps the real
  * useMapAnchors hook mounted so the screen, authenticated request contract,
- * retry flow, and refreshed persisted state are tested together.
+ * retry flow, and refreshed in-memory API state are tested together.
+ * Live-map snapshots are published separately through the zones-hook fixture;
+ * neither fixture establishes database persistence.
  */
 
 // Required for act() in the node test environment.
@@ -14,6 +16,7 @@ import React from "react";
 import { Alert } from "react-native";
 import { act, fireEvent, render } from "@testing-library/react-native";
 import type { RenderResult } from "@testing-library/react-native";
+import { setBaseUrl } from "@workspace/api-client-react";
 import { makeAppMock, flushPromises } from "./helpers/appMocks";
 import type { MapAnchor } from "../hooks/useMapAnchors";
 
@@ -98,7 +101,13 @@ type RequestRecord = {
 
 let persistedAnchors: MapAnchor[] = [];
 let requestLog: RequestRecord[] = [];
-let failSlotTwoOnce = false;
+let failAnchorSetOnce = false;
+let rejectAnchorSetOnce: string | null = null;
+let singleAnchorFailureOnce: {
+  method: "PUT" | "DELETE";
+  status: number;
+  message: string;
+} | null = null;
 let mockFetch: jest.Mock;
 
 function cloneAnchors(anchors: MapAnchor[]): MapAnchor[] {
@@ -109,6 +118,9 @@ function jsonResponse(status: number, body: unknown): Response {
   return {
     ok: status >= 200 && status < 300,
     status,
+    statusText: status >= 200 && status < 300 ? "OK" : "Service Unavailable",
+    headers: new Headers({ "Content-Type": "application/json" }),
+    text: async () => JSON.stringify(body),
     json: async () => body,
   } as unknown as Response;
 }
@@ -123,25 +135,68 @@ function makeFetchFixture(): jest.Mock {
   return jest.fn(async (input: string, init?: RequestInit) => {
     const url = String(input);
     const method = init?.method ?? "GET";
-    const headers = (init?.headers ?? {}) as Record<string, string>;
+    const normalizedHeaders = new Headers(init?.headers);
+    const headers = {
+      Authorization: normalizedHeaders.get("authorization") ?? "",
+      "Content-Type": normalizedHeaders.get("content-type") ?? "",
+    };
     const record: RequestRecord = { method, url, headers, status: 200 };
 
     if (method === "GET") {
       requestLog.push(record);
+      if (url.endsWith("/warehouse-zones/anchors")) {
+        return jsonResponse(200, {
+          anchors: persistedAnchors.map(({ name, svgX, svgY, worldX, worldY }) => ({
+            name,
+            svgX,
+            svgY,
+            worldX,
+            worldY,
+          })),
+        });
+      }
       return jsonResponse(200, { anchors: cloneAnchors(persistedAnchors) });
     }
 
-    const slot = slotFromUrl(url);
     if (method === "PUT") {
       const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
       record.body = body;
-      if (slot === 2 && failSlotTwoOnce) {
-        failSlotTwoOnce = false;
-        record.status = 503;
+      if (url.endsWith("/admin/map-anchors")) {
+        if (rejectAnchorSetOnce !== null) {
+          const message = rejectAnchorSetOnce;
+          rejectAnchorSetOnce = null;
+          record.status = 400;
+          requestLog.push(record);
+          return jsonResponse(400, { error: message });
+        }
+        if (failAnchorSetOnce) {
+          failAnchorSetOnce = false;
+          record.status = 503;
+          requestLog.push(record);
+          return jsonResponse(503, { error: "temporary anchor-set failure" });
+        }
+        const anchors = body.anchors as Array<Record<string, unknown>>;
+        persistedAnchors = anchors.map((anchor) => ({
+          id: Number(anchor.id),
+          name: String(anchor.name),
+          svgX: Number(anchor.svgX),
+          svgY: Number(anchor.svgY),
+          worldX: Number(anchor.worldX),
+          worldY: Number(anchor.worldY),
+          updatedAt: "2026-09-02T00:00:00.000Z",
+        }));
         requestLog.push(record);
-        return jsonResponse(503, { error: "temporary save failure" });
+        return jsonResponse(200, { anchors: cloneAnchors(persistedAnchors) });
       }
 
+      const slot = slotFromUrl(url);
+      if (singleAnchorFailureOnce?.method === "PUT") {
+        const failure = singleAnchorFailureOnce;
+        singleAnchorFailureOnce = null;
+        record.status = failure.status;
+        requestLog.push(record);
+        return jsonResponse(failure.status, { error: failure.message });
+      }
       const savedAnchor: MapAnchor = {
         id: slot,
         name: String(body.name),
@@ -160,6 +215,14 @@ function makeFetchFixture(): jest.Mock {
     }
 
     if (method === "DELETE") {
+      const slot = slotFromUrl(url);
+      if (singleAnchorFailureOnce?.method === "DELETE") {
+        const failure = singleAnchorFailureOnce;
+        singleAnchorFailureOnce = null;
+        record.status = failure.status;
+        requestLog.push(record);
+        return jsonResponse(failure.status, { error: failure.message });
+      }
       persistedAnchors = persistedAnchors.filter((anchor) => anchor.id !== slot);
       requestLog.push(record);
       return jsonResponse(200, { deleted: true });
@@ -179,25 +242,38 @@ async function settle(): Promise<void> {
   });
 }
 
-async function renderScreen(initialAnchors: MapAnchor[]): Promise<RenderResult> {
-  persistedAnchors = cloneAnchors(initialAnchors);
-  requestLog = [];
-  failSlotTwoOnce = false;
-  mockFetch = makeFetchFixture();
-  global.fetch = mockFetch as unknown as typeof fetch;
+async function publishLiveMapSnapshot(tree: RenderResult, anchors: MapAnchor[]): Promise<void> {
+  setLiveMapSnapshot(anchors);
+  await tree.rerender(<AdminMapCalibrationScreen />);
+  await settle();
+}
 
-  useApp.mockReturnValue(
-    makeAppMock({ isAdmin: true, adminToken: "admin-tok", isLoading: false }),
-  );
+function setLiveMapSnapshot(anchors: MapAnchor[]): void {
   mockUseWarehouseZones.mockReturnValue({
     zones: [],
     alignment: { translateX: 0, translateY: 0, scale: 1 },
     alignmentStale: false,
-    anchors: [],
+    anchors: cloneAnchors(anchors),
     loading: false,
     error: false,
     refetch: mockRefetchZones,
   });
+}
+async function renderScreen(initialAnchors: MapAnchor[]): Promise<RenderResult> {
+  persistedAnchors = cloneAnchors(initialAnchors);
+  requestLog = [];
+  failAnchorSetOnce = false;
+  rejectAnchorSetOnce = null;
+  singleAnchorFailureOnce = null;
+  mockFetch = makeFetchFixture();
+  global.fetch = mockFetch as unknown as typeof fetch;
+  setBaseUrl("http://api.test");
+
+  useApp.mockReturnValue(
+    makeAppMock({ isAdmin: true, adminToken: "admin-tok", isLoading: false }),
+  );
+  // The live snapshot refresh completes separately from editable-anchor saves.
+  setLiveMapSnapshot([]);
 
   const tree = await render(<AdminMapCalibrationScreen />);
   await settle();
@@ -221,10 +297,8 @@ async function fireMapLayout(tree: RenderResult): Promise<void> {
 
 async function pressText(tree: RenderResult, text: string | RegExp): Promise<void> {
   const button = tree.getByText(text);
-  await act(async () => {
-    fireEvent.press(button);
-    await flushPromises();
-  });
+  await fireEvent.press(button);
+  await settle();
 }
 
 function inputWithValue(tree: RenderResult, value: string): any {
@@ -297,7 +371,9 @@ beforeEach(() => {
   floorPlanCache.hasCachedData.mockReturnValue(true);
   mockPrefetchSvgAsset.mockImplementation(() => new Promise<void>(() => {}));
   require("react-native-gesture-handler").__resetTap();
-  failSlotTwoOnce = false;
+  failAnchorSetOnce = false;
+  rejectAnchorSetOnce = null;
+  singleAnchorFailureOnce = null;
 });
 
 afterEach(async () => {
@@ -316,6 +392,7 @@ afterEach(async () => {
   mockPrefetchSvgAsset.mockImplementation(() => new Promise<void>(() => {}));
   require("react-native-gesture-handler").__resetTap();
   (Alert.alert as jest.Mock).mockReset();
+  setBaseUrl(null);
 });
 
 describe("native map calibration workflow", () => {
@@ -348,42 +425,62 @@ describe("native map calibration workflow", () => {
     expect(activeTree.getByText("Confirm & Apply")).not.toBeNull();
     expect(requestMethods()).toEqual(["GET"]);
 
-    failSlotTwoOnce = true;
+    failAnchorSetOnce = true;
     await pressText(activeTree, /Confirm & Apply/i);
 
     expect(activeTree.getByText(/Could not save all anchors/i)).not.toBeNull();
-    expect(requestMethods()).toEqual(["GET", "PUT", "GET", "PUT"]);
+    expect(requestMethods()).toEqual(["GET", "PUT"]);
+    expect(persistedAnchors).toEqual(SAVED_ANCHORS);
+    const publicResponse = await global.fetch("http://api.test/api/warehouse-zones/anchors", {
+      headers: { Authorization: "Bearer admin-tok" },
+    });
+    const publicBody = await publicResponse.json() as {
+      anchors: Array<Omit<MapAnchor, "id" | "updatedAt">>;
+    };
+    expect(publicBody.anchors).toEqual(SAVED_ANCHORS.map(
+      ({ name, svgX, svgY, worldX, worldY }) => ({ name, svgX, svgY, worldX, worldY }),
+    ));
+    const asyncStorage = require("@react-native-async-storage/async-storage") as {
+      removeItem: jest.Mock;
+    };
+    expect(asyncStorage.removeItem).not.toHaveBeenCalled();
+    expect(mockRefetchZones).not.toHaveBeenCalled();
+    expect(mockUseWarehouseZones().anchors).toEqual([]);
 
     await pressText(activeTree, /Confirm & Apply/i);
+    expect(mockRefetchZones).toHaveBeenCalledTimes(1);
+    // A completed save requests a live-map refresh; it does not turn the
+    // still-empty map snapshot into an active placement by itself.
+    expect(activeTree.queryByText("Anchors active")).toBeNull();
+    expect(activeTree.getByText(/Three anchors are saved, but they are not active/)).not.toBeNull();
+    await publishLiveMapSnapshot(activeTree, persistedAnchors);
     expect(activeTree.getByText("Anchors active")).not.toBeNull();
+    expect(mockRefetchZones).toHaveBeenCalledTimes(1);
+    expect(mockUseWarehouseZones().anchors).toEqual(persistedAnchors);
 
-    const putRequests = requestLog.filter((request) => request.method === "PUT");
-    expect(putRequests.map((request) => slotFromUrl(request.url))).toEqual([1, 2, 1, 2, 3]);
-    expect(putRequests.map((request) => request.status)).toEqual([200, 503, 200, 200, 200]);
-
-    expect(putRequests[0]!.body).toEqual(expect.objectContaining({
-      name: "North entrance",
-      svgX: expect.any(Number),
-      svgY: expect.any(Number),
-      worldX: 10,
-      worldY: 20,
-    }));
-    expect(putRequests[1]!.body).toEqual(expect.objectContaining({
-      name: "South loading",
-      svgX: expect.any(Number),
-      svgY: expect.any(Number),
-      worldX: 30,
-      worldY: 10,
-    }));
-    expect(putRequests[4]!.body).toEqual(expect.objectContaining({
-      name: "West aisle",
-      svgX: expect.any(Number),
-      svgY: expect.any(Number),
-      worldX: 20,
-      worldY: 40,
-    }));
-    expect(putRequests[2]!.body).toEqual(putRequests[0]!.body);
-    expect(putRequests[3]!.body).toEqual(putRequests[1]!.body);
+    const confirmRequests = requestLog.filter(
+      (request) => request.method === "PUT" && request.url.endsWith("/admin/map-anchors"),
+    );
+    expect(confirmRequests).toHaveLength(2);
+    expect(confirmRequests.map((request) => request.status)).toEqual([503, 200]);
+    const firstReviewedSet = confirmRequests[0]!.body?.anchors as Array<Record<string, unknown>>;
+    const retryReviewedSet = confirmRequests[1]!.body?.anchors as Array<Record<string, unknown>>;
+    expect(firstReviewedSet.map((anchor) => anchor.id)).toEqual([1, 2, 3]);
+    expect(firstReviewedSet.map((anchor) => anchor.name)).toEqual(renamedAnchors);
+    expect(retryReviewedSet).toEqual(firstReviewedSet);
+    expect(persistedAnchors.map((anchor) => anchor.id)).toEqual([1, 2, 3]);
+    expect(persistedAnchors.map((anchor) => anchor.name)).toEqual(renamedAnchors);
+    expect(asyncStorage.removeItem).toHaveBeenCalledWith("parts_id_warehouse_zones_v1");
+    expect(mockRefetchZones).toHaveBeenCalledTimes(1);
+    const updatedPublicResponse = await global.fetch("http://api.test/api/warehouse-zones/anchors", {
+      headers: { Authorization: "Bearer admin-tok" },
+    });
+    const updatedPublicBody = await updatedPublicResponse.json() as {
+      anchors: Array<Omit<MapAnchor, "id" | "updatedAt">>;
+    };
+    expect(updatedPublicBody.anchors).toEqual(persistedAnchors.map(
+      ({ name, svgX, svgY, worldX, worldY }) => ({ name, svgX, svgY, worldX, worldY }),
+    ));
 
     const clearButton = findDeleteButton(activeTree, 1);
     (Alert.alert as jest.Mock).mockImplementation(
@@ -400,11 +497,7 @@ describe("native map calibration workflow", () => {
       await flushPromises();
     });
 
-    expect(requestMethods()).toEqual([
-      "GET", "PUT", "GET", "PUT",
-      "PUT", "GET", "PUT", "GET", "PUT", "GET",
-      "DELETE", "GET",
-    ]);
+    expect(requestMethods()).toEqual(["GET", "PUT", "GET", "PUT", "GET", "GET", "DELETE", "GET"]);
     expect(requestLog.every((request) =>
       request.headers.Authorization === "Bearer admin-tok",
     )).toBe(true);
@@ -422,6 +515,123 @@ describe("native map calibration workflow", () => {
     )).toHaveLength(0);
   });
 
+  it("shows anchors active only for a valid published live-map snapshot", async () => {
+    activeTree = await renderScreen(SAVED_ANCHORS);
+    expect(activeTree.queryByText("Anchors active")).toBeNull();
+    expect(activeTree.getByText(/Three anchors are saved, but they are not active/)).not.toBeNull();
+
+    await publishLiveMapSnapshot(activeTree, SAVED_ANCHORS);
+    expect(activeTree.getByText("Anchors active")).not.toBeNull();
+
+    await publishLiveMapSnapshot(activeTree, DEGENERATE_ANCHORS);
+    expect(activeTree.queryByText("Anchors active")).toBeNull();
+    expect(activeTree.getByText(/Three anchors are saved, but they are not active/)).not.toBeNull();
+
+    await publishLiveMapSnapshot(activeTree, []);
+    expect(activeTree.queryByText("Anchors active")).toBeNull();
+    expect(requestMethods()).toEqual(["GET"]);
+    expect(persistedAnchors).toEqual(SAVED_ANCHORS);
+  });
+
+  it("shows the server validation reason when saving one anchor is rejected", async () => {
+    activeTree = await renderScreen(SAVED_ANCHORS);
+    const message = "Anchor world X is outside the valid range";
+    singleAnchorFailureOnce = { method: "PUT", status: 400, message };
+
+    await fireEvent.changeText(activeTree.getByTestId("anchor-1-world-x"), "11");
+    await fireEvent.press(activeTree.getByLabelText("Save anchor 1"));
+    await flushPromises();
+
+    expect(activeTree.getByText(message)).not.toBeNull();
+    expect(activeTree.queryByText(/check your connection/i)).toBeNull();
+    expect(requestLog.filter((request) => request.method === "PUT").at(-1)?.status).toBe(400);
+    expect(persistedAnchors).toEqual(SAVED_ANCHORS);
+  });
+
+  it("keeps the connection message when saving one anchor gets a server error", async () => {
+    activeTree = await renderScreen(SAVED_ANCHORS);
+    singleAnchorFailureOnce = {
+      method: "PUT",
+      status: 503,
+      message: "temporary anchor failure",
+    };
+
+    await fireEvent.changeText(activeTree.getByTestId("anchor-1-world-x"), "11");
+    await fireEvent.press(activeTree.getByLabelText("Save anchor 1"));
+    await flushPromises();
+
+    expect(activeTree.getByText("Could not save — check your connection.")).not.toBeNull();
+    expect(activeTree.queryByText("temporary anchor failure")).toBeNull();
+    expect(requestLog.filter((request) => request.method === "PUT").at(-1)?.status).toBe(503);
+    expect(persistedAnchors).toEqual(SAVED_ANCHORS);
+  });
+
+  it("shows the server validation reason when clearing one anchor is rejected", async () => {
+    activeTree = await renderScreen(SAVED_ANCHORS);
+    const clearButton = findDeleteButton(activeTree!, 1);
+    const message = "Anchor slot cannot be cleared while zones use it";
+    singleAnchorFailureOnce = { method: "DELETE", status: 400, message };
+    let clearAction: (() => Promise<void>) | undefined;
+    (Alert.alert as jest.Mock).mockImplementation(
+      (
+        _title: string,
+        _message: string,
+        buttons?: Array<{ style?: string; onPress?: () => void }>,
+      ) => {
+        clearAction = buttons?.find((button) => button.style === "destructive")?.onPress as
+          (() => Promise<void>) | undefined;
+      },
+    );
+
+    await act(async () => {
+      clearButton.props.onPress();
+      await clearAction?.();
+      await flushPromises();
+    });
+
+    expect(Alert.alert).toHaveBeenLastCalledWith("Could not clear anchor", message);
+    expect(Alert.alert).not.toHaveBeenLastCalledWith(
+      "Could not clear anchor",
+      expect.stringMatching(/connection/i),
+    );
+    expect(requestLog.filter((request) => request.method === "DELETE").at(-1)?.status).toBe(400);
+    expect(persistedAnchors).toEqual(SAVED_ANCHORS);
+  });
+
+  it("keeps the connection message when clearing one anchor gets a server error", async () => {
+    activeTree = await renderScreen(SAVED_ANCHORS);
+    const clearButton = findDeleteButton(activeTree!, 1);
+    singleAnchorFailureOnce = {
+      method: "DELETE",
+      status: 503,
+      message: "temporary clear failure",
+    };
+    let clearAction: (() => Promise<void>) | undefined;
+    (Alert.alert as jest.Mock).mockImplementation(
+      (
+        _title: string,
+        _message: string,
+        buttons?: Array<{ style?: string; onPress?: () => void }>,
+      ) => {
+        clearAction = buttons?.find((button) => button.style === "destructive")?.onPress as
+          (() => Promise<void>) | undefined;
+      },
+    );
+
+    await act(async () => {
+      clearButton.props.onPress();
+      await clearAction?.();
+      await flushPromises();
+    });
+
+    expect(Alert.alert).toHaveBeenLastCalledWith(
+      "Could not clear anchor",
+      "Check your connection and try again.",
+    );
+    expect(requestLog.filter((request) => request.method === "DELETE").at(-1)?.status).toBe(503);
+    expect(persistedAnchors).toEqual(SAVED_ANCHORS);
+  });
+
   it("does not send mutations for incomplete or degenerate calibration input", async () => {
     activeTree = await renderScreen([]);
     expect(activeTree.queryByText("Review Alignment →")).toBeNull();
@@ -436,5 +646,110 @@ describe("native map calibration workflow", () => {
     expect(activeTree.queryByText("Review Alignment →")).toBeNull();
     expect(requestMethods()).toEqual(["GET"]);
     expect(requestLog.some((request) => request.method !== "GET")).toBe(false);
+  });
+
+  it("does not send an anchor write for malformed coordinate text", async () => {
+    activeTree = await renderScreen(SAVED_ANCHORS);
+
+    await fireEvent.changeText(activeTree.getByTestId("anchor-2-world-x"), "12abc");
+
+    expect(activeTree.getByTestId("anchor-2-world-x-error")).not.toBeNull();
+    expect(activeTree.queryByText("Review Alignment →")).toBeNull();
+    expect(requestMethods()).toEqual(["GET"]);
+    expect(requestLog.some((request) => request.method !== "GET")).toBe(false);
+  });
+
+  it("saves a valid signed decimal through the real anchor hook", async () => {
+    activeTree = await renderScreen(SAVED_ANCHORS);
+
+    await fireEvent.changeText(activeTree.getByTestId("anchor-1-world-x"), "-12.75");
+    const saveButton = activeTree.getByLabelText("Save anchor 1");
+    expect(saveButton.props.disabled).toBe(false);
+    await fireEvent.press(saveButton);
+    await flushPromises();
+
+    const putRequest = requestLog.find((request) => request.method === "PUT");
+    expect(putRequest?.body).toEqual(expect.objectContaining({
+      worldX: -12.75,
+      worldY: 20,
+    }));
+    expect(persistedAnchors.find((anchor) => anchor.id === 1)?.worldX).toBe(-12.75);
+  });
+
+  it("confirms a reviewed set with landmark names longer than 80 characters", async () => {
+    const savedLongName = `Saved ${"s".repeat(100)}`;
+    activeTree = await renderScreen([
+      { ...SAVED_ANCHORS[0]!, name: savedLongName },
+      SAVED_ANCHORS[1]!,
+      SAVED_ANCHORS[2]!,
+    ]);
+
+    // An over-long saved name is shown at the length that will be saved.
+    const slot1Input = inputWithValue(activeTree, savedLongName.slice(0, 80));
+    expect(slot1Input.props.maxLength).toBe(80);
+
+    const typedLongName = `Typed ${"t".repeat(120)}`;
+    const slot2Input = inputWithValue(activeTree, "A2");
+    expect(slot2Input.props.maxLength).toBe(80);
+    await act(async () => {
+      fireEvent.changeText(slot2Input, typedLongName);
+      await flushPromises();
+    });
+    expect(inputWithValue(activeTree, typedLongName.slice(0, 80))).not.toBeNull();
+
+    await pressText(activeTree, "Review Alignment →");
+    await pressText(activeTree, /Confirm & Apply/i);
+
+    const confirmRequests = requestLog.filter(
+      (request) => request.method === "PUT" && request.url.endsWith("/admin/map-anchors"),
+    );
+    expect(confirmRequests).toHaveLength(1);
+    expect(confirmRequests[0]!.status).toBe(200);
+    const sentNames = (confirmRequests[0]!.body?.anchors as Array<Record<string, unknown>>)
+      .map((anchor) => anchor.name);
+    expect(sentNames).toEqual([savedLongName.slice(0, 80), typedLongName.slice(0, 80), "A3"]);
+    expect(persistedAnchors.map((anchor) => anchor.name)).toEqual(sentNames);
+    expect(activeTree.queryByText(/Could not save all anchors/i)).toBeNull();
+    expect(activeTree.queryByText("Review Alignment")).toBeNull();
+    expect(mockRefetchZones).toHaveBeenCalledTimes(1);
+  });
+
+  it("shows a server validation rejection instead of a connection error and blocks an identical retry", async () => {
+    activeTree = await renderScreen(SAVED_ANCHORS);
+    await pressText(activeTree, "Review Alignment →");
+
+    rejectAnchorSetOnce = "Invalid request body: anchor 2 is not valid";
+    await pressText(activeTree, /Confirm & Apply/i);
+
+    expect(activeTree.getByText(/Invalid request body: anchor 2 is not valid/)).not.toBeNull();
+    expect(activeTree.queryByText(/Check your connection/i)).toBeNull();
+    expect(activeTree.queryByText(/Could not save all anchors/i)).toBeNull();
+    expect(persistedAnchors).toEqual(SAVED_ANCHORS);
+    const asyncStorage = require("@react-native-async-storage/async-storage") as {
+      removeItem: jest.Mock;
+    };
+    expect(asyncStorage.removeItem).not.toHaveBeenCalled();
+    expect(mockRefetchZones).not.toHaveBeenCalled();
+
+    // Retry is not offered: the button is disabled and its handler is guarded.
+    const confirmButton = activeTree.getByLabelText("Confirm and apply anchors");
+    expect(confirmButton.props.disabled).toBe(true);
+    await act(async () => {
+      await confirmButton.props.onPress?.();
+      await flushPromises();
+    });
+    const setRequests = () => requestLog.filter(
+      (request) => request.method === "PUT" && request.url.endsWith("/admin/map-anchors"),
+    );
+    expect(setRequests()).toHaveLength(1);
+    expect(setRequests()[0]!.status).toBe(400);
+
+    // Adjusting and reviewing again starts a fresh confirmation.
+    await pressText(activeTree, "Adjust anchors");
+    await pressText(activeTree, "Review Alignment →");
+    expect(activeTree.queryByText(/anchor 2 is not valid/)).toBeNull();
+    await pressText(activeTree, /Confirm & Apply/i);
+    expect(setRequests().map((request) => request.status)).toEqual([400, 200]);
+    expect(mockRefetchZones).toHaveBeenCalledTimes(1);
   });
 });

@@ -77,9 +77,13 @@ export function OAuthButtons({ mode }: OAuthButtonsProps) {
   // just never touch the web resource there).
   const clerk = useClerk();
 
-  // Single shared loading flag so only one OAuth provider can be in flight at a
-  // time, and both buttons are disabled while the flow is running (F-046).
-  const [oauthLoading, setOauthLoading] = useState(false);
+  // The active provider owns visual feedback; either active attempt disables
+  // both buttons so sign-in flows cannot overlap.
+  const [activeProvider, setActiveProvider] = useState<"google" | "apple" | null>(
+    null,
+  );
+  const activeProviderRef = React.useRef<"google" | "apple" | null>(null);
+  const oauthLoading = activeProvider !== null;
   const [oauthError, setOauthError] = useState<string | null>(null);
   // Per-attempt token: incremented each time a new attempt starts so that a
   // stale attempt that resolves after the 60s timeout (or after a new attempt
@@ -108,7 +112,7 @@ export function OAuthButtons({ mode }: OAuthButtonsProps) {
         await signIn.authenticateWithRedirect({
           strategy,
           redirectUrl: callbackUrl,
-          redirectUrlComplete: callbackUrl,
+          redirectUrlComplete: `${origin.replace(/\/$/, "")}/`,
         });
         return;
       }
@@ -128,15 +132,15 @@ export function OAuthButtons({ mode }: OAuthButtonsProps) {
     [clerk, startSSOFlow, router],
   );
 
-  // Shared handler: sets the single oauthLoading flag, arms a 60s timeout that
-  // clears loading and shows an error if the flow never resolves (F-046).
   // A per-attempt token prevents a stale attempt that resolves after the timeout
   // (or after a new attempt has started) from mutating state it no longer owns.
   const handleOAuth = useCallback(
     async (strategy: "oauth_google" | "oauth_apple") => {
-      if (oauthLoading) return;
+      if (activeProviderRef.current !== null) return;
+      const provider = strategy === "oauth_google" ? "google" : "apple";
       setOauthError(null);
-      setOauthLoading(true);
+      activeProviderRef.current = provider;
+      setActiveProvider(provider);
 
       // Mint a token for this attempt. Any callback that sees a different token
       // knows it is stale and must not touch loading/error state.
@@ -146,7 +150,9 @@ export function OAuthButtons({ mode }: OAuthButtonsProps) {
       // Start 60s timeout — fires only if this token is still the active one.
       oauthTimeoutRef.current = setTimeout(() => {
         if (attemptTokenRef.current !== myToken) return; // stale
-        setOauthLoading(false);
+        activeProviderRef.current = null;
+        setActiveProvider(null);
+        oauthTimeoutRef.current = null;
         const timeoutMsg = "Sign-in timed out. Please try again.";
         setOauthError(timeoutMsg);
         // Persist via toast so the message survives navigation to sign-up/login.
@@ -172,11 +178,12 @@ export function OAuthButtons({ mode }: OAuthButtonsProps) {
             clearTimeout(oauthTimeoutRef.current);
             oauthTimeoutRef.current = null;
           }
-          setOauthLoading(false);
+          activeProviderRef.current = null;
+          setActiveProvider(null);
         }
       }
     },
-    [oauthLoading, runOAuth, showToast],
+    [runOAuth, showToast],
   );
 
   const handleGoogle = useCallback(
@@ -255,12 +262,24 @@ export function OAuthButtons({ mode }: OAuthButtonsProps) {
       {oauthError ? <Text style={s.oauthError}>{oauthError}</Text> : null}
 
       <Pressable
-        style={[s.oauthButton, oauthLoading && { opacity: 0.6 }]}
+        testID="oauth-google-button"
+        style={[s.oauthButton, activeProvider === "google" && { opacity: 0.6 }]}
         onPress={handleGoogle}
         disabled={oauthLoading}
+        accessibilityRole="button"
+        accessibilityLabel="Continue with Google"
+        accessibilityState={{
+          disabled: oauthLoading,
+          busy: activeProvider === "google",
+        }}
+        aria-busy={activeProvider === "google"}
       >
-        {oauthLoading ? (
-          <ActivityIndicator color={colors.foreground} size="small" />
+        {activeProvider === "google" ? (
+          <ActivityIndicator
+            testID="oauth-google-spinner"
+            color={colors.foreground}
+            size="small"
+          />
         ) : (
           <>
             <GoogleIcon color={colors.foreground} />
@@ -271,12 +290,24 @@ export function OAuthButtons({ mode }: OAuthButtonsProps) {
 
       {Platform.OS !== "android" && (
         <Pressable
-          style={[s.oauthButton, oauthLoading && { opacity: 0.6 }]}
+          testID="oauth-apple-button"
+          style={[s.oauthButton, activeProvider === "apple" && { opacity: 0.6 }]}
           onPress={handleApple}
           disabled={oauthLoading}
+          accessibilityRole="button"
+          accessibilityLabel="Continue with Apple"
+          accessibilityState={{
+            disabled: oauthLoading,
+            busy: activeProvider === "apple",
+          }}
+          aria-busy={activeProvider === "apple"}
         >
-          {oauthLoading ? (
-            <ActivityIndicator color={colors.foreground} size="small" />
+          {activeProvider === "apple" ? (
+            <ActivityIndicator
+              testID="oauth-apple-spinner"
+              color={colors.foreground}
+              size="small"
+            />
           ) : (
             <>
               <AppleIcon color={colors.foreground} />

@@ -159,6 +159,18 @@ export function baselineErrorsForPlan(content, catalog, asOf = todayUtc()) {
   const errors = [];
   const seen = new Set();
   const byId = recordsById(catalog);
+  // Recognize declaration intent independently of the exact grammar. Otherwise
+  // losing quotes, an ID, or the suffix silently turns an ownership claim into
+  // prose. Anchor to a bold ownership marker or a plain ownership label with a
+  // colon, optionally after a Markdown list marker, not a mention in prose.
+  const lines = content.split(/\r?\n/);
+  const malformedLines = new Set();
+  for (const [index, line] of lines.entries()) {
+    if (!/^[ \t]*(?:(?:[-+*]|\d+[.)])[ \t]+)?(?:\*\*(?:Ignored baseline|Owned baseline repair)\b|(?:Ignored baseline|Owned baseline repair):)/i.test(line)) continue;
+    if (declarations.some((item) => item.line === index + 1)) continue;
+    malformedLines.add(index + 1);
+    errors.push(`line ${index + 1}: baseline ownership marker without a valid Ignored baseline or Owned baseline repair declaration`);
+  }
 
   for (const declaration of declarations) {
     if (seen.has(declaration.id)) {
@@ -179,7 +191,6 @@ export function baselineErrorsForPlan(content, catalog, asOf = todayUtc()) {
       );
     }
   }
-  const lines = content.split(/\r?\n/);
   const sectionStart = lines.findIndex((line) => /^## Pre-existing failures to ignore\b/.test(line));
   const sectionEnd =
     sectionStart >= 0
@@ -192,6 +203,7 @@ export function baselineErrorsForPlan(content, catalog, asOf = todayUtc()) {
   for (const [offset, line] of baselineLines.entries()) {
     if (!/baseline/i.test(line) || !/`[^`]+`/.test(line)) continue;
     const lineNumber = sectionStart + offset + 2;
+    if (malformedLines.has(lineNumber)) continue;
     if (declarations.some((item) => item.line === lineNumber)) continue;
     const id = line.match(/`([^`]+)`/)?.[1] ?? "(unparseable)";
     errors.push(`line ${lineNumber}: baseline "${id}" is referenced without a valid Ignored baseline or Owned baseline repair declaration`);
