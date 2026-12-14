@@ -85,7 +85,7 @@
       "proxy-addr": ">=2.0.8 <3.0.0",
       "compression": ">=1.8.2 <2.0.0",
       "fast-copy": ">=4.1.0 <5.0.0",
-      "exceljs>unzipper": "0.12.4",
+      "exceljs>unzipper": "0.12.5",
       "sharp": ">=0.35.5 <0.36.0",
       "shell-quote": ">=1.11.0 <2.0.0",
       "handlebars": ">=4.7.10 <5.0.0",

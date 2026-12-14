@@ -164,7 +164,7 @@ const auditedDependencyFloors = [
   ["http-proxy-middleware", "4.2.2", "4.2.1"],
   ["terser", "5.51.3", "5.51.2"],
   // GHSA-2756-j7rr-9464: ExcelJS still accepts the vulnerable unzipper range.
-  ["unzipper", "0.12.4", "0.12.3"],
+  ["unzipper", "0.12.5", "0.12.4"],
 ];
 for (const [name, minimum, vulnerable] of auditedDependencyFloors) {
   assertMinimum(name, minimum);
@@ -193,11 +193,11 @@ assert.equal(packageJson.pnpm.overrides["glob"], ">=14.0.6 <15.0.0");
 assert.equal(packageJson.pnpm.overrides["ws"], ">=8.23.0 <9.0.0");
 assert.equal(packageJson.pnpm.overrides["terser"], ">=5.51.3 <6.0.0");
 function assertExcelJsUnzipperOverride(override) {
-  assert.equal(override, "0.12.4",
+  assert.equal(override, "0.12.5",
     "ExcelJS must resolve the fixed unzipper release");
 }
 assertExcelJsUnzipperOverride(packageJson.pnpm.overrides["exceljs>unzipper"]);
-for (const override of [undefined, "0.12.3", "^0.12.4", "0.10.14"]) {
+for (const override of [undefined, "0.12.4", "0.12.3", "^0.12.5", "0.10.14"]) {
   assert.throws(() => assertExcelJsUnzipperOverride(override),
     /fixed unzipper release/);
 }

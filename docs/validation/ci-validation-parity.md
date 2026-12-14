@@ -2,8 +2,8 @@
 
 ## Scope and evidence
 
-**Collection date:** 2026-12-11
-**Repository revision:** `cb319cafc8e2d985ecd0dc063f5693b27a6b3269`
+**Collection date:** 2026-12-14
+**Repository revision:** `270e4f86f4d0da077476a1bebe02e438afd00815`
 
 This report is a read-only parity analysis of the exact local revision above. The
 revision is the checkout analyzed **before this report's commit**, not the hash
@@ -26,7 +26,7 @@ The local command, workflow, and coverage mappings were rechecked on
 2026-12-11 against this revision. This is a fresh analysis, not a metadata-only
 relabel of the older report. The owner selected workspace `main` as the source
 of truth before reconciliation. The analyzed workspace revision is
-`cb319cafc8e2d985ecd0dc063f5693b27a6b3269`; published protected GitHub `main`
+`270e4f86f4d0da077476a1bebe02e438afd00815`; published protected GitHub `main`
 is `79865dba26bcb283726fcd46e364830c07f2e151`. The workspace source was rebased
 onto Replit's `main` at `0563e8b7`; that local rebase did not change protected
 GitHub `main` or rewrite its history. The current tracked source is being
@@ -248,7 +248,7 @@ heavy-only command. Adding remote coverage is outside this report.
 ## Failures and confidence
 
 The analyzed workspace revision has no Actions run: the exact-SHA query returned
-zero runs for `cb319cafc8e2d985ecd0dc063f5693b27a6b3269`. Do not treat this as a
+zero runs for `270e4f86f4d0da077476a1bebe02e438afd00815`. Do not treat this as a
 pass, a failed run, or evidence that GitHub has not activated the workflow.
 The latest read-only protection response confirms that `CI / required` is the
 strict required status on protected `main`; no workflow was dispatched or rerun.
@@ -273,50 +273,46 @@ audit subsequently surfaced five advisories published on 2026-12-09 and
 2026-12-10:
 `protobufjs` 7.6.5 and `css-what` 6.2.2. The selected workspace source now
 resolves `protobufjs` to 7.6.6, preserves Expo 58's required
-`react-native-svg` 15.16.0, and constrains the `css-select` parser to fixed
-`css-what` 8.1.0. Local
+`react-native-svg` 15.16.0, constrains the `css-select` parser to fixed
+`css-what` 8.1.0, and raises `exceljs>unzipper` to `0.12.5` for
+`GHSA-2756-j7rr-9464`. Local
 `pnpm audit --audit-level=low` now reports no known vulnerabilities. The
 dependency-security contract rejects the vulnerable floors and checks selector
 matching and safe escaping; the workbook write/read round-trip also passes.
 
+PR #12's earlier heads progressed through three exact-head failures that were
+reproduced and repaired in the workspace:
+
+- Head `f01c2c774c53f7ccfa85d420d1b0ff6fa154330f` (run
+  [48700146180](https://github.com/makerdan/EES-Parts-ID/actions/runs/48700146180))
+  failed at `validation-runtime-contract` because a clean checkout lacked the
+  ignored `.local/tasks` directory.
+- Head `50c1e2cd14f120e5f71b8b3c8d6239a82ef84a7b` (run
+  [48702015436](https://github.com/makerdan/EES-Parts-ID/actions/runs/48702015436))
+  failed at `failure-gate-package-sync` because the tracked Failure Gate archive
+  was stale.
+- Head `d61ed9eab29c946377fe467f6ae36cddc7365d57` (run
+  [48706000776](https://github.com/makerdan/EES-Parts-ID/actions/runs/48706000776))
+  failed in four API tests due to missing hosted object-storage bucket,
+  `SESSION_SECRET`, and Poppler assumptions.
+
 At report collection, draft PR #12 pointed at
-`50c1e2cd14f120e5f71b8b3c8d6239a82ef84a7b`. Its earlier head
-`f01c2c774c53f7ccfa85d420d1b0ff6fa154330f` had a normal pull-request run
-[48700146180](https://github.com/makerdan/EES-Parts-ID/actions/runs/48700146180)
-failed at `validation-runtime-contract`: a clean GitHub checkout lacked the
-ignored `.local/tasks` directory that the fixture tried to write into. That
-fixture now creates its temporary directory.
+`614275dd742290f450462a14a4436e280986c774`. Its exact run
+[48715649664](https://github.com/makerdan/EES-Parts-ID/actions/runs/48715649664)
+passed PostgreSQL helper provisioning, all API/web/contract test suites, and
+`schema-check`, then failed at `verify-fts`: `inventory_fts_idx` existed with
+the expected definition, but PostgreSQL rationally chose a sequential scan on
+the 1-row CI `inventory` table.
 
-PR #12's earlier head
-`f01c2c774c53f7ccfa85d420d1b0ff6fa154330f` failed at
-`validation-runtime-contract`, and head
-`50c1e2cd14f120e5f71b8b3c8d6239a82ef84a7b` failed at
-`failure-gate-package-sync`. The clean-checkout fixture and tracked Failure
-Gate archive were repaired before the next exact-head run.
-
-At report collection, draft PR #12 pointed at
-`d61ed9eab29c946377fe467f6ae36cddc7365d57`. Its exact run
-[48706000776](https://github.com/makerdan/EES-Parts-ID/actions/runs/48706000776)
-completed with failure at the API test leg. Four tests failed:
-
-- `floorPlanTiles.integration.test.ts` and
-  `floorPlanViewBoxParsing.integration.test.ts` received the bundled floor plan
-  instead of their database-backed SVG fixtures. The hosted environment has no
-  Replit object-storage bucket setting, so the API correctly selected its
-  bundled-SVG fallback. Both fixtures now set and restore a test bucket value.
-- `adminSnapshots.route.integration.test.ts` received HTTP 500 because its dry
-  run needs `SESSION_SECRET`, which is not supplied to GitHub Actions. The test
-  now sets and restores a synthetic session secret.
-- `pdfProcessorLimits.test.ts` reached the PDF.js fallback after native page
-  metadata tooling was unavailable or failed. The test now mocks both native
-  tool success and the fallback path, rather than relying on host Poppler.
-
-The workspace reproduced the floor-plan and snapshot failures with the hosted
-environment values removed. After the fixes, all four affected API suites
-passed locally with `CI=true` and those values unset: 4 suites and 65 tests.
-The fixes are in the analyzed workspace revision; no run for a normal PR update
-containing them existed at collection. These results are exact for their
-respective revisions. No workflow was dispatched or rerun.
+With owner approval, `lib/db/scripts/verify-fts-index.ts` now probes index
+eligibility inside a read-only transaction with `SET LOCAL enable_seqscan = off`
+when a sequential scan occurs on a low-cardinality table (`<= 100` rows),
+passing only if `inventory_fts_idx` is selected and still failing if the index
+is ineligible or if a populated table uses a sequential scan. Six deterministic
+unit cases in `lib/db/scripts/verify-fts-index.test.ts` run under
+`schema:check`. That fix is in the analyzed workspace revision; no run for a
+normal PR update containing it existed at collection. These results are exact
+for their respective revisions. No workflow was dispatched or rerun.
 
 The GitHub push response also reported 74 Dependabot alerts on protected
 `main` (4 critical, 27 high, 30 moderate, 13 low). That alert count belongs to
@@ -354,13 +350,14 @@ the default branch and is not an audit result for this workspace revision.
 ## Gaps, risks, and next actions
 
 - **Exact workspace run — owner: CI maintainer.** The analyzed workspace
-  revision `cb319cafc8e2d985ecd0dc063f5693b27a6b3269` has no Actions run.
+  revision `270e4f86f4d0da077476a1bebe02e438afd00815` has no Actions run.
   Review the next normal PR update's exact-head run, attempt, jobs, and logs.
   Never dispatch or rerun a workflow to manufacture evidence.
 - **PR #12 validation — owner: CI maintainer.** The exact run on current head
-  `d61ed9eab29c946377fe467f6ae36cddc7365d57` failed in API tests. The hosted
-  environment differences are fixed in the workspace; inspect the next normal
-  PR update's exact-head run before calling CI green.
+  `614275dd742290f450462a14a4436e280986c774` (`48715649664`) passed bootstrap
+  and tests but failed at `verify-fts` on a 1-row sequential scan. The
+  low-cardinality eligibility probe is fixed in the workspace; inspect the next
+  normal PR update's exact-head run before calling CI green.
 - **Scheduled audit — owner: repository maintainer.** The latest run on
   protected `main` stopped before `pnpm audit` because its temporary exception
   expired. The approved workspace snapshot already removes that exception and
